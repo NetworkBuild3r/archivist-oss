@@ -34,8 +34,8 @@ def stdio_mcp_session(target_config: TargetConfig) -> Iterator[tuple[StdioMcpCli
         sock_path = sock_dir / "archivistd.sock"
         db_path = root / "memory.db"
         daemon = DaemonProcess(target_config, socket_path=sock_path, db_path=db_path)
-        daemon.start()
         try:
+            daemon.start()
             with StdioMcpClient(target_config, socket_path=sock_path, db_path=db_path) as client:
                 client.initialize()
                 yield client, db_path, sock_path
@@ -63,8 +63,8 @@ def stdio_v3_repo_session(
             db_path=db_path,
             extra_env=extra_env,
         )
-        daemon.start()
         try:
+            daemon.start()
             with StdioMcpClient(
                 target_config,
                 socket_path=sock_path,
@@ -94,8 +94,8 @@ def http_conformance_target(
 
     with tempfile.TemporaryDirectory(prefix="arch-conf-http-") as tmp:
         server = HttpServerProcess(target_config, work_dir=Path(tmp))
-        server.start()
         try:
+            server.start()
             yield (
                 HttpMcpRestClient(
                     server.base_url,

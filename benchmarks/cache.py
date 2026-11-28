@@ -146,6 +146,27 @@ class SpendTracker:
     wall_seconds: float = 0.0
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
+    def check_budget(
+        self,
+        *,
+        model: str,
+        input_tokens: int,
+        output_tokens: int = 0,
+        backend_kind: str = "cloud-openai",
+    ) -> float:
+        """Non-mutating pre-flight budget check (safe to run before retries)."""
+        cost = estimate_call_usd(
+            model,
+            input_tokens,
+            output_tokens,
+            backend_kind=backend_kind,
+        )
+        with self._lock:
+            projected = self.spent_usd + cost
+            if self.max_budget_usd is not None and projected > self.max_budget_usd + 1e-9:
+                raise BudgetExceededError(self.spent_usd, projected, self.max_budget_usd)
+            return cost
+
     def check_and_reserve(
         self,
         *,
@@ -174,6 +195,57 @@ class SpendTracker:
             self.calls_by_stage[stage] = self.calls_by_stage.get(stage, 0) + 1
             self.usd_by_stage[stage] = round(self.usd_by_stage.get(stage, 0.0) + cost, 6)
             return cost
+
+    def snapshot(self) -> dict[str, Any]:
+        """Return an immutable point-in-time snapshot for per-stage delta accounting."""
+        with self._lock:
+            return {
+                "spent_usd": self.spent_usd,
+                "calls_by_stage": dict(self.calls_by_stage),
+                "usd_by_stage": dict(self.usd_by_stage),
+                "prompt_tokens": self.prompt_tokens,
+                "completion_tokens": self.completion_tokens,
+                "wall_seconds": self.wall_seconds,
+            }
+
+    def delta_since(self, snap: dict[str, Any]) -> dict[str, Any]:
+        """Compute an isolated spend summary for calls recorded since *snap*."""
+        with self._lock:
+            d_usd = max(0.0, self.spent_usd - float(snap.get("spent_usd", 0.0)))
+            d_prompt = max(0, self.prompt_tokens - int(snap.get("prompt_tokens", 0)))
+            d_comp = max(0, self.completion_tokens - int(snap.get("completion_tokens", 0)))
+            d_wall = max(0.0, self.wall_seconds - float(snap.get("wall_seconds", 0.0)))
+            prev_calls = snap.get("calls_by_stage", {})
+            prev_usd = snap.get("usd_by_stage", {})
+            d_calls = {
+                k: v - int(prev_calls.get(k, 0))
+                for k, v in self.calls_by_stage.items()
+                if v - int(prev_calls.get(k, 0)) > 0
+            }
+            d_stage_usd = {
+                k: round(max(0.0, v - float(prev_usd.get(k, 0.0))), 6)
+                for k, v in self.usd_by_stage.items()
+                if v - float(prev_usd.get(k, 0.0)) > 0 or k in d_calls
+            }
+            total_tok = d_prompt + d_comp
+            tok_per_sec = (
+                round(d_comp / d_wall, 2)
+                if d_wall > 0 and d_comp > 0
+                else (round(total_tok / d_wall, 2) if d_wall > 0 and total_tok > 0 else 0.0)
+            )
+            return {
+                "max_budget_usd": (
+                    round(self.max_budget_usd, 4) if self.max_budget_usd is not None else None
+                ),
+                "estimated_usd": round(d_usd, 6),
+                "calls_by_stage": d_calls,
+                "usd_by_stage": d_stage_usd,
+                "prompt_tokens": d_prompt,
+                "completion_tokens": d_comp,
+                "total_tokens": total_tok,
+                "llm_wall_seconds": round(d_wall, 3),
+                "tokens_per_sec": tok_per_sec,
+            }
 
     def record_usage(
         self,
@@ -239,6 +311,7 @@ class DiskCache:
         self.root.mkdir(parents=True, exist_ok=True)
         self.hits: int = 0
         self.misses: int = 0
+        self._lock = threading.Lock()
 
     def _entry_path(self, namespace: str, digest: str) -> Path:
         safe_ns = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in namespace)
@@ -249,14 +322,17 @@ class DiskCache:
         digest = sha256_key(namespace, payload)
         path = self._entry_path(namespace, digest)
         if not path.is_file():
-            self.misses += 1
+            with self._lock:
+                self.misses += 1
             return False, None
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            self.hits += 1
+            with self._lock:
+                self.hits += 1
             return True, data["value"]
         except (OSError, ValueError, KeyError):
-            self.misses += 1
+            with self._lock:
+                self.misses += 1
             return False, None
 
     def set(self, namespace: str, payload: Any, value: Any) -> str:
@@ -295,4 +371,5 @@ class DiskCache:
         return computed
 
     def stats(self) -> dict[str, int]:
-        return {"hits": self.hits, "misses": self.misses}
+        with self._lock:
+            return {"hits": self.hits, "misses": self.misses}

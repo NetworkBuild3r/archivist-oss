@@ -99,15 +99,16 @@ def _make_distractors(
     subsystem: str,
     count: int = 5,
     valid_from: str = "2025-02-01T10:00:00+00:00",
+    kind: str = "note",
 ) -> list[MemorySeed]:
     seeds: list[MemorySeed] = []
     for j in range(count):
         tpl = _DISTRACTOR_TEMPLATES[j % len(_DISTRACTOR_TEMPLATES)]
         seeds.append(
             MemorySeed(
-                chunk_id=f"{prefix}_dist_{j:02d}",
+                chunk_id=f"{prefix}_dist_{kind}_{j:02d}",
                 content=tpl.format(sub=subsystem),
-                kind="note",
+                kind=kind,
                 tags=("housekeeping", subsystem),
                 valid_from=valid_from,
             )
@@ -149,7 +150,20 @@ def _generate_superseded_decision_tasks(seed: int) -> list[CodeMemBenchTask]:
             valid_from="2025-06-01T00:00:00+00:00",
             supersedes_id=old_mem.chunk_id,
         )
-        distractors = _make_distractors(prefix=f"cmb_sup_{i:03d}", subsystem=sub, count=4)
+        distractors = [
+            *_make_distractors(
+                prefix=f"cmb_sup_{i:03d}",
+                subsystem=sub,
+                count=2,
+                kind="decision",
+            ),
+            *_make_distractors(
+                prefix=f"cmb_sup_{i:03d}",
+                subsystem=sub,
+                count=2,
+                kind="note",
+            ),
+        ]
 
         if historical_query:
             prompt = f"As of 2025-03-10, what primary backend did {adr_code} specify for {sub}?"
@@ -209,7 +223,9 @@ def _generate_exact_needle_tasks(seed: int) -> list[CodeMemBenchTask]:
                 f"Incident runbook for {sub}: when the replication slot saturates, the worker "
                 f"emits diagnostic code {err_code} before shedding load."
             )
-            prompt = f"What diagnostic error code does {sub} emit when the replication slot saturates ({err_code})?"
+            prompt = (
+                f"What diagnostic error code does {sub} emit when the replication slot saturates?"
+            )
         elif needle_kind == 2:
             flag = f"--max-batch-window-ms={125 + i * 5}"
             needle = flag
@@ -217,7 +233,7 @@ def _generate_exact_needle_tasks(seed: int) -> list[CodeMemBenchTask]:
                 f"Performance tuning record for {sub}: production deploys must pass CLI flag "
                 f"{flag} to bound p99 tail latency."
             )
-            prompt = f"Which CLI flag bounds p99 tail latency for {sub} ({flag})?"
+            prompt = f"Which CLI flag bounds p99 tail latency for {sub}?"
         else:
             fpath = f"src/services/{sub.replace('-', '_')}/reconciler_{i:02d}.py"
             needle = fpath
@@ -225,7 +241,7 @@ def _generate_exact_needle_tasks(seed: int) -> list[CodeMemBenchTask]:
                 f"Code ownership map for {sub}: idempotent retry logic is implemented inside "
                 f"{fpath} under the ledger package."
             )
-            prompt = f"Which exact source file path implements idempotent retry logic for {sub} ({fpath})?"
+            prompt = f"Which exact source file path implements idempotent retry logic for {sub}?"
 
         target_mem = MemorySeed(
             chunk_id=f"cmb_ndl_{i:03d}_target",
@@ -461,7 +477,20 @@ def _generate_procedural_tip_tasks(seed: int) -> list[CodeMemBenchTask]:
             tags=("procedural", "tip", sub),
             valid_from="2025-06-15T14:00:00+00:00",
         )
-        distractors = _make_distractors(prefix=f"cmb_tip_{i:03d}", subsystem=sub, count=4)
+        distractors = [
+            *_make_distractors(
+                prefix=f"cmb_tip_{i:03d}",
+                subsystem=sub,
+                count=2,
+                kind="tip",
+            ),
+            *_make_distractors(
+                prefix=f"cmb_tip_{i:03d}",
+                subsystem=sub,
+                count=2,
+                kind="note",
+            ),
+        ]
         prompt = f"In {sub}, we hit a failure where {symptom}. What procedural fix should we apply?"
 
         tasks.append(

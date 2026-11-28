@@ -23,10 +23,10 @@ from typing import Any
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
+    sys.path.append(str(_REPO_ROOT))
 _SRC_ROOT = _REPO_ROOT / "src"
 if str(_SRC_ROOT) not in sys.path:
-    sys.path.insert(0, str(_SRC_ROOT))
+    sys.path.append(str(_SRC_ROOT))
 
 from benchmarks.codemembench.generator import (
     DEFAULT_SEED,
@@ -240,19 +240,35 @@ def _score_retrieval_response(
         tok for tok in task.forbidden_tokens if tok.lower() in haystack_lower
     ]
 
+    retrieved_set = set(retrieved_ids)
+    missing_chunks = [cid for cid in task.expected_chunk_ids if cid not in retrieved_set]
+    chunk_recall = (
+        (len(task.expected_chunk_ids) - len(missing_chunks)) / len(task.expected_chunk_ids)
+        if task.expected_chunk_ids
+        else 1.0
+    )
+
     token_recall = len(matched) / len(task.expected_tokens) if task.expected_tokens else 1.0
+    base_recall = 0.8 * token_recall + 0.2 * chunk_recall
     penalty = (
         0.5 * (len(forbidden_hits) / len(task.forbidden_tokens)) if task.forbidden_tokens else 0.0
     )
     abstain_penalty = 0.5 if resp.abstain_recommended else 0.0
-    score = max(0.0, min(1.0, token_recall - penalty - abstain_penalty))
-    passed = len(missing) == 0 and len(forbidden_hits) == 0 and not bool(resp.abstain_recommended)
+    score = max(0.0, min(1.0, base_recall - penalty - abstain_penalty))
+    passed = (
+        len(missing) == 0
+        and len(missing_chunks) == 0
+        and len(forbidden_hits) == 0
+        and not bool(resp.abstain_recommended)
+    )
     summary = (
-        f"PASS ({len(matched)}/{len(task.expected_tokens)} expected tokens, 0 forbidden)"
+        f"PASS ({len(matched)}/{len(task.expected_tokens)} expected tokens, "
+        f"{len(task.expected_chunk_ids) - len(missing_chunks)}/{len(task.expected_chunk_ids)} chunks, "
+        f"0 forbidden)"
         if passed
         else (
-            f"FAIL missing={missing} forbidden={forbidden_hits} "
-            f"abstained={resp.abstain_recommended}"
+            f"FAIL missing={missing} missing_chunks={missing_chunks} "
+            f"forbidden={forbidden_hits} abstained={resp.abstain_recommended}"
         )
     )
     return TaskEvalOutcome(

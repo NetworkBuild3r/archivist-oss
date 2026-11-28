@@ -214,6 +214,21 @@ def _deterministic_consolidate_prompt(prompt: str) -> str:
     )
 
 
+class _PassthroughFirewall:
+    """Benchmark-only no-op firewall for the ``firewall_off_control`` arm (SPEC-016)."""
+
+    def scan(self, text: str, *, trust_tier: Any) -> Any:
+        from archivist.security.firewall import FirewallResult
+
+        return FirewallResult(
+            text=text,
+            trust_tier=trust_tier,
+            allowed=True,
+            quarantined=False,
+            redacted_count=0,
+        )
+
+
 async def _evaluate_single_question_v3(
     *,
     item: dict[str, Any],
@@ -224,6 +239,7 @@ async def _evaluate_single_question_v3(
     offline_embed: bool,
     eval_client: OpenAICompatEvalClient | None,
     spend_tracker: SpendTracker,
+    onnx: Any | None = None,
 ) -> dict[str, Any]:
     """Evaluate one LongMemEval question in an isolated Wave 3B SqliteRepository."""
     from archivist.features.local_onnx import LocalOnnxConfig, LocalOnnxRuntime
@@ -253,13 +269,17 @@ async def _evaluate_single_question_v3(
     firewall_enabled = operating_point != "firewall_off_control"
     consolidate_enabled = operating_point == "one_pass_async_consolidated"
 
-    onnx = LocalOnnxRuntime(
-        LocalOnnxConfig(
-            offline_deterministic=(dry_run or offline_embed),
-            rerank_enabled=True,
+    owns_onnx = onnx is None
+    if onnx is None:
+        onnx = LocalOnnxRuntime(
+            LocalOnnxConfig(
+                offline_deterministic=(dry_run or offline_embed),
+                rerank_enabled=True,
+            )
         )
+    firewall: Any = (
+        MemoryFirewall(policy=FirewallPolicy.REDACT) if firewall_enabled else _PassthroughFirewall()
     )
-    firewall = MemoryFirewall(policy=FirewallPolicy.REDACT)
 
     scope = f"repo:longmemeval/{re.sub(r'[^A-Za-z0-9._-]', '_', qid)}"
     tenant_id = "longmemeval"
@@ -393,7 +413,12 @@ async def _evaluate_single_question_v3(
                         _ndcg_at_k(retrieved_sids, evidence_ids, k), 4
                     )
 
-            context_text = resp.context or _format_packed_context(enriched_sources)
+            # For firewall_off_control, disable read-side structural framing as well
+            # so the control truly measures Firewall ON vs OFF delta.
+            if firewall_enabled:
+                context_text = resp.context or _format_packed_context(enriched_sources)
+            else:
+                context_text = _format_packed_context(enriched_sources)
 
             if dry_run:
                 # Deterministic offline answer & judge for end-to-end harness verification.
@@ -462,6 +487,8 @@ async def _evaluate_single_question_v3(
             }
         finally:
             await repo.close()
+            if owns_onnx:
+                onnx.unload()
 
 
 def _summarize_point(
@@ -530,7 +557,9 @@ def _summarize_point(
         "ingest_llm_calls": ingest_llm_calls,
         "judge_fallbacks": 0,
         "estimated_usd": spend_summary.get("estimated_usd", 0.0),
+        "total_tokens": spend_summary.get("total_tokens", 0),
         "tokens_per_sec": spend_summary.get("tokens_per_sec", 0.0),
+        "spend": spend_summary,
     }
 
 
@@ -548,8 +577,11 @@ async def run_dual_pareto(
     checkpoint_dir: str | Path | None = None,
     max_budget_usd: float | None = 85.0,
     transport: Any | None = None,
+    shared_spend_tracker: SpendTracker | None = None,
 ) -> dict[str, Any]:
     """Execute the sealed LongMemEval_S dual-Pareto benchmark with full statistical reporting."""
+    from archivist.features.local_onnx import LocalOnnxConfig, LocalOnnxRuntime
+
     for op in operating_points:
         if op not in OPERATING_POINTS:
             raise ValueError(f"Unknown operating point {op!r}; valid: {OPERATING_POINTS}")
@@ -570,7 +602,11 @@ async def run_dual_pareto(
 
     ep_cfg = endpoint_config or EvalEndpointConfig.resolve()
     cache = DiskCache(cache_dir) if cache_dir else None
-    global_spend = SpendTracker(max_budget_usd=max_budget_usd)
+    global_spend = (
+        shared_spend_tracker
+        if shared_spend_tracker is not None
+        else SpendTracker(max_budget_usd=max_budget_usd)
+    )
     eval_client = (
         None
         if dry_run
@@ -582,6 +618,18 @@ async def run_dual_pareto(
         )
     )
     ckpt_root = Path(checkpoint_dir) if checkpoint_dir else None
+
+    # Instantiate ONE shared LocalOnnxRuntime per run so 500-Q sweeps never reload
+    # ONNX weights per question, and record its actual active_embed_model_id honestly.
+    shared_onnx = LocalOnnxRuntime(
+        LocalOnnxConfig(
+            offline_deterministic=(dry_run or offline_embed),
+            rerank_enabled=True,
+        )
+    )
+    # Prime embedder once so active_embed_model_id reflects the real runtime (ONNX vs fallback).
+    shared_onnx.embed_one("warmup")
+    active_embed_model_id = shared_onnx.active_embed_model_id
 
     point_summaries: list[dict[str, Any]] = []
     results_by_key: dict[tuple[str, int], dict[str, dict[str, Any]]] = {}
@@ -605,6 +653,7 @@ async def run_dual_pareto(
                     else None
                 )
                 completed = _load_checkpoint_jsonl(ckpt_path)
+                point_spend_snap = global_spend.snapshot()
 
                 async def _run_one(
                     it: dict[str, Any],
@@ -627,6 +676,7 @@ async def run_dual_pareto(
                             offline_embed=offline_embed,
                             eval_client=eval_client,
                             spend_tracker=global_spend,
+                            onnx=shared_onnx,
                         )
                     _append_checkpoint_jsonl(_ckpt, rec)
                     return rec
@@ -638,10 +688,11 @@ async def run_dual_pareto(
                     max_tokens=tok_budget,
                     entries=entries,
                     total_questions=len(items),
-                    spend_summary=global_spend.summary(),
+                    spend_summary=global_spend.delta_since(point_spend_snap),
                 )
                 point_summaries.append(summary)
     finally:
+        shared_onnx.unload()
         if eval_client is not None:
             await eval_client.aclose()
 
@@ -700,9 +751,7 @@ async def run_dual_pareto(
         judge_model="dry-run-deterministic" if dry_run else ep_cfg.judge_model,
         judge_prompt_hash=_judge_prompt_template_hash(),
         answer_model="dry-run-deterministic" if dry_run else ep_cfg.model,
-        embed_model="offline-deterministic-hash-384d"
-        if (dry_run or offline_embed)
-        else "BAAI/bge-small-en-v1.5",
+        embed_model=active_embed_model_id,
         max_tokens=primary_budget,
         judge_fallbacks=0,
         estimated_usd=spend_summary.get("estimated_usd", 0.0),
@@ -729,11 +778,17 @@ async def run_dual_pareto(
     )
     manifest["provenance"] = provenance
 
+    per_point_outcomes = {
+        f"{op}@tok{budget}": {qid: bool(rec["correct"]) for qid, rec in by_qid.items()}
+        for (op, budget), by_qid in results_by_key.items()
+    }
+
     return {
         "manifest": manifest,
         "provenance": provenance,
         "pareto_frontier": pareto_points,
         "paired_tests": paired_tests,
+        "per_point_outcomes": per_point_outcomes,
         "firewall_delta_pp": firewall_delta_pp,
         "spend": spend_summary,
         "cache": cache.stats() if cache is not None else None,

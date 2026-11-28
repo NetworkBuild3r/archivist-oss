@@ -11,12 +11,15 @@ Strictly zero ``archivist.*`` imports. Verifies through external MCP/CLI/SQLite 
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
+import subprocess
+import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from tests.conformance.harness import StdioMcpClient, TargetConfig, run_cli
+from tests.conformance.harness import DaemonProcess, StdioMcpClient, TargetConfig, run_cli
 
 pytestmark = [pytest.mark.conformance]
 
@@ -167,6 +170,137 @@ def test_bitemporal_as_of_point_in_time_queries(
     assert canary not in past_ctx.get("context", ""), (
         f"Bi-temporal leak: memory created today appeared at as_of={past_ts}: {past_ctx}"
     )
+
+
+def test_bitemporal_supersession_current_vs_historical_as_of(
+    stdio_v3_repo_session: tuple[StdioMcpClient, Path, Path],
+) -> None:
+    """Verify bi-temporal supersession: current query returns v2 only, historical as_of returns v1 only."""
+    client, db_path, _sock = stdio_v3_repo_session
+    scope = "repo:github.com/archivist/supersession-test"
+
+    v1_token = "CACHE_ENGINE_REDIS_V1_SUPERSEDED"
+    v2_token = "CACHE_ENGINE_VALKEY_V2_ACTIVE"
+
+    s_v1 = client.call_tool_json(
+        "memory_save",
+        {
+            "content": f"Decision ADR-901: primary cache engine is {v1_token}.",
+            "kind": "decision",
+            "scope": scope,
+        },
+    )
+    s_v2 = client.call_tool_json(
+        "memory_save",
+        {
+            "content": f"Decision ADR-901 updated: primary cache engine migrated to {v2_token}.",
+            "kind": "decision",
+            "scope": scope,
+        },
+    )
+    v1_id = s_v1["memory_id"]
+    v2_id = s_v2["memory_id"]
+
+    # Stamp deterministic bi-temporal validity windows & supersession edge on the SQLite DB file
+    # (black-box DB state setup — zero archivist Python imports).
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            "UPDATE v3_chunks SET valid_from = ?, valid_to = ?, superseded_at = ? WHERE id = ?",
+            (
+                "2025-01-15T00:00:00+00:00",
+                "2025-06-01T00:00:00+00:00",
+                "2025-06-01T00:00:00+00:00",
+                v1_id,
+            ),
+        )
+        conn.execute(
+            "UPDATE v3_chunks "
+            "SET valid_from = ?, valid_to = NULL, superseded_at = NULL, supersedes_id = ? "
+            "WHERE id = ?",
+            ("2025-06-01T00:00:00+00:00", v1_id, v2_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # 1. Current query (no as_of) MUST return v2 and exclude superseded v1.
+    cur_ctx = client.call_tool_json(
+        "memory_context",
+        {"query": "Decision ADR-901 primary cache engine", "scope": scope, "max_tokens": 2000},
+    )
+    cur_text = cur_ctx.get("context", "")
+    assert v2_token in cur_text, f"Current query missing active v2 decision: {cur_ctx}"
+    assert v1_token not in cur_text, f"Current query leaked superseded v1 decision: {cur_ctx}"
+
+    # 2. Historical as_of query (2025-03-15, inside v1 window) MUST return v1 and exclude v2.
+    hist_ctx = client.call_tool_json(
+        "memory_context",
+        {
+            "query": "Decision ADR-901 primary cache engine",
+            "scope": scope,
+            "max_tokens": 2000,
+            "as_of": "2025-03-15T12:00:00+00:00",
+        },
+    )
+    hist_text = hist_ctx.get("context", "")
+    assert v1_token in hist_text, f"Historical as_of query missing v1 decision: {hist_ctx}"
+    assert v2_token not in hist_text, (
+        f"Historical as_of query leaked future v2 decision: {hist_ctx}"
+    )
+
+
+def test_mcp_roots_list_git_repo_auto_scoping(
+    target_config: TargetConfig,
+) -> None:
+    """Verify MCP ``roots/list`` automatically scopes writes to ``repo:<host>/<owner>/<name>``."""
+    with tempfile.TemporaryDirectory(prefix="arch-roots-") as tmp:
+        root = Path(tmp)
+        repo_dir = root / "sample-repo"
+        repo_dir.mkdir(parents=True, exist_ok=True)
+        git_bin = shutil.which("git")
+        assert git_bin, "git executable required for roots/list auto-scoping conformance test"
+        subprocess.run([git_bin, "init", "-q"], cwd=str(repo_dir), check=True)
+        subprocess.run(
+            [git_bin, "remote", "add", "origin", "git@github.com:ArchivistOrg/Stage2Rust.git"],
+            cwd=str(repo_dir),
+            check=True,
+        )
+
+        sock_path = root / "run" / "archivistd.sock"
+        db_path = root / "roots.db"
+        daemon = DaemonProcess(target_config, socket_path=sock_path, db_path=db_path)
+        try:
+            daemon.start()
+            with StdioMcpClient(
+                target_config,
+                socket_path=sock_path,
+                db_path=db_path,
+                roots=[{"uri": repo_dir.resolve().as_uri(), "name": "sample-repo"}],
+            ) as client:
+                client.initialize()
+                canary = "ROOTS_AUTOSCOPE_CANARY_7781"
+                # Save with NO explicit scope -> server queries roots/list and derives git remote scope
+                saved = client.call_tool_json(
+                    "memory_save",
+                    {"content": f"Auto-scoped note {canary}.", "kind": "fact"},
+                )
+                assert client.roots_requests_received >= 1, (
+                    "Server did not query MCP roots/list when client advertised roots capability"
+                )
+                assert saved.get("scope") == "repo:github.com/archivistorg/stage2rust", (
+                    f"Expected canonical git-remote scope from roots/list, got: {saved}"
+                )
+                # Retrieving with NO explicit scope also finds the auto-scoped memory
+                ctx = client.call_tool_json(
+                    "memory_context",
+                    {"query": canary, "max_tokens": 2000},
+                )
+                assert canary in ctx.get("context", ""), (
+                    f"Auto-scoped memory not returned on unscoped memory_context: {ctx}"
+                )
+        finally:
+            daemon.stop()
 
 
 def test_archivist_meta_mismatch_fails_closed_preserving_rows(

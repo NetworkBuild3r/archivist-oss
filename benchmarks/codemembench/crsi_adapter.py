@@ -143,39 +143,53 @@ async def score_task_file(
     rollout: int = 0,
     pipeline_kwargs: dict[str, Any] | None = None,
 ) -> Path:
-    """Evaluate a single CRSI ``task.json`` against *checkout_dir* and write ``result.json``."""
+    """Evaluate a single CRSI ``task.json`` (or ``.jsonl``) against *checkout_dir*."""
     assert_no_longmemeval_contamination(task_file, task_id, checkout_dir, out_dir)
 
-    checkout_src = (checkout_dir.resolve() / "src").resolve()
-    if checkout_src.is_dir():
-        src_str = str(checkout_src)
-        if src_str not in sys.path:
-            sys.path.insert(0, src_str)
-
     raw_text = task_file.read_text(encoding="utf-8").strip()
-    if task_file.suffix.lower() == ".jsonl" or "\n" in raw_text:
-        matched: dict[str, Any] | None = None
+    raw_task: dict[str, Any] | None = None
+    if task_file.suffix.lower() != ".jsonl":
+        try:
+            parsed = json.loads(raw_text)
+            if isinstance(parsed, dict):
+                if str(parsed.get("id", "")) != task_id:
+                    raise ValueError(
+                        f"Task ID mismatch: task_file has {parsed.get('id')!r}, "
+                        f"argv passed {task_id!r}"
+                    )
+                raw_task = parsed
+        except json.JSONDecodeError:
+            raw_task = None
+
+    if raw_task is None:
         for line in raw_text.splitlines():
             line_s = line.strip()
             if not line_s:
                 continue
             cand = json.loads(line_s)
             if str(cand.get("id", "")) == task_id:
-                matched = cand
+                raw_task = cand
                 break
-        if matched is None:
+        if raw_task is None:
             raise ValueError(f"Task ID {task_id!r} not found in {task_file}")
-        raw_task = matched
-    else:
-        raw_task = json.loads(raw_text)
-        if str(raw_task.get("id", "")) != task_id:
-            raise ValueError(
-                f"Task ID mismatch: task_file has {raw_task.get('id')!r}, argv passed {task_id!r}"
-            )
 
     task = CodeMemBenchTask.from_crsi_task_spec_dict(raw_task)
 
+    # Import runner BEFORE binding checkout_src at sys.path[0] so runner's sys.path
+    # setup cannot shadow the CRSI candidate worktree's src/ in non-editable venvs.
     from benchmarks.codemembench.runner import evaluate_single_task
+
+    checkout_src = (checkout_dir.resolve() / "src").resolve()
+    if checkout_src.is_dir():
+        src_str = str(checkout_src)
+        while src_str in sys.path:
+            sys.path.remove(src_str)
+        sys.path.insert(0, src_str)
+        # Evict any previously imported archivist modules so candidate code is loaded.
+        for mod_name in [
+            m for m in list(sys.modules) if m == "archivist" or m.startswith("archivist.")
+        ]:
+            del sys.modules[mod_name]
 
     outcome = await evaluate_single_task(task, pipeline_kwargs=pipeline_kwargs)
     result_payload = outcome.to_crsi_result_dict()

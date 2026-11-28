@@ -269,3 +269,288 @@ def test_head_to_head_never_fabricates_unavailable_competitor_rows(tmp_path: Pat
     assert by_sys["full_context"]["status"] == "completed"
     assert by_sys["mem0_oss"]["status"] == "skipped_unconfigured"
     assert by_sys["mem0_oss"]["overall_accuracy"] is None
+    # M4: Archivist outcomes are paired against full_context in paired_tests
+    assert "archivist_v3_zero_llm_vs_full_context" in report["paired_tests"]
+    assert "spend" in report
+
+
+def test_h1_local_endpoint_never_leaks_openai_key_and_hybrid_judge_strict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """H1 regression: never send OPENAI_API_KEY to local HTTP; never inherit 'local' into cloud judge."""
+    for var in (
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "ARCHIVIST_EVAL_BASE_URL",
+        "ARCHIVIST_EVAL_JUDGE_BASE_URL",
+        "ARCHIVIST_EVAL_API_KEY",
+        "ARCHIVIST_EVAL_LOCAL_API_KEY",
+        "ARCHIVIST_EVAL_JUDGE_API_KEY",
+        "ARCHIVIST_EVAL_JUDGE_LOCAL_API_KEY",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    # 1. Local endpoint with live OPENAI_API_KEY in env -> MUST NOT leak sk-... to local HTTP
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-LIVE-SECRET-MUST-NOT-LEAK")
+    local_cfg = EvalEndpointConfig.resolve(
+        base_url="http://10.0.0.5:8000/v1",
+        model="Qwen/Qwen2.5-72B-Instruct",
+        judge_model="Qwen/Qwen2.5-72B-Instruct",
+    )
+    assert local_cfg.backend_kind == "local-openai-compatible"
+    assert local_cfg.api_key == "local"
+    assert local_cfg.judge_api_key == "local"
+
+    # Explicit local key via ARCHIVIST_EVAL_LOCAL_API_KEY works when intentionally supplied
+    monkeypatch.setenv("ARCHIVIST_EVAL_LOCAL_API_KEY", "my-vllm-token")
+    local_explicit = EvalEndpointConfig.resolve(
+        base_url="http://10.0.0.5:8000/v1",
+        model="Qwen/Qwen2.5-72B-Instruct",
+    )
+    assert local_explicit.api_key == "my-vllm-token"
+    monkeypatch.delenv("ARCHIVIST_EVAL_LOCAL_API_KEY")
+
+    # 2. Hybrid local generator + cloud judge WITH OPENAI_API_KEY -> generator='local', judge=sk-...
+    hybrid_with_key = EvalEndpointConfig.resolve(
+        base_url="http://127.0.0.1:8000/v1",
+        judge_base_url="https://api.openai.com/v1",
+        model="Qwen/Qwen2.5-72B-Instruct",
+        judge_model=OFFICIAL_LONGMEMEVAL_JUDGE,
+    )
+    assert hybrid_with_key.api_key == "local"
+    assert hybrid_with_key.judge_backend_kind == "cloud-openai"
+    assert hybrid_with_key.judge_api_key == "sk-LIVE-SECRET-MUST-NOT-LEAK"
+
+    # 3. Hybrid local generator + cloud judge with NO OPENAI_API_KEY -> judge_api_key MUST be '' (never 'local')
+    monkeypatch.delenv("OPENAI_API_KEY")
+    hybrid_missing = EvalEndpointConfig.resolve(
+        base_url="http://127.0.0.1:8000/v1",
+        judge_base_url="https://api.openai.com/v1",
+        model="Qwen/Qwen2.5-72B-Instruct",
+        judge_model=OFFICIAL_LONGMEMEVAL_JUDGE,
+    )
+    assert hybrid_missing.api_key == "local"
+    assert hybrid_missing.judge_backend_kind == "cloud-openai"
+    assert hybrid_missing.judge_api_key == ""
+
+    async def _call_cloud_judge() -> None:
+        async with OpenAICompatEvalClient(hybrid_missing) as client:
+            await client.chat_completion(
+                role="judge",
+                prompt="Is this right?",
+                use_judge_endpoint=True,
+            )
+
+    with pytest.raises(RuntimeError, match="Missing API key for cloud-openai"):
+        asyncio.run(_call_cloud_judge())
+
+
+def test_h2_consolidation_cache_hits_100_percent_on_rerun_and_wire_nonce_preserved(
+    tmp_path: Path,
+) -> None:
+    """H2 regression: Run 2 makes 0 HTTP calls across consolidate, answer, and judge."""
+    import re
+
+    from benchmarks.academic.longmemeval.dual_pareto import generate_synthetic_longmemeval_s
+
+    items = generate_synthetic_longmemeval_s(2)
+    data_file = tmp_path / "mini_lme.json"
+    data_file.write_text(json.dumps(items), encoding="utf-8")
+
+    http_calls: list[dict[str, Any]] = []
+    seen_nonces: list[str] = []
+    nonce_re = re.compile(r"<chunk_([0-9a-f]{16})\b")
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        user_msg = body["messages"][-1]["content"]
+        auth = request.headers.get("authorization", "")
+        assert auth == "Bearer local", f"Unexpected auth header to local server: {auth!r}"
+        http_calls.append({"path": request.url.path, "user_len": len(user_msg)})
+
+        m = nonce_re.search(user_msg)
+        if m:
+            # Consolidation call: verify random nonce is preserved on wire!
+            seen_nonces.append(m.group(1))
+            reply = json.dumps({"summary": "ok", "entities": [], "facts": [], "relationships": []})
+        elif "yes or no" in user_msg.lower() or "answer yes" in user_msg.lower():
+            reply = "yes"
+        else:
+            reply = "synthetic answer"
+
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": reply}}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 10},
+            },
+        )
+
+    endpoint = EvalEndpointConfig.resolve(
+        base_url="http://127.0.0.1:8000/v1",
+        model="Qwen/Qwen2.5-72B-Instruct",
+        judge_model="Qwen/Qwen2.5-72B-Instruct",
+        concurrency=2,
+    )
+    cache_dir = tmp_path / "shared_cache"
+    transport = httpx.MockTransport(mock_handler)
+
+    # Run 1: populates cache across zero_llm + consolidated and 2000,4000 sweep
+    rep1 = asyncio.run(
+        run_dual_pareto(
+            data_file=str(data_file),
+            operating_points=("zero_llm_local_default", "one_pass_async_consolidated"),
+            max_tokens_sweep=(2000, 4000),
+            dry_run=False,
+            offline_embed=True,
+            endpoint_config=endpoint,
+            cache_dir=cache_dir,
+            checkpoint_dir=tmp_path / "ckpt1",
+            transport=transport,
+        )
+    )
+    run1_calls = len(http_calls)
+    assert run1_calls > 0
+    assert len(seen_nonces) >= 2  # consolidation actually ran with live nonces on wire
+    assert rep1["spend"]["estimated_usd"] == pytest.approx(0.0)
+
+    # M3: sum of per-operating-point tokens equals global spend tokens (not cumulative!)
+    sum_pt_tokens = sum(p["spend"]["total_tokens"] for p in rep1["operating_points"])
+    assert sum_pt_tokens == rep1["spend"]["total_tokens"]
+
+    # Run 2 (fresh checkpoint dir, same cache dir): MUST make ZERO HTTP calls!
+    rep2 = asyncio.run(
+        run_dual_pareto(
+            data_file=str(data_file),
+            operating_points=("zero_llm_local_default", "one_pass_async_consolidated"),
+            max_tokens_sweep=(2000, 4000),
+            dry_run=False,
+            offline_embed=True,
+            endpoint_config=endpoint,
+            cache_dir=cache_dir,
+            checkpoint_dir=tmp_path / "ckpt2",
+            transport=transport,
+        )
+    )
+    assert len(http_calls) == run1_calls, (
+        f"H2 cache miss on Run 2: expected 0 new HTTP calls, got {len(http_calls) - run1_calls}"
+    )
+    assert rep2["cache"]["misses"] == 0
+    assert rep2["cache"]["hits"] > 0
+
+
+def test_h6_shared_onnx_runtime_and_m3_no_retry_double_count(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """H6 + M3 regression: LocalOnnxRuntime initialized once per run; retries don't double-count calls."""
+    from archivist.features.local_onnx import LocalOnnxRuntime
+
+    init_calls = {"count": 0}
+    orig_init = LocalOnnxRuntime.__init__
+
+    def _counting_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        init_calls["count"] += 1
+        orig_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(LocalOnnxRuntime, "__init__", _counting_init)
+
+    rep = asyncio.run(
+        run_dual_pareto(
+            data_file=None,
+            operating_points=("zero_llm_local_default", "firewall_off_control"),
+            max_tokens_sweep=(2000,),
+            limit=4,
+            dry_run=True,
+            offline_embed=True,
+            cache_dir=tmp_path / "cache",
+        )
+    )
+    assert init_calls["count"] == 1, (
+        f"Expected 1 shared LocalOnnxRuntime, got {init_calls['count']}"
+    )
+    assert rep["manifest"]["models"]["embed_model"] == "archivist/deterministic-hash-384"
+
+    # M3: Retryable 429 must only reserve/count 1 call in SpendTracker (not 2)
+    attempts = {"n": 0}
+
+    def retry_handler(_request: httpx.Request) -> httpx.Response:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            return httpx.Response(429, headers={"Retry-After": "0.01"})
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+            },
+        )
+
+    cfg = EvalEndpointConfig.resolve(
+        base_url="http://127.0.0.1:8000/v1",
+        model="Qwen/Qwen2.5-72B-Instruct",
+        max_retries=3,
+        retry_base_delay_s=0.01,
+    )
+    spend = SpendTracker(max_budget_usd=5.0)
+
+    async def _run_retry() -> None:
+        async with OpenAICompatEvalClient(
+            cfg, spend_tracker=spend, transport=httpx.MockTransport(retry_handler)
+        ) as client:
+            await client.chat_completion(role="answer", prompt="hello")
+
+    asyncio.run(_run_retry())
+    assert attempts["n"] == 2
+    assert spend.summary()["calls_by_stage"]["answer"] == 1
+
+
+def test_m2_firewall_off_control_disables_read_side_framing_and_sanitization(
+    tmp_path: Path,
+) -> None:
+    """M2 regression: firewall_off_control sends unframed raw context; zero_llm frames in <archivist_memory>."""
+    from benchmarks.academic.longmemeval.dual_pareto import generate_synthetic_longmemeval_s
+
+    items = generate_synthetic_longmemeval_s(1)
+    data_file = tmp_path / "fw_test.json"
+    data_file.write_text(json.dumps(items), encoding="utf-8")
+
+    answer_prompts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        user_msg = body["messages"][-1]["content"]
+        if "Retrieved memories:" in user_msg:
+            answer_prompts.append(user_msg)
+            reply = "ok"
+        else:
+            reply = "yes"
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": reply}}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 5},
+            },
+        )
+
+    endpoint = EvalEndpointConfig.resolve(
+        base_url="http://127.0.0.1:8000/v1",
+        model="Qwen/Qwen2.5-72B-Instruct",
+        judge_model="Qwen/Qwen2.5-72B-Instruct",
+        concurrency=1,
+    )
+    asyncio.run(
+        run_dual_pareto(
+            data_file=str(data_file),
+            operating_points=("zero_llm_local_default", "firewall_off_control"),
+            max_tokens_sweep=(4000,),
+            dry_run=False,
+            offline_embed=True,
+            endpoint_config=endpoint,
+            cache_dir=None,
+            transport=httpx.MockTransport(handler),
+        )
+    )
+    assert len(answer_prompts) == 2
+    assert "<archivist_memory" in answer_prompts[0]
+    assert "<archivist_memory" not in answer_prompts[1]

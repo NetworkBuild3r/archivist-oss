@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -39,6 +40,18 @@ DEFAULT_CONCURRENCY = 4
 MAX_CONCURRENCY = 64
 
 _RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
+_CHUNK_OPEN_NONCE_RE = re.compile(r"<chunk_[0-9a-f]{16}\b")
+_CHUNK_CLOSE_NONCE_RE = re.compile(r"</chunk_[0-9a-f]{16}>")
+
+
+def canonicalize_consolidation_prompt(text: str) -> str:
+    """Replace per-call random ``<chunk_{nonce}>`` delimiters for deterministic cache keys.
+
+    The live random nonce is ALWAYS preserved in the actual HTTP payload sent to the
+    LLM; only the cache key canonicalizes it so reruns and sweeps achieve 100% reuse.
+    """
+    normalized = _CHUNK_OPEN_NONCE_RE.sub("<chunk_CANONICAL", text)
+    return _CHUNK_CLOSE_NONCE_RE.sub("</chunk_CANONICAL>", normalized)
 
 
 @dataclass(frozen=True)
@@ -115,21 +128,38 @@ class EvalEndpointConfig:
             or OFFICIAL_LONGMEMEVAL_JUDGE
         )
 
-        raw_key = (
-            (api_key or "").strip()
-            or env.get("ARCHIVIST_EVAL_API_KEY", "").strip()
-            or env.get("OPENAI_API_KEY", "").strip()
-        )
-        if not raw_key and backend_kind == "local-openai-compatible":
-            raw_key = "local"
+        if backend_kind == "cloud-openai":
+            raw_key = (
+                (api_key or "").strip()
+                or env.get("ARCHIVIST_EVAL_API_KEY", "").strip()
+                or env.get("OPENAI_API_KEY", "").strip()
+            )
+        else:
+            # Never fall back to OPENAI_API_KEY for local HTTP endpoints (prevents leaking
+            # a developer's live OpenAI key over unencrypted localhost/LAN HTTP).
+            raw_key = (
+                (api_key or "").strip()
+                or env.get("ARCHIVIST_EVAL_LOCAL_API_KEY", "").strip()
+                or "local"
+            )
 
-        raw_j_key = (
-            (judge_api_key or "").strip()
-            or env.get("ARCHIVIST_EVAL_JUDGE_API_KEY", "").strip()
-            or raw_key
-        )
-        if not raw_j_key and j_kind == "local-openai-compatible":
-            raw_j_key = "local"
+        if j_kind == "cloud-openai":
+            # Never inherit "local" from a local generator into a cloud OpenAI judge.
+            inherited_cloud = raw_key if backend_kind == "cloud-openai" else ""
+            raw_j_key = (
+                (judge_api_key or "").strip()
+                or env.get("ARCHIVIST_EVAL_JUDGE_API_KEY", "").strip()
+                or inherited_cloud
+                or env.get("OPENAI_API_KEY", "").strip()
+            )
+        else:
+            inherited_local = raw_key if backend_kind == "local-openai-compatible" else ""
+            raw_j_key = (
+                (judge_api_key or "").strip()
+                or env.get("ARCHIVIST_EVAL_JUDGE_LOCAL_API_KEY", "").strip()
+                or inherited_local
+                or "local"
+            )
 
         bounded_conc = max(1, min(int(concurrency), MAX_CONCURRENCY))
         is_custom = bool(raw_base or raw_judge_base)
@@ -206,7 +236,12 @@ def build_eval_cache_payload(
     Keys on ``(role, model, judge_model, backend_id, prompt_hash, temperature)`` so
     local DGX Spark runs and cloud runs can never cross-contaminate cached outputs.
     """
-    canonical_prompt = f"{system_text}\n---\n{prompt_text}" if system_text else prompt_text
+    effective_prompt = (
+        canonicalize_consolidation_prompt(prompt_text) if role == "consolidate" else prompt_text
+    )
+    canonical_prompt = (
+        f"{system_text}\n---\n{effective_prompt}" if system_text else effective_prompt
+    )
     return {
         "role": role,
         "model": model,
@@ -357,16 +392,15 @@ class OpenAICompatEvalClient:
 
         last_err: Exception | None = None
         async with self._sem:
+            if self.spend_tracker is not None:
+                self.spend_tracker.check_budget(
+                    model=model,
+                    input_tokens=est_in,
+                    output_tokens=max_tokens,
+                    backend_kind=backend_kind,
+                )
             for attempt in range(1, self.config.max_retries + 1):
                 try:
-                    if self.spend_tracker is not None:
-                        self.spend_tracker.check_and_reserve(
-                            stage=role,
-                            model=model,
-                            input_tokens=est_in,
-                            output_tokens=max_tokens,
-                            backend_kind=backend_kind,
-                        )
                     t0 = time.perf_counter()
                     client = self._get_client()
                     resp = await client.post(endpoint, json=body, headers=headers)
@@ -404,6 +438,13 @@ class OpenAICompatEvalClient:
                     p_tok = int(usage.get("prompt_tokens") or est_in)
                     c_tok = int(usage.get("completion_tokens") or count_tokens(text))
                     if self.spend_tracker is not None:
+                        self.spend_tracker.check_and_reserve(
+                            stage=role,
+                            model=model,
+                            input_tokens=p_tok,
+                            output_tokens=c_tok,
+                            backend_kind=backend_kind,
+                        )
                         self.spend_tracker.record_usage(
                             prompt_tokens=p_tok,
                             completion_tokens=c_tok,

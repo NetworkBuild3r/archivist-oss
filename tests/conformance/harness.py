@@ -183,24 +183,30 @@ class DaemonProcess:
             stderr=subprocess.PIPE,
             env=env,
         )
-        deadline = time.monotonic() + timeout_s
-        while time.monotonic() < deadline:
-            if self.proc.poll() is not None:
-                err = (self.proc.stderr.read() if self.proc.stderr else b"").decode(
-                    "utf-8", errors="replace"
-                )
-                raise RuntimeError(f"Daemon exited early (rc={self.proc.returncode}): {err}")
-            if self.socket_path.exists():
-                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                try:
-                    sock.settimeout(0.5)
-                    sock.connect(str(self.socket_path))
-                    sock.close()
-                    return
-                except OSError:
-                    sock.close()
-            time.sleep(0.05)
-        raise TimeoutError(f"Daemon socket {self.socket_path} did not become ready in {timeout_s}s")
+        try:
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                if self.proc.poll() is not None:
+                    err = (self.proc.stderr.read() if self.proc.stderr else b"").decode(
+                        "utf-8", errors="replace"
+                    )
+                    raise RuntimeError(f"Daemon exited early (rc={self.proc.returncode}): {err}")
+                if self.socket_path.exists():
+                    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    try:
+                        sock.settimeout(0.5)
+                        sock.connect(str(self.socket_path))
+                        sock.close()
+                        return
+                    except OSError:
+                        sock.close()
+                time.sleep(0.05)
+            raise TimeoutError(
+                f"Daemon socket {self.socket_path} did not become ready in {timeout_s}s"
+            )
+        except BaseException:
+            self.stop()
+            raise
 
     def stop(self) -> None:
         if self.proc is None:
@@ -231,11 +237,14 @@ class StdioMcpClient:
         socket_path: Path,
         db_path: Path,
         extra_env: dict[str, str] | None = None,
+        roots: list[dict[str, str]] | None = None,
     ) -> None:
         self.config = config
         self.socket_path = socket_path
         self.db_path = db_path
         self.extra_env = dict(extra_env or {})
+        self.roots: list[dict[str, str]] = list(roots or [])
+        self.roots_requests_received: int = 0
         self.proc: subprocess.Popen[bytes] | None = None
         self._stdout_queue: queue.Queue[bytes | None] = queue.Queue()
         self._reader_thread: threading.Thread | None = None
@@ -352,6 +361,26 @@ class StdioMcpClient:
         while True:
             remaining = max(0.1, deadline - time.monotonic())
             msg = self._recv(timeout_s=remaining)
+            # Handle server-initiated MCP JSON-RPC requests (e.g. roots/list).
+            if "method" in msg and "id" in msg:
+                if msg["method"] == "roots/list":
+                    self.roots_requests_received += 1
+                    self._send(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": {"roots": list(self.roots)},
+                        }
+                    )
+                    continue
+                self._send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "error": {"code": -32601, "message": f"Unsupported method {msg['method']}"},
+                    }
+                )
+                continue
             if msg.get("id") == req_id:
                 return msg
 
@@ -367,11 +396,14 @@ class StdioMcpClient:
         client_name: str = "archivist-conformance",
         protocol_version: str = "2025-03-26",
     ) -> dict[str, Any]:
+        capabilities: dict[str, Any] = {}
+        if self.roots:
+            capabilities["roots"] = {"listChanged": False}
         resp = self.request(
             "initialize",
             {
                 "protocolVersion": protocol_version,
-                "capabilities": {},
+                "capabilities": capabilities,
                 "clientInfo": {"name": client_name, "version": "1.0.0"},
             },
         )
@@ -617,27 +649,33 @@ class HttpServerProcess:
             env=env,
         )
         client = HttpMcpRestClient(self.base_url)
-        deadline = time.monotonic() + timeout_s
-        while time.monotonic() < deadline:
-            if self.proc.poll() is not None:
-                err = (self.proc.stderr.read() if self.proc.stderr else b"").decode(
-                    "utf-8", errors="replace"
-                )
-                out = (self.proc.stdout.read() if self.proc.stdout else b"").decode(
-                    "utf-8", errors="replace"
-                )
-                raise RuntimeError(
-                    f"HTTP server exited early (rc={self.proc.returncode}): "
-                    f"stderr={err!r} stdout={out!r}"
-                )
-            try:
-                status, payload = client.get_health()
-                if status == 200 and payload.get("status") == "healthy":
-                    return
-            except (OSError, ValueError):
-                pass
-            time.sleep(0.1)
-        raise TimeoutError(f"HTTP server at {self.base_url} did not become healthy in {timeout_s}s")
+        try:
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                if self.proc.poll() is not None:
+                    err = (self.proc.stderr.read() if self.proc.stderr else b"").decode(
+                        "utf-8", errors="replace"
+                    )
+                    out = (self.proc.stdout.read() if self.proc.stdout else b"").decode(
+                        "utf-8", errors="replace"
+                    )
+                    raise RuntimeError(
+                        f"HTTP server exited early (rc={self.proc.returncode}): "
+                        f"stderr={err!r} stdout={out!r}"
+                    )
+                try:
+                    status, payload = client.get_health()
+                    if status == 200 and payload.get("status") == "healthy":
+                        return
+                except (OSError, ValueError):
+                    pass
+                time.sleep(0.1)
+            raise TimeoutError(
+                f"HTTP server at {self.base_url} did not become healthy in {timeout_s}s"
+            )
+        except BaseException:
+            self.stop()
+            raise
 
     def stop(self) -> None:
         if self.proc is None:

@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 import time
 from collections.abc import Sequence
@@ -208,7 +209,7 @@ async def _run_http_competitor_adapter(
             question_date = str(it.get("question_date") or "").strip()
             is_abs = qid.endswith("_abs")
 
-            await client.post(
+            ing = await client.post(
                 f"{norm_url}/ingest",
                 json={
                     "question_id": qid,
@@ -216,6 +217,7 @@ async def _run_http_competitor_adapter(
                     "dates": it.get("haystack_dates", []),
                 },
             )
+            ing.raise_for_status()
             t0 = time.perf_counter()
             ret = await client.post(
                 f"{norm_url}/retrieve",
@@ -341,13 +343,16 @@ async def run_head_to_head(
                 endpoint_config=ep_cfg,
                 cache_dir=cache_dir,
                 max_budget_usd=max_budget_usd,
+                shared_spend_tracker=spend,
             )
             op_to_sys = {
                 "zero_llm_local_default": "archivist_v3_zero_llm",
                 "one_pass_async_consolidated": "archivist_v3_consolidated",
             }
+            per_pt = dp.get("per_point_outcomes", {})
             for pt in dp["operating_points"]:
-                sname = op_to_sys.get(pt["operating_point"], pt["operating_point"])
+                op_name = pt["operating_point"]
+                sname = op_to_sys.get(op_name, op_name)
                 rows.append(
                     {
                         "system": sname,
@@ -359,6 +364,9 @@ async def run_head_to_head(
                         "median_context_tokens": pt["median_context_tokens"],
                     }
                 )
+                pt_key = f"{op_name}@tok{pt['max_tokens']}"
+                if pt_key in per_pt:
+                    outcomes_by_system[sname] = dict(per_pt[pt_key])
 
         if "full_context" in systems:
             fc_row, fc_out = await _run_full_context_baseline(
@@ -426,6 +434,7 @@ async def run_head_to_head(
         "systems": rows,
         "pareto_frontier": pareto,
         "paired_tests": paired,
+        "spend": spend.summary(),
         "available_specs": {k: asdict(v) for k, v in COMPETITOR_SYSTEMS.items()},
     }
 
@@ -459,9 +468,9 @@ async def main(argv: Sequence[str] | None = None) -> int:
         concurrency=args.concurrency,
     )
     comp_urls = {
-        "mem0_oss": args.mem0_url,
-        "graphiti": args.graphiti_url,
-        "hindsight": args.hindsight_url,
+        "mem0_oss": args.mem0_url or os.environ.get("MEM0_BENCH_URL", ""),
+        "graphiti": args.graphiti_url or os.environ.get("GRAPHITI_BENCH_URL", ""),
+        "hindsight": args.hindsight_url or os.environ.get("HINDSIGHT_BENCH_URL", ""),
     }
     report = await run_head_to_head(
         data_file=args.data_file or None,
