@@ -809,4 +809,3 @@ $$;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_relationships_active_unique
     ON relationships (source_entity_id, target_entity_id, relation_type)
     WHERE expired_at IS NULL;
-
