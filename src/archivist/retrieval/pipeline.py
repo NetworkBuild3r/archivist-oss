@@ -414,6 +414,7 @@ class UnifiedRetrievalPipeline:
                     "kind": "fact",
                     "trust_tier": fact.trust_tier,
                     "valid_at": fact.valid_at or fact.created_at,
+                    "created_at": fact.created_at,
                     "score": round(self.graph_weight * max(0.2, fact.confidence), 6),
                     "channels": ["graph"],
                     "source_type": "graph_fact",
@@ -468,6 +469,7 @@ class UnifiedRetrievalPipeline:
                     "kind": "relationship",
                     "trust_tier": rel.trust_tier,
                     "valid_at": rel.valid_at or rel.created_at,
+                    "created_at": rel.created_at,
                     "score": round(self.graph_weight * hop_decay * max(0.2, rel.confidence), 6),
                     "channels": ["graph"],
                     "source_type": "graph_relationship",
@@ -552,10 +554,12 @@ class UnifiedRetrievalPipeline:
                 "source_type": s.get("source_type", "chunk"),
                 "trust_tier": s.get("trust_tier", "T1_AGENT"),
                 "valid_at": s.get("valid_at", ""),
+                "created_at": s.get("ingested_at") or s.get("created_at") or s.get("valid_at", ""),
                 "score": s.get("score", 0.0),
                 "channels": s.get("channels", []),
                 "tier_used": s.get("_packed_tier", s.get("tier_used", "l2")),
                 "text": s.get("tier_text", s.get("text", "")),
+                "summary": s.get("l0") or str(s.get("tier_text", s.get("text", "")))[:160],
                 "reranked": reranked,
             }
             for s in packed.sources

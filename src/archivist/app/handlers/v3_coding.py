@@ -469,24 +469,27 @@ async def _handle_memory_search(arguments: dict[str, Any]) -> list[TextContent]:
                 include_quarantined=False,
             )
         )
+        results = [
+            {
+                "id": s["id"],
+                "uri": f"archivist://{s['scope']}/memory/{s['id']}",
+                "scope": s["scope"],
+                "kind": s["kind"],
+                "trust_tier": s["trust_tier"],
+                "score": s.get("score", 0.0),
+                "text": s.get("text", ""),
+                "summary": s.get("summary") or str(s.get("text", ""))[:160],
+                "created_at": s.get("created_at") or s.get("valid_at", ""),
+                "valid_at": s.get("valid_at", ""),
+            }
+            for s in resp.sources[:limit]
+        ]
         return _json_text(
             {
                 "query": query,
                 "scopes": list(resp.scopes),
-                "count": len(resp.sources),
-                "results": [
-                    {
-                        "id": s["id"],
-                        "uri": f"archivist://{s['scope']}/memory/{s['id']}",
-                        "scope": s["scope"],
-                        "kind": s["kind"],
-                        "trust_tier": s["trust_tier"],
-                        "score": s.get("score", 0.0),
-                        "summary": s.get("summary", ""),
-                        "created_at": s.get("created_at", ""),
-                    }
-                    for s in resp.sources[:limit]
-                ],
+                "count": len(results),
+                "results": results,
             }
         )
 

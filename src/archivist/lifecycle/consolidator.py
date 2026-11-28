@@ -298,12 +298,17 @@ class AsyncSessionConsolidator:
         text = str(raw or "").strip()
         if not text:
             return fallback, False, 0
-        fw = self.firewall.scan(text, trust_tier=trust_tier)
-        if fw.quarantined:
-            return None, True, fw.redacted_count
-        cleaned = fw.text.strip()
-        if fw.redacted_count > 0 or not _IDENT_ALLOWLIST_RE.match(cleaned):
-            return fallback, False, fw.redacted_count
+        fw_raw = self.firewall.scan(text, trust_tier=trust_tier)
+        # Also scan with identifier delimiters split to spaces so underscore/hyphen/colon
+        # concatenated secrets or prompt injections cannot slip past \b-bounded patterns.
+        spaced = re.sub(r"[_:-]+", " ", text)
+        fw_sep = self.firewall.scan(spaced, trust_tier=trust_tier) if spaced != text else fw_raw
+        redacted = max(fw_raw.redacted_count, fw_sep.redacted_count)
+        if fw_raw.quarantined or fw_sep.quarantined:
+            return None, True, redacted
+        cleaned = fw_raw.text.strip()
+        if redacted > 0 or not _IDENT_ALLOWLIST_RE.match(cleaned):
+            return fallback, False, redacted
         return cleaned, False, 0
 
     async def enqueue(
