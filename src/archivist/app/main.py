@@ -353,6 +353,19 @@ async def _startup():
 
     _warn_if_no_access_control()
 
+    v3_repo_enabled = os.environ.get("ARCHIVIST_V3_REPOSITORY_ENABLED", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    if v3_repo_enabled and not (QDRANT_URL or "").strip():
+        from archivist.app.handlers.v3_coding import get_storage_repository
+
+        await get_storage_repository()
+        health.register("storage", healthy=True, detail="v3_repository_http")
+        logger.info("Archivist v3 HTTP repository mode active (Qdrant skipped)")
+        return
+
     ensure_qdrant_collection()
 
     # Initialise the OutboxProcessor singleton and register it globally so that
@@ -417,6 +430,12 @@ async def lifespan(_app: Starlette):
                 _background_tasks.clear()
                 await _pool_module.pool.close()
                 logger.info("Graph backend closed (%s)", _pool_module.pool.__class__.__name__)
+
+                from archivist.app.handlers import v3_coding as _v3_coding
+
+                if _v3_coding._STORAGE_REPO is not None:
+                    await _v3_coding._STORAGE_REPO.close()
+                    _v3_coding.set_storage_repository(None)
 
                 # Close the module-level embeddings/LLM httpx.AsyncClient singletons
                 # so graceful shutdown doesn't leak pooled sockets (INIT-022/SPEC-007, M6).

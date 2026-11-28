@@ -8,6 +8,7 @@
 #   test          → unit + regression (3.12 + 3.13) + AST GR-LAYER-001 guard
 #   integration   → integration + system on SQLite + live pgvector/pgvector:pg17 (0 skipped PG)
 #   coverage-gate → combined coverage ≥ 65% + PR diff-cover ≥ 80% (needs test + integration)
+#   conformance   → language-agnostic black-box protocol conformance suite (SPEC-017)
 #   package-smoke → 3-OS (ubuntu/macos/windows) wheel / CLI smoke
 #   chaos         → fault injection / adversarial (PRs to main)
 #   performance   → timing + >50ms asyncio stall watchdog gates (main pushes)
@@ -414,6 +415,41 @@ jobs:
         with:
           name: coverage-report
           path: coverage.xml
+          retention-days: 14
+
+# ─── Black-Box Protocol Conformance Suite (SPEC-017) ─────────────────────────
+  conformance:
+    name: Black-Box Conformance Suite (SPEC-017)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies + editable package
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-test.txt pytest-timeout
+          pip install --no-deps -e .
+
+      - name: Run language-agnostic black-box conformance suite
+        run: |
+          python -m pytest tests/conformance/ \
+            -m conformance \
+            --tb=short \
+            --timeout=120 \
+            --junitxml=test-results-conformance.xml \
+            -v
+
+      - name: Upload conformance test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-conformance
+          path: test-results-conformance.xml
           retention-days: 14
 
 # ─── 3-OS Packaging / CLI Smoke Test (INIT-025/SPEC-011) ─────────────────────
