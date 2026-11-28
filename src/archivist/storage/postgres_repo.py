@@ -22,24 +22,29 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from archivist.security.trust_tiers import (
     TrustTier,
+    TrustTierViolationError,
     assert_monotonic_supersession,
-    is_retrievable_by_default,
 )
 from archivist.storage.migrations import apply_postgres_migrations
 from archivist.storage.repository import (
     AuditEventRecord,
     ChunkHit,
     ChunkRecord,
+    ConsolidationApplyStats,
+    ConsolidationBatchWritePlan,
     EntityRecord,
     FactRecord,
     GraphNeighborhood,
     RelationshipRecord,
     ScopeInventory,
     compute_audit_entry_hash,
+    escape_like_pattern,
+    extract_storage_needles,
+    normalize_utc_iso,
+    now_utc_iso,
     validate_read_scopes,
     validate_tenant_scope,
 )
-from archivist.utils.chunking import NEEDLE_PATTERNS
 from archivist.utils.tokenizer import count_tokens
 from archivist.write.tiering import extract_l0_deterministic, extract_l1_query_window
 
@@ -53,7 +58,7 @@ def _format_pgvector(vec: Sequence[float]) -> str:
     return "[" + ",".join(f"{float(x):.8g}" for x in vec) + "]"
 
 
-_PG_FTS_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
+_PG_FTS_TOKEN_RE = re.compile(r"\w+", re.UNICODE)
 
 
 def _pg_tsquery_or(query: str) -> str:
@@ -69,15 +74,7 @@ def _pg_tsquery_or(query: str) -> str:
 
 
 def _extract_needles(text: str) -> list[tuple[str, str]]:
-    seen: set[str] = set()
-    out: list[tuple[str, str]] = []
-    for pat in NEEDLE_PATTERNS:
-        for match in pat.finditer(text or ""):
-            tok = match.group().strip()
-            if tok and len(tok) >= 3 and tok not in seen:
-                seen.add(tok)
-                out.append((tok, "token"))
-    return out
+    return extract_storage_needles(text)
 
 
 def _chunk_from_record(row: Any) -> ChunkRecord:
@@ -171,22 +168,51 @@ def _rel_from_record(row: Any, hop: int = 0) -> RelationshipRecord:
     )
 
 
-def _chunk_matches_bitemporal(
-    chunk: ChunkRecord,
+def _pg_bitemporal_chunk_clause(
+    alias: str,
     *,
     as_of: str | None,
     valid_at: str | None,
-) -> bool:
-    target_valid = valid_at or as_of
-    if target_valid is None:
-        return chunk.superseded_at is None
-    if chunk.valid_from:
-        if chunk.valid_from > target_valid:
-            return False
-        return not (chunk.valid_to and chunk.valid_to <= target_valid)
-    if chunk.ingested_at and chunk.ingested_at > target_valid:
-        return False
-    return not (chunk.superseded_at and chunk.superseded_at <= target_valid)
+    param_idx: int,
+) -> tuple[str, list[Any]]:
+    as_of_utc = normalize_utc_iso(as_of)
+    valid_at_utc = normalize_utc_iso(valid_at)
+
+    if as_of_utc is None and valid_at_utc is None:
+        now_iso = now_utc_iso()
+        p = f"${param_idx}"
+        clause = (
+            f"({alias}.superseded_at IS NULL "
+            f"AND ({alias}.valid_from = '' OR {alias}.valid_from <= {p}) "
+            f"AND ({alias}.valid_to IS NULL OR {alias}.valid_to = '' OR {alias}.valid_to > {p}))"
+        )
+        return clause, [now_iso]
+
+    if as_of_utc is not None and valid_at_utc is not None:
+        p_tx = f"${param_idx}"
+        p_val = f"${param_idx + 1}"
+        clause = (
+            f"({alias}.ingested_at <= {p_tx} "
+            f"AND ({alias}.superseded_at IS NULL OR {alias}.superseded_at = '' OR {alias}.superseded_at > {p_tx}) "
+            f"AND ({alias}.valid_from = '' OR {alias}.valid_from <= {p_val}) "
+            f"AND ({alias}.valid_to IS NULL OR {alias}.valid_to = '' OR {alias}.valid_to > {p_val}))"
+        )
+        return clause, [as_of_utc, valid_at_utc]
+
+    target = valid_at_utc or as_of_utc
+    assert target is not None
+    p = f"${param_idx}"
+    clause = (
+        f"(("
+        f"({alias}.valid_from <> '' AND {alias}.valid_from <= {p}) "
+        f"AND ({alias}.valid_to IS NULL OR {alias}.valid_to = '' OR {alias}.valid_to > {p})"
+        f") OR ("
+        f"{alias}.valid_from = '' "
+        f"AND {alias}.ingested_at <= {p} "
+        f"AND ({alias}.superseded_at IS NULL OR {alias}.superseded_at = '' OR {alias}.superseded_at > {p})"
+        f"))"
+    )
+    return clause, [target]
 
 
 def _pg_bitemporal_graph_clause(
@@ -196,9 +222,32 @@ def _pg_bitemporal_graph_clause(
     valid_at: str | None,
     param_idx: int,
 ) -> tuple[str, list[Any]]:
-    target_valid = valid_at or as_of
-    if target_valid is None:
-        return f"{alias}.expired_at IS NULL", []
+    as_of_utc = normalize_utc_iso(as_of)
+    valid_at_utc = normalize_utc_iso(valid_at)
+
+    if as_of_utc is None and valid_at_utc is None:
+        now_iso = now_utc_iso()
+        p = f"${param_idx}"
+        clause = (
+            f"({alias}.expired_at IS NULL "
+            f"AND ({alias}.valid_at IS NULL OR {alias}.valid_at = '' OR {alias}.valid_at <= {p}) "
+            f"AND ({alias}.invalid_at IS NULL OR {alias}.invalid_at = '' OR {alias}.invalid_at > {p}))"
+        )
+        return clause, [now_iso]
+
+    if as_of_utc is not None and valid_at_utc is not None:
+        p_tx = f"${param_idx}"
+        p_val = f"${param_idx + 1}"
+        clause = (
+            f"({alias}.created_at <= {p_tx} "
+            f"AND ({alias}.expired_at IS NULL OR {alias}.expired_at = '' OR {alias}.expired_at > {p_tx}) "
+            f"AND ({alias}.valid_at IS NULL OR {alias}.valid_at = '' OR {alias}.valid_at <= {p_val}) "
+            f"AND ({alias}.invalid_at IS NULL OR {alias}.invalid_at = '' OR {alias}.invalid_at > {p_val}))"
+        )
+        return clause, [as_of_utc, valid_at_utc]
+
+    target = valid_at_utc or as_of_utc
+    assert target is not None
     p = f"${param_idx}"
     clause = (
         f"(("
@@ -207,10 +256,10 @@ def _pg_bitemporal_graph_clause(
         f") OR ("
         f"({alias}.valid_at IS NULL OR {alias}.valid_at = '') "
         f"AND {alias}.created_at <= {p} "
-        f"AND ({alias}.expired_at IS NULL OR {alias}.expired_at > {p})"
+        f"AND ({alias}.expired_at IS NULL OR {alias}.expired_at = '' OR {alias}.expired_at > {p})"
         f"))"
     )
-    return clause, [target_valid]
+    return clause, [target]
 
 
 class PostgresRepository:
@@ -283,9 +332,10 @@ class PostgresRepository:
         if not (content or "").strip():
             raise ValueError("content must be non-empty")
 
-        now_iso = datetime.now(UTC).isoformat()
-        ev_time = event_time or now_iso
-        v_from = valid_from or ev_time
+        now_iso = now_utc_iso()
+        ev_time = normalize_utc_iso(event_time) or now_iso
+        v_from = normalize_utc_iso(valid_from) or ev_time
+        v_to = normalize_utc_iso(valid_to)
         cid = chunk_id or f"chk_{uuid.uuid4().hex[:12]}"
 
         def _prep_text_fields() -> tuple[str, str, int, list[tuple[str, str]]]:
@@ -302,36 +352,44 @@ class PostgresRepository:
 
         pool = self._require_pool()
         async with pool.acquire() as conn, conn.transaction():
-            if chunk_id is not None:
-                existing = await conn.fetchrow(
-                    "SELECT trust_tier FROM v3_chunks WHERE id = $1 AND tenant_id = $2",
-                    cid,
-                    tid,
-                )
-                if existing is not None:
-                    assert_monotonic_supersession(
-                        trust_tier, TrustTier(str(existing["trust_tier"]))
+            existing = await conn.fetchrow(
+                "SELECT tenant_id, scope_id, trust_tier, suppressed FROM v3_chunks WHERE id = $1",
+                cid,
+            )
+            if existing is not None:
+                if (str(existing["tenant_id"]), str(existing["scope_id"])) != (tid, sid):
+                    raise PermissionError(
+                        f"Chunk id {cid!r} belongs to another tenant/scope and cannot be overwritten"
                     )
+                if bool(existing["suppressed"]):
+                    raise PermissionError(
+                        f"Chunk id {cid!r} is suppressed and cannot be overwritten"
+                    )
+                assert_monotonic_supersession(trust_tier, TrustTier(str(existing["trust_tier"])))
 
             if supersedes_id:
                 prev = await conn.fetchrow(
-                    "SELECT trust_tier FROM v3_chunks WHERE id = $1 AND tenant_id = $2",
+                    "SELECT tenant_id, scope_id, trust_tier FROM v3_chunks WHERE id = $1",
                     supersedes_id,
-                    tid,
                 )
                 if prev is not None:
+                    if (str(prev["tenant_id"]), str(prev["scope_id"])) != (tid, sid):
+                        raise PermissionError(
+                            f"Cannot supersede chunk {supersedes_id!r} from another tenant/scope"
+                        )
                     assert_monotonic_supersession(trust_tier, TrustTier(str(prev["trust_tier"])))
                 await conn.execute(
                     "UPDATE v3_chunks "
                     "SET superseded_at = $1, "
                     "    valid_to = COALESCE(NULLIF(valid_to, ''), $2), "
                     "    updated_at = $3 "
-                    "WHERE id = $4 AND tenant_id = $5 AND superseded_at IS NULL",
+                    "WHERE id = $4 AND tenant_id = $5 AND scope_id = $6 AND superseded_at IS NULL",
                     now_iso,
                     v_from,
                     now_iso,
                     supersedes_id,
                     tid,
+                    sid,
                 )
 
             row = await conn.fetchrow(
@@ -350,8 +408,6 @@ class PostgresRepository:
                     $18, $19, $20
                 )
                 ON CONFLICT (id) DO UPDATE SET
-                    tenant_id = EXCLUDED.tenant_id,
-                    scope_id = EXCLUDED.scope_id,
                     content = EXCLUDED.content,
                     l0 = EXCLUDED.l0,
                     l1 = EXCLUDED.l1,
@@ -363,9 +419,8 @@ class PostgresRepository:
                     event_time = EXCLUDED.event_time,
                     valid_from = EXCLUDED.valid_from,
                     valid_to = EXCLUDED.valid_to,
+                    superseded_at = NULL,
                     supersedes_id = EXCLUDED.supersedes_id,
-                    suppressed = 0,
-                    suppress_reason = '',
                     quarantine_reasons_json = EXCLUDED.quarantine_reasons_json,
                     content_hash = EXCLUDED.content_hash,
                     token_count = EXCLUDED.token_count,
@@ -385,7 +440,7 @@ class PostgresRepository:
                 source_client,
                 ev_time,
                 v_from,
-                valid_to,
+                v_to,
                 now_iso,
                 supersedes_id,
                 json.dumps(q_reasons),
@@ -430,6 +485,8 @@ class PostgresRepository:
                     vec_lit,
                     now_iso,
                 )
+            elif existing is not None:
+                await conn.execute("DELETE FROM v3_chunk_vectors WHERE chunk_id = $1", cid)
 
         if row is None:
             raise RuntimeError(f"Inserted v3_chunks row {cid!r} not found")
@@ -453,7 +510,7 @@ class PostgresRepository:
         if norm_mode not in ("suppress", "delete"):
             raise ValueError(f"mode must be 'suppress' or 'delete', got {mode!r}")
 
-        now_iso = datetime.now(UTC).isoformat()
+        now_iso = now_utc_iso()
         pool = self._require_pool()
         async with pool.acquire() as conn, conn.transaction():
             existing = await conn.fetchrow(
@@ -501,15 +558,17 @@ class PostgresRepository:
                     sid,
                 )
                 await conn.execute(
-                    "UPDATE v3_facts SET suppressed = 1 "
-                    "WHERE source_chunk_id = $1 AND tenant_id = $2 AND scope_id = $3",
+                    "UPDATE v3_facts SET suppressed = 1, expired_at = COALESCE(expired_at, $1) "
+                    "WHERE source_chunk_id = $2 AND tenant_id = $3 AND scope_id = $4",
+                    now_iso,
                     chunk_id,
                     tid,
                     sid,
                 )
                 await conn.execute(
-                    "UPDATE v3_relationships SET suppressed = 1 "
-                    "WHERE source_chunk_id = $1 AND tenant_id = $2 AND scope_id = $3",
+                    "UPDATE v3_relationships SET suppressed = 1, expired_at = COALESCE(expired_at, $1) "
+                    "WHERE source_chunk_id = $2 AND tenant_id = $3 AND scope_id = $4",
+                    now_iso,
                     chunk_id,
                     tid,
                     sid,
@@ -564,43 +623,49 @@ class PostgresRepository:
             return []
         tid, clean_scopes = validate_read_scopes(tenant_id, scopes)
         vec_lit = _format_pgvector(query_vector)
-        fetch_limit = max(limit * 4, 32)
+        params: list[Any] = [vec_lit, tid, clean_scopes, len(query_vector)]
+        extra_clauses: list[str] = []
+        if not include_quarantined:
+            extra_clauses.append("c.trust_tier <> 'T3_QUARANTINED'")
+        if kind:
+            params.append(kind)
+            extra_clauses.append(f"c.kind = ${len(params)}")
+        bt_sql, bt_params = _pg_bitemporal_chunk_clause(
+            "c", as_of=as_of, valid_at=valid_at, param_idx=len(params) + 1
+        )
+        params.extend(bt_params)
+        extra_clauses.append(bt_sql)
+        params.append(limit)
+        limit_idx = len(params)
+        extra_sql = " AND " + " AND ".join(extra_clauses) if extra_clauses else ""
+
         pool = self._require_pool()
         async with pool.acquire() as conn:
             rows = await conn.fetch(
-                """
+                f"""
                 SELECT c.*, (1.0 - (v.embedding <=> $1::vector)) AS sim_score
                 FROM v3_chunk_vectors v
                 JOIN v3_chunks c ON c.id = v.chunk_id
                 WHERE v.tenant_id = $2
                   AND v.scope_id = ANY($3::text[])
                   AND v.vector_dim = $4
-                  AND c.suppressed = 0
+                  AND c.tenant_id = $2
+                  AND c.scope_id = ANY($3::text[])
+                  AND c.suppressed = 0{extra_sql}
                 ORDER BY v.embedding <=> $1::vector ASC
-                LIMIT $5
+                LIMIT ${limit_idx}
                 """,
-                vec_lit,
-                tid,
-                clean_scopes,
-                len(query_vector),
-                fetch_limit,
+                *params,
             )
 
-        out: list[ChunkHit] = []
-        for r in rows:
-            chunk = _chunk_from_record(r)
-            if not include_quarantined and not is_retrievable_by_default(chunk.trust_tier):
-                continue
-            if kind and chunk.kind != kind:
-                continue
-            if not _chunk_matches_bitemporal(chunk, as_of=as_of, valid_at=valid_at):
-                continue
-            out.append(
-                ChunkHit(chunk=chunk, score=round(float(r["sim_score"]), 6), channel="vector")
+        return [
+            ChunkHit(
+                chunk=_chunk_from_record(r),
+                score=round(float(r["sim_score"]), 6),
+                channel="vector",
             )
-            if len(out) >= limit:
-                break
-        return out
+            for r in rows
+        ]
 
     # ------------------------------------------------------------------
     # 5. search_fts
@@ -624,11 +689,26 @@ class PostgresRepository:
         tsq = _pg_tsquery_or(query)
         if not tsq:
             return []
-        fetch_limit = max(limit * 4, 32)
+        params: list[Any] = [tsq, tid, clean_scopes]
+        extra_clauses: list[str] = []
+        if not include_quarantined:
+            extra_clauses.append("c.trust_tier <> 'T3_QUARANTINED'")
+        if kind:
+            params.append(kind)
+            extra_clauses.append(f"c.kind = ${len(params)}")
+        bt_sql, bt_params = _pg_bitemporal_chunk_clause(
+            "c", as_of=as_of, valid_at=valid_at, param_idx=len(params) + 1
+        )
+        params.extend(bt_params)
+        extra_clauses.append(bt_sql)
+        params.append(limit)
+        limit_idx = len(params)
+        extra_sql = " AND " + " AND ".join(extra_clauses) if extra_clauses else ""
+
         pool = self._require_pool()
         async with pool.acquire() as conn:
             rows = await conn.fetch(
-                """
+                f"""
                 SELECT c.*,
                        GREATEST(
                            ts_rank_cd(c.fts_vector, to_tsquery('english', $1)),
@@ -637,33 +717,25 @@ class PostgresRepository:
                 FROM v3_chunks c
                 WHERE c.tenant_id = $2
                   AND c.scope_id = ANY($3::text[])
-                  AND c.suppressed = 0
+                  AND c.suppressed = 0{extra_sql}
                   AND (
                       c.fts_vector @@ to_tsquery('english', $1)
                       OR c.fts_vector_simple @@ to_tsquery('simple', $1)
                   )
                 ORDER BY bm25_score DESC
-                LIMIT $4
+                LIMIT ${limit_idx}
                 """,
-                tsq,
-                tid,
-                clean_scopes,
-                fetch_limit,
+                *params,
             )
 
-        out: list[ChunkHit] = []
-        for r in rows:
-            chunk = _chunk_from_record(r)
-            if not include_quarantined and not is_retrievable_by_default(chunk.trust_tier):
-                continue
-            if kind and chunk.kind != kind:
-                continue
-            if not _chunk_matches_bitemporal(chunk, as_of=as_of, valid_at=valid_at):
-                continue
-            out.append(ChunkHit(chunk=chunk, score=round(float(r["bm25_score"]), 6), channel="fts"))
-            if len(out) >= limit:
-                break
-        return out
+        return [
+            ChunkHit(
+                chunk=_chunk_from_record(r),
+                score=round(float(r["bm25_score"]), 6),
+                channel="fts",
+            )
+            for r in rows
+        ]
 
     # ------------------------------------------------------------------
     # 6. search_needles
@@ -679,6 +751,7 @@ class PostgresRepository:
         as_of: str | None = None,
         valid_at: str | None = None,
         include_quarantined: bool = False,
+        kind: str | None = None,
     ) -> list[ChunkHit]:
         if limit <= 0:
             return []
@@ -686,10 +759,26 @@ class PostgresRepository:
         clean_tokens = list(dict.fromkeys(str(t).strip() for t in tokens if str(t).strip()))
         if not clean_tokens:
             return []
+        params: list[Any] = [tid, clean_scopes, clean_tokens]
+        extra_clauses: list[str] = []
+        if not include_quarantined:
+            extra_clauses.append("c.trust_tier <> 'T3_QUARANTINED'")
+        if kind:
+            params.append(kind)
+            extra_clauses.append(f"c.kind = ${len(params)}")
+        bt_sql, bt_params = _pg_bitemporal_chunk_clause(
+            "c", as_of=as_of, valid_at=valid_at, param_idx=len(params) + 1
+        )
+        params.extend(bt_params)
+        extra_clauses.append(bt_sql)
+        params.append(limit)
+        limit_idx = len(params)
+        extra_sql = " AND " + " AND ".join(extra_clauses) if extra_clauses else ""
+
         pool = self._require_pool()
         async with pool.acquire() as conn:
             rows = await conn.fetch(
-                """
+                f"""
                 SELECT c.*, COUNT(DISTINCT n.token) AS match_count
                 FROM v3_needles n
                 JOIN v3_chunks c ON c.id = n.chunk_id
@@ -697,33 +786,24 @@ class PostgresRepository:
                   AND n.scope_id = ANY($2::text[])
                   AND n.token = ANY($3::text[])
                   AND c.tenant_id = $1
-                  AND c.suppressed = 0
+                  AND c.scope_id = ANY($2::text[])
+                  AND c.suppressed = 0{extra_sql}
                 GROUP BY c.id
                 ORDER BY match_count DESC, c.ingested_at DESC
-                LIMIT $4
+                LIMIT ${limit_idx}
                 """,
-                tid,
-                clean_scopes,
-                clean_tokens,
-                max(limit * 3, 24),
+                *params,
             )
 
-        out: list[ChunkHit] = []
         denom = float(len(clean_tokens))
-        for r in rows:
-            chunk = _chunk_from_record(r)
-            if not include_quarantined and not is_retrievable_by_default(chunk.trust_tier):
-                continue
-            if not _chunk_matches_bitemporal(chunk, as_of=as_of, valid_at=valid_at):
-                continue
-            out.append(
-                ChunkHit(
-                    chunk=chunk, score=round(float(r["match_count"]) / denom, 6), channel="needle"
-                )
+        return [
+            ChunkHit(
+                chunk=_chunk_from_record(r),
+                score=round(float(r["match_count"]) / denom, 6),
+                channel="needle",
             )
-            if len(out) >= limit:
-                break
-        return out
+            for r in rows
+        ]
 
     # ------------------------------------------------------------------
     # 7. upsert_entity
@@ -742,7 +822,7 @@ class PostgresRepository:
         clean_name = (name or "").strip()
         if not clean_name:
             raise ValueError("entity name must be non-empty")
-        now_iso = datetime.now(UTC).isoformat()
+        now_iso = now_utc_iso()
         meta_json = json.dumps(metadata or {}, sort_keys=True)
         pool = self._require_pool()
         async with pool.acquire() as conn, conn.transaction():
@@ -801,8 +881,9 @@ class PostgresRepository:
         tid, sid = validate_tenant_scope(tenant_id, scope_id)
         if not (fact_text or "").strip():
             raise ValueError("fact_text must be non-empty")
-        now_iso = datetime.now(UTC).isoformat()
-        eff_valid_at = valid_at if valid_at is not None else now_iso
+        now_iso = now_utc_iso()
+        eff_valid_at = normalize_utc_iso(valid_at) if valid_at is not None else now_iso
+        eff_invalid_at = normalize_utc_iso(invalid_at)
 
         pool = self._require_pool()
         async with pool.acquire() as conn, conn.transaction():
@@ -849,7 +930,7 @@ class PostgresRepository:
                 trust_tier.value,
                 float(confidence),
                 eff_valid_at,
-                invalid_at,
+                eff_invalid_at,
                 now_iso,
                 supersedes_id,
             )
@@ -888,8 +969,9 @@ class PostgresRepository:
         rel_type = (relation_type or "").strip()
         if not rel_type:
             raise ValueError("relation_type must be non-empty")
-        now_iso = datetime.now(UTC).isoformat()
-        eff_valid_at = valid_at if valid_at is not None else now_iso
+        now_iso = now_utc_iso()
+        eff_valid_at = normalize_utc_iso(valid_at) if valid_at is not None else now_iso
+        eff_invalid_at = normalize_utc_iso(invalid_at)
 
         pool = self._require_pool()
         async with pool.acquire() as conn, conn.transaction():
@@ -898,7 +980,7 @@ class PostgresRepository:
                 "SELECT id, trust_tier FROM v3_relationships "
                 "WHERE tenant_id = $1 AND scope_id = $2 "
                 "AND source_entity_id = $3 AND target_entity_id = $4 "
-                "AND relation_type = $5 AND expired_at IS NULL",
+                "AND relation_type = $5 AND expired_at IS NULL AND suppressed = 0",
                 tid,
                 sid,
                 source_entity_id,
@@ -1000,7 +1082,7 @@ class PostgresRepository:
                 trust_tier.value,
                 float(confidence),
                 eff_valid_at,
-                invalid_at,
+                eff_invalid_at,
                 now_iso,
                 target_prev_id,
             )
@@ -1041,24 +1123,26 @@ class PostgresRepository:
         async with pool.acquire() as conn:
             clean_terms = [t.strip() for t in seed_terms if t and len(t.strip()) >= 2][:16]
             for term in clean_terms:
+                escaped = escape_like_pattern(term)
                 rows = await conn.fetch(
                     "SELECT id FROM v3_entities "
                     "WHERE tenant_id = $1 AND scope_id = ANY($2::text[]) "
-                    "AND name ILIKE $3 "
+                    "AND name ILIKE $3 ESCAPE '\\' "
                     "ORDER BY mention_count DESC LIMIT 5",
                     tid,
                     clean_scopes,
-                    f"%{term}%",
+                    f"%{escaped}%",
                 )
                 for r in rows:
                     seed_eids.add(int(r["id"]))
 
+            seed_trust_sql = "" if include_quarantined else " AND trust_tier <> 'T3_QUARANTINED'"
             clean_cids = [c.strip() for c in seed_chunk_ids if c and c.strip()][:24]
             if clean_cids:
                 f_rows = await conn.fetch(
                     "SELECT DISTINCT entity_id FROM v3_facts "
                     "WHERE tenant_id = $1 AND scope_id = ANY($2::text[]) "
-                    "AND source_chunk_id = ANY($3::text[]) AND suppressed = 0",
+                    f"AND source_chunk_id = ANY($3::text[]) AND suppressed = 0{seed_trust_sql}",
                     tid,
                     clean_scopes,
                     clean_cids,
@@ -1068,7 +1152,7 @@ class PostgresRepository:
                 r_rows = await conn.fetch(
                     "SELECT source_entity_id, target_entity_id FROM v3_relationships "
                     "WHERE tenant_id = $1 AND scope_id = ANY($2::text[]) "
-                    "AND source_chunk_id = ANY($3::text[]) AND suppressed = 0",
+                    f"AND source_chunk_id = ANY($3::text[]) AND suppressed = 0{seed_trust_sql}",
                     tid,
                     clean_scopes,
                     clean_cids,
@@ -1286,7 +1370,7 @@ class PostgresRepository:
     ) -> AuditEventRecord:
         tid, sid = validate_tenant_scope(tenant_id, scope_id)
         eid = f"aud_{uuid.uuid4().hex[:16]}"
-        now_iso = datetime.now(UTC).isoformat()
+        now_iso = now_utc_iso()
         payload_dict = dict(payload or {})
         payload_json = json.dumps(payload_dict, sort_keys=True, separators=(",", ":"))
 
@@ -1357,7 +1441,7 @@ class PostgresRepository:
     ) -> str:
         tid, sid = validate_tenant_scope(tenant_id, scope_id)
         qid = f"cq_{uuid.uuid4().hex[:12]}"
-        now_iso = datetime.now(UTC).isoformat()
+        now_iso = now_utc_iso()
         pool = self._require_pool()
         async with pool.acquire() as conn, conn.transaction():
             await conn.execute(
@@ -1384,61 +1468,130 @@ class PostgresRepository:
         worker_id: str = "worker",
         limit: int = 12,
         claim_ttl_seconds: int = 120,
+        max_retries: int = 3,
+        debounce_seconds: float = 0.0,
     ) -> list[tuple[str, str, ChunkRecord]]:
         tid, sid = validate_tenant_scope(tenant_id, scope_id)
         now = datetime.now(UTC)
-        now_iso = now.isoformat()
-        stale_cutoff = (now - timedelta(seconds=claim_ttl_seconds)).isoformat()
+        now_iso = normalize_utc_iso(now)
+        assert now_iso is not None
+        stale_cutoff = normalize_utc_iso(now - timedelta(seconds=claim_ttl_seconds))
+        assert stale_cutoff is not None
+        eff_max_retries = max(1, int(max_retries))
+        debounce_cutoff = (
+            normalize_utc_iso(now - timedelta(seconds=float(debounce_seconds)))
+            if debounce_seconds > 0.0
+            else now_iso
+        )
+        assert debounce_cutoff is not None
+        eff_limit = max(1, int(limit))
         pool = self._require_pool()
 
         async with pool.acquire() as conn, conn.transaction():
-            await conn.execute(
-                "UPDATE v3_consolidation_queue "
-                "SET status = 'pending', claimed_by = '', claimed_at = NULL "
-                "WHERE status = 'claimed' AND claimed_at < $1",
-                stale_cutoff,
-            )
-            target_session = session_id
-            if not target_session:
-                target_session = await conn.fetchval(
-                    "SELECT session_id FROM v3_consolidation_queue "
-                    "WHERE tenant_id = $1 AND scope_id = $2 AND status = 'pending' "
-                    "ORDER BY created_at ASC LIMIT 1",
+            # Scoped stale-claim reclaim with retry_count increment & failure cap.
+            if session_id:
+                await conn.execute(
+                    """
+                    UPDATE v3_consolidation_queue
+                    SET retry_count = retry_count + 1,
+                        status = CASE WHEN retry_count + 1 >= $1 THEN 'failed' ELSE 'pending' END,
+                        error = CASE WHEN retry_count + 1 >= $1 THEN 'claim_lease_expired_max_retries' ELSE error END,
+                        claimed_by = '',
+                        claimed_at = NULL
+                    WHERE tenant_id = $2 AND scope_id = $3 AND session_id = $4
+                      AND status = 'claimed' AND claimed_at < $5
+                    """,
+                    eff_max_retries,
                     tid,
                     sid,
+                    session_id,
+                    stale_cutoff,
                 )
-                if not target_session:
-                    return []
+                q_rows = await conn.fetch(
+                    """
+                    UPDATE v3_consolidation_queue
+                    SET status = 'claimed', claimed_by = $1, claimed_at = $2
+                    WHERE id IN (
+                        SELECT id FROM v3_consolidation_queue
+                        WHERE tenant_id = $3 AND scope_id = $4 AND session_id = $5
+                          AND status = 'pending' AND created_at <= $6
+                        ORDER BY created_at ASC
+                        LIMIT $7
+                        FOR UPDATE SKIP LOCKED
+                    )
+                    RETURNING id, chunk_id, session_id
+                    """,
+                    worker_id,
+                    now_iso,
+                    tid,
+                    sid,
+                    session_id,
+                    debounce_cutoff,
+                    eff_limit,
+                )
+            else:
+                await conn.execute(
+                    """
+                    UPDATE v3_consolidation_queue
+                    SET retry_count = retry_count + 1,
+                        status = CASE WHEN retry_count + 1 >= $1 THEN 'failed' ELSE 'pending' END,
+                        error = CASE WHEN retry_count + 1 >= $1 THEN 'claim_lease_expired_max_retries' ELSE error END,
+                        claimed_by = '',
+                        claimed_at = NULL
+                    WHERE tenant_id = $2 AND scope_id = $3
+                      AND status = 'claimed' AND claimed_at < $4
+                    """,
+                    eff_max_retries,
+                    tid,
+                    sid,
+                    stale_cutoff,
+                )
+                # Single-statement CTE picks an uncontended session via FOR UPDATE SKIP LOCKED
+                # so concurrent workers claim distinct sessions without starving each other.
+                q_rows = await conn.fetch(
+                    """
+                    WITH candidate_session AS (
+                        SELECT session_id
+                        FROM v3_consolidation_queue
+                        WHERE tenant_id = $3 AND scope_id = $4
+                          AND status = 'pending' AND created_at <= $5
+                        ORDER BY created_at ASC
+                        LIMIT 1
+                        FOR UPDATE SKIP LOCKED
+                    ),
+                    to_claim AS (
+                        SELECT q.id
+                        FROM v3_consolidation_queue q
+                        JOIN candidate_session cs ON cs.session_id = q.session_id
+                        WHERE q.tenant_id = $3 AND q.scope_id = $4
+                          AND q.status = 'pending' AND q.created_at <= $5
+                        ORDER BY q.created_at ASC
+                        LIMIT $6
+                        FOR UPDATE SKIP LOCKED
+                    )
+                    UPDATE v3_consolidation_queue q
+                    SET status = 'claimed', claimed_by = $1, claimed_at = $2
+                    FROM to_claim tc
+                    WHERE q.id = tc.id
+                    RETURNING q.id, q.chunk_id, q.session_id
+                    """,
+                    worker_id,
+                    now_iso,
+                    tid,
+                    sid,
+                    debounce_cutoff,
+                    eff_limit,
+                )
 
-            q_rows = await conn.fetch(
-                """
-                UPDATE v3_consolidation_queue
-                SET status = 'claimed', claimed_by = $1, claimed_at = $2
-                WHERE id IN (
-                    SELECT id FROM v3_consolidation_queue
-                    WHERE tenant_id = $3 AND scope_id = $4 AND session_id = $5
-                      AND status = 'pending'
-                    ORDER BY created_at ASC
-                    LIMIT $6
-                    FOR UPDATE SKIP LOCKED
-                )
-                RETURNING id, chunk_id, session_id
-                """,
-                worker_id,
-                now_iso,
-                tid,
-                sid,
-                str(target_session),
-                max(1, int(limit)),
-            )
             if not q_rows:
                 return []
 
             chunk_ids = [str(r["chunk_id"]) for r in q_rows]
             c_rows = await conn.fetch(
-                "SELECT * FROM v3_chunks WHERE id = ANY($1::text[]) AND tenant_id = $2",
+                "SELECT * FROM v3_chunks WHERE id = ANY($1::text[]) AND tenant_id = $2 AND scope_id = $3",
                 chunk_ids,
                 tid,
+                sid,
             )
             by_cid = {str(r["id"]): _chunk_from_record(r) for r in c_rows}
 
@@ -1449,19 +1602,30 @@ class PostgresRepository:
                 claimed.append((str(qr["id"]), str(qr["session_id"]), ch))
         return claimed
 
-    async def complete_consolidation_batch(self, queue_ids: Sequence[str]) -> int:
+    async def complete_consolidation_batch(
+        self, queue_ids: Sequence[str], *, worker_id: str | None = None
+    ) -> int:
         ids = [str(q) for q in queue_ids if q]
         if not ids:
             return 0
-        now_iso = datetime.now(UTC).isoformat()
+        now_iso = now_utc_iso()
         pool = self._require_pool()
         async with pool.acquire() as conn, conn.transaction():
-            status = await conn.execute(
-                "UPDATE v3_consolidation_queue SET status = 'completed', completed_at = $1 "
-                "WHERE id = ANY($2::text[]) AND status = 'claimed'",
-                now_iso,
-                ids,
-            )
+            if worker_id is not None:
+                status = await conn.execute(
+                    "UPDATE v3_consolidation_queue SET status = 'completed', completed_at = $1 "
+                    "WHERE id = ANY($2::text[]) AND status = 'claimed' AND claimed_by = $3",
+                    now_iso,
+                    ids,
+                    worker_id,
+                )
+            else:
+                status = await conn.execute(
+                    "UPDATE v3_consolidation_queue SET status = 'completed', completed_at = $1 "
+                    "WHERE id = ANY($2::text[]) AND status = 'claimed'",
+                    now_iso,
+                    ids,
+                )
         try:
             return int(str(status).rsplit(" ", 1)[-1])
         except (ValueError, AttributeError):
@@ -1473,26 +1637,74 @@ class PostgresRepository:
         *,
         error: str = "",
         max_retries: int = 3,
+        worker_id: str | None = None,
+        defer: bool = False,
     ) -> int:
         ids = [str(q) for q in queue_ids if q]
         if not ids:
             return 0
         pool = self._require_pool()
         async with pool.acquire() as conn, conn.transaction():
-            status = await conn.execute(
-                """
-                UPDATE v3_consolidation_queue
-                SET retry_count = retry_count + 1,
-                    error = $1,
-                    status = CASE WHEN retry_count + 1 >= $2 THEN 'failed' ELSE 'pending' END,
-                    claimed_by = '',
-                    claimed_at = NULL
-                WHERE id = ANY($3::text[]) AND status = 'claimed'
-                """,
-                error[:1000],
-                max(1, int(max_retries)),
-                ids,
-            )
+            if defer:
+                if worker_id is not None:
+                    status = await conn.execute(
+                        """
+                        UPDATE v3_consolidation_queue
+                        SET status = 'pending',
+                            error = $1,
+                            claimed_by = '',
+                            claimed_at = NULL
+                        WHERE id = ANY($2::text[]) AND status = 'claimed' AND claimed_by = $3
+                        """,
+                        error[:1000],
+                        ids,
+                        worker_id,
+                    )
+                else:
+                    status = await conn.execute(
+                        """
+                        UPDATE v3_consolidation_queue
+                        SET status = 'pending',
+                            error = $1,
+                            claimed_by = '',
+                            claimed_at = NULL
+                        WHERE id = ANY($2::text[]) AND status = 'claimed'
+                        """,
+                        error[:1000],
+                        ids,
+                    )
+            else:
+                if worker_id is not None:
+                    status = await conn.execute(
+                        """
+                        UPDATE v3_consolidation_queue
+                        SET retry_count = retry_count + 1,
+                            error = $1,
+                            status = CASE WHEN retry_count + 1 >= $2 THEN 'failed' ELSE 'pending' END,
+                            claimed_by = '',
+                            claimed_at = NULL
+                        WHERE id = ANY($3::text[]) AND status = 'claimed' AND claimed_by = $4
+                        """,
+                        error[:1000],
+                        max(1, int(max_retries)),
+                        ids,
+                        worker_id,
+                    )
+                else:
+                    status = await conn.execute(
+                        """
+                        UPDATE v3_consolidation_queue
+                        SET retry_count = retry_count + 1,
+                            error = $1,
+                            status = CASE WHEN retry_count + 1 >= $2 THEN 'failed' ELSE 'pending' END,
+                            claimed_by = '',
+                            claimed_at = NULL
+                        WHERE id = ANY($3::text[]) AND status = 'claimed'
+                        """,
+                        error[:1000],
+                        max(1, int(max_retries)),
+                        ids,
+                    )
         try:
             return int(str(status).rsplit(" ", 1)[-1])
         except (ValueError, AttributeError):
@@ -1535,7 +1747,7 @@ class PostgresRepository:
         tokens_used: int,
     ) -> None:
         tid, sid = validate_tenant_scope(tenant_id, scope_id)
-        now_iso = datetime.now(UTC).isoformat()
+        now_iso = now_utc_iso()
         pool = self._require_pool()
         async with pool.acquire() as conn, conn.transaction():
             await conn.execute(
@@ -1564,11 +1776,23 @@ class PostgresRepository:
         scope_id: str,
         l0: str,
         l1: str,
+        challenger_tier: TrustTier | None = None,
     ) -> None:
         tid, sid = validate_tenant_scope(tenant_id, scope_id)
-        now_iso = datetime.now(UTC).isoformat()
+        now_iso = now_utc_iso()
         pool = self._require_pool()
         async with pool.acquire() as conn, conn.transaction():
+            row = await conn.fetchrow(
+                "SELECT trust_tier, suppressed FROM v3_chunks "
+                "WHERE id = $1 AND tenant_id = $2 AND scope_id = $3",
+                chunk_id,
+                tid,
+                sid,
+            )
+            if row is None or bool(row["suppressed"]):
+                return
+            if challenger_tier is not None:
+                assert_monotonic_supersession(challenger_tier, TrustTier(str(row["trust_tier"])))
             await conn.execute(
                 "UPDATE v3_chunks SET l0 = $1, l1 = $2, updated_at = $3 "
                 "WHERE id = $4 AND tenant_id = $5 AND scope_id = $6",
@@ -1580,6 +1804,392 @@ class PostgresRepository:
                 sid,
             )
 
+    async def apply_consolidation_batch(
+        self, plan: ConsolidationBatchWritePlan
+    ) -> ConsolidationApplyStats:
+        """Apply an entire validated consolidation batch inside ONE atomic Postgres transaction."""
+        tid, sid = validate_tenant_scope(plan.tenant_id, plan.scope_id)
+        now_iso = now_utc_iso()
+        stats = ConsolidationApplyStats()
+        pool = self._require_pool()
+
+        async with pool.acquire() as conn, conn.transaction():
+            q_ids = [str(q) for q in plan.queue_ids if q]
+            if q_ids:
+                owned = int(
+                    await conn.fetchval(
+                        "SELECT COUNT(*) FROM v3_consolidation_queue "
+                        "WHERE id = ANY($1::text[]) AND status = 'claimed' AND claimed_by = $2",
+                        q_ids,
+                        plan.worker_id,
+                    )
+                    or 0
+                )
+                if owned != len(q_ids):
+                    raise RuntimeError(
+                        f"consolidation_lease_lost: worker {plan.worker_id!r} owns "
+                        f"{owned}/{len(q_ids)} rows"
+                    )
+
+            entity_ids: dict[str, int] = {}
+
+            async def _ensure_ent(name: str, entity_type: str = "concept") -> int:
+                key = name.lower()
+                if key in entity_ids:
+                    return entity_ids[key]
+                eid_val = await conn.fetchval(
+                    """
+                    INSERT INTO v3_entities (
+                        tenant_id, scope_id, name, entity_type, mention_count,
+                        metadata_json, first_seen, last_seen
+                    ) VALUES ($1, $2, $3, $4, 1, '{}', $5, $6)
+                    ON CONFLICT (tenant_id, scope_id, name) DO UPDATE SET
+                        mention_count = v3_entities.mention_count + 1,
+                        entity_type = CASE
+                            WHEN EXCLUDED.entity_type <> 'concept' THEN EXCLUDED.entity_type
+                            ELSE v3_entities.entity_type
+                        END,
+                        last_seen = EXCLUDED.last_seen
+                    RETURNING id
+                    """,
+                    tid,
+                    sid,
+                    name,
+                    entity_type or "concept",
+                    now_iso,
+                    now_iso,
+                )
+                eid = int(eid_val)
+                entity_ids[key] = eid
+                stats.entities_upserted += 1
+                return eid
+
+            # 1. Chunk L0/L1 summaries (strict monotonic trust check).
+            for s in plan.summaries:
+                crow = await conn.fetchrow(
+                    "SELECT trust_tier, suppressed FROM v3_chunks "
+                    "WHERE id = $1 AND tenant_id = $2 AND scope_id = $3",
+                    s.chunk_id,
+                    tid,
+                    sid,
+                )
+                if crow is None or bool(crow["suppressed"]):
+                    continue
+                try:
+                    assert_monotonic_supersession(
+                        s.challenger_tier, TrustTier(str(crow["trust_tier"]))
+                    )
+                except TrustTierViolationError:
+                    stats.supersessions_blocked += 1
+                    continue
+                await conn.execute(
+                    "UPDATE v3_chunks SET l0 = $1, l1 = $2, updated_at = $3 "
+                    "WHERE id = $4 AND tenant_id = $5 AND scope_id = $6",
+                    s.l0,
+                    s.l1,
+                    now_iso,
+                    s.chunk_id,
+                    tid,
+                    sid,
+                )
+                stats.summaries_updated += 1
+
+            # 2. Entities.
+            for ent in plan.entities:
+                await _ensure_ent(ent.name, ent.entity_type)
+
+            # 3. Bi-temporal facts.
+            for f in plan.facts:
+                eff_valid_at = normalize_utc_iso(f.valid_at) if f.valid_at is not None else now_iso
+                eff_invalid_at = normalize_utc_iso(f.invalid_at)
+                sup_id = f.supersedes_id
+                if sup_id is not None:
+                    prev = await conn.fetchrow(
+                        "SELECT id, trust_tier FROM v3_facts "
+                        "WHERE id = $1 AND tenant_id = $2 AND scope_id = $3",
+                        sup_id,
+                        tid,
+                        sid,
+                    )
+                    if prev is None:
+                        logger.warning("consolidator.skip_missing_supersedes_fact: id=%s", sup_id)
+                        stats.supersessions_blocked += 1
+                        continue
+                    try:
+                        assert_monotonic_supersession(
+                            f.trust_tier, TrustTier(str(prev["trust_tier"]))
+                        )
+                    except TrustTierViolationError:
+                        stats.supersessions_blocked += 1
+                        continue
+                    await conn.execute(
+                        "UPDATE v3_facts "
+                        "SET expired_at = COALESCE(expired_at, $1), "
+                        "    invalid_at = COALESCE(NULLIF(invalid_at, ''), $2) "
+                        "WHERE id = $3 AND tenant_id = $4 AND scope_id = $5",
+                        now_iso,
+                        eff_valid_at,
+                        sup_id,
+                        tid,
+                        sid,
+                    )
+                    stats.supersessions_applied += 1
+
+                eid = await _ensure_ent(f.entity_name)
+                await conn.execute(
+                    """
+                    INSERT INTO v3_facts (
+                        tenant_id, scope_id, entity_id, subject, predicate, object,
+                        fact_text, source_chunk_id, trust_tier, confidence,
+                        valid_at, invalid_at, created_at, expired_at, supersedes_id, suppressed
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NULL, $14, 0)
+                    """,
+                    tid,
+                    sid,
+                    eid,
+                    f.subject,
+                    f.predicate,
+                    f.object_val,
+                    f.fact_text,
+                    f.source_chunk_id,
+                    f.trust_tier.value,
+                    float(f.confidence),
+                    eff_valid_at,
+                    eff_invalid_at,
+                    now_iso,
+                    sup_id,
+                )
+                stats.facts_upserted += 1
+
+            # 4. Bi-temporal relationships.
+            for r in plan.relationships:
+                eff_valid_at = normalize_utc_iso(r.valid_at) if r.valid_at is not None else now_iso
+                eff_invalid_at = normalize_utc_iso(r.invalid_at)
+                src_eid = await _ensure_ent(r.source_name)
+                tgt_eid = await _ensure_ent(r.target_name)
+                existing_active = await conn.fetchrow(
+                    "SELECT id, trust_tier FROM v3_relationships "
+                    "WHERE tenant_id = $1 AND scope_id = $2 "
+                    "AND source_entity_id = $3 AND target_entity_id = $4 "
+                    "AND relation_type = $5 AND expired_at IS NULL AND suppressed = 0",
+                    tid,
+                    sid,
+                    src_eid,
+                    tgt_eid,
+                    r.relation_type,
+                )
+
+                target_prev_id = r.supersedes_id
+                if target_prev_id is not None:
+                    prev_r = await conn.fetchrow(
+                        "SELECT id, trust_tier FROM v3_relationships "
+                        "WHERE id = $1 AND tenant_id = $2 AND scope_id = $3",
+                        target_prev_id,
+                        tid,
+                        sid,
+                    )
+                    if prev_r is None:
+                        logger.warning(
+                            "consolidator.skip_missing_supersedes_rel: id=%s", target_prev_id
+                        )
+                        stats.supersessions_blocked += 1
+                        continue
+                    try:
+                        assert_monotonic_supersession(
+                            r.trust_tier, TrustTier(str(prev_r["trust_tier"]))
+                        )
+                        if (
+                            existing_active is not None
+                            and int(existing_active["id"]) != target_prev_id
+                        ):
+                            assert_monotonic_supersession(
+                                r.trust_tier, TrustTier(str(existing_active["trust_tier"]))
+                            )
+                    except TrustTierViolationError:
+                        stats.supersessions_blocked += 1
+                        continue
+                    await conn.execute(
+                        "UPDATE v3_relationships "
+                        "SET expired_at = COALESCE(expired_at, $1), "
+                        "    invalid_at = COALESCE(NULLIF(invalid_at, ''), $2) "
+                        "WHERE id = $3 AND tenant_id = $4 AND scope_id = $5",
+                        now_iso,
+                        eff_valid_at,
+                        target_prev_id,
+                        tid,
+                        sid,
+                    )
+                    if existing_active is not None and int(existing_active["id"]) != target_prev_id:
+                        await conn.execute(
+                            "UPDATE v3_relationships "
+                            "SET expired_at = $1, invalid_at = COALESCE(NULLIF(invalid_at, ''), $2) "
+                            "WHERE id = $3",
+                            now_iso,
+                            eff_valid_at,
+                            int(existing_active["id"]),
+                        )
+                    stats.supersessions_applied += 1
+                elif existing_active is not None and r.supersede_existing:
+                    try:
+                        assert_monotonic_supersession(
+                            r.trust_tier, TrustTier(str(existing_active["trust_tier"]))
+                        )
+                    except TrustTierViolationError:
+                        stats.supersessions_blocked += 1
+                        continue
+                    target_prev_id = int(existing_active["id"])
+                    await conn.execute(
+                        "UPDATE v3_relationships "
+                        "SET expired_at = $1, invalid_at = COALESCE(NULLIF(invalid_at, ''), $2) "
+                        "WHERE id = $3",
+                        now_iso,
+                        eff_valid_at,
+                        target_prev_id,
+                    )
+                    stats.supersessions_applied += 1
+                elif existing_active is not None:
+                    try:
+                        assert_monotonic_supersession(
+                            r.trust_tier, TrustTier(str(existing_active["trust_tier"]))
+                        )
+                    except TrustTierViolationError:
+                        stats.supersessions_blocked += 1
+                        continue
+                    await conn.execute(
+                        "UPDATE v3_relationships "
+                        "SET evidence = CASE WHEN $1 <> '' THEN $1 ELSE evidence END, "
+                        "    source_chunk_id = CASE WHEN $2 <> '' THEN $2 ELSE source_chunk_id END, "
+                        "    confidence = LEAST(confidence + 0.05, 1.0) "
+                        "WHERE id = $3",
+                        r.evidence,
+                        r.source_chunk_id,
+                        int(existing_active["id"]),
+                    )
+                    stats.relationships_upserted += 1
+                    continue
+
+                await conn.execute(
+                    """
+                    INSERT INTO v3_relationships (
+                        tenant_id, scope_id, source_entity_id, target_entity_id,
+                        relation_type, evidence, source_chunk_id, trust_tier,
+                        confidence, valid_at, invalid_at, created_at, expired_at,
+                        supersedes_id, suppressed
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NULL, $13, 0)
+                    """,
+                    tid,
+                    sid,
+                    src_eid,
+                    tgt_eid,
+                    r.relation_type,
+                    r.evidence,
+                    r.source_chunk_id,
+                    r.trust_tier.value,
+                    float(r.confidence),
+                    eff_valid_at,
+                    eff_invalid_at,
+                    now_iso,
+                    target_prev_id,
+                )
+                stats.relationships_upserted += 1
+
+            # 5. Explicit fact invalidations.
+            for inv in plan.invalidations:
+                frow = await conn.fetchrow(
+                    "SELECT id, trust_tier FROM v3_facts "
+                    "WHERE id = $1 AND tenant_id = $2 AND scope_id = $3 AND expired_at IS NULL",
+                    inv.fact_id,
+                    tid,
+                    sid,
+                )
+                if frow is None:
+                    continue
+                try:
+                    assert_monotonic_supersession(
+                        inv.challenger_tier, TrustTier(str(frow["trust_tier"]))
+                    )
+                except TrustTierViolationError:
+                    stats.supersessions_blocked += 1
+                    continue
+                eff_inv = normalize_utc_iso(inv.invalid_at) or now_iso
+                await conn.execute(
+                    "UPDATE v3_facts SET expired_at = $1, "
+                    "invalid_at = COALESCE(NULLIF(invalid_at, ''), $2) WHERE id = $3",
+                    now_iso,
+                    eff_inv,
+                    inv.fact_id,
+                )
+                stats.supersessions_applied += 1
+
+            # 6. Hash-chained audit event inside the same transaction.
+            audit_payload = dict(plan.audit_payload)
+            audit_payload.update(
+                {
+                    "entities_upserted": stats.entities_upserted,
+                    "facts_upserted": stats.facts_upserted,
+                    "relationships_upserted": stats.relationships_upserted,
+                    "supersessions_applied": stats.supersessions_applied,
+                    "supersessions_blocked": stats.supersessions_blocked,
+                }
+            )
+            audit_eid = f"aud_{uuid.uuid4().hex[:16]}"
+            payload_json = json.dumps(audit_payload, sort_keys=True, separators=(",", ":"))
+            prev_row = await conn.fetchrow(
+                "SELECT entry_hash FROM v3_audit_events "
+                "WHERE tenant_id = $1 AND scope_id = $2 "
+                "ORDER BY created_at DESC, id DESC LIMIT 1",
+                tid,
+                sid,
+            )
+            prev_hash = str(prev_row["entry_hash"]) if prev_row is not None else ""
+            entry_hash = compute_audit_entry_hash(
+                prev_hash=prev_hash,
+                event_id=audit_eid,
+                tenant_id=tid,
+                scope_id=sid,
+                actor_id=plan.worker_id,
+                action="consolidation.batch_completed",
+                target_id=plan.session_id,
+                payload_json=payload_json,
+                created_at=now_iso,
+            )
+            await conn.execute(
+                """
+                INSERT INTO v3_audit_events (
+                    id, tenant_id, scope_id, actor_id, action, target_id,
+                    payload_json, prev_hash, entry_hash, created_at
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                """,
+                audit_eid,
+                tid,
+                sid,
+                plan.worker_id,
+                "consolidation.batch_completed",
+                plan.session_id,
+                payload_json,
+                prev_hash,
+                entry_hash,
+                now_iso,
+            )
+
+            # 7. Fenced queue completion inside the same transaction.
+            if q_ids:
+                status = await conn.execute(
+                    "UPDATE v3_consolidation_queue SET status = 'completed', completed_at = $1 "
+                    "WHERE id = ANY($2::text[]) AND status = 'claimed' AND claimed_by = $3",
+                    now_iso,
+                    q_ids,
+                    plan.worker_id,
+                )
+                try:
+                    stats.completed_queue_rows = int(str(status).rsplit(" ", 1)[-1])
+                except (ValueError, AttributeError):
+                    stats.completed_queue_rows = 0
+                if stats.completed_queue_rows != len(q_ids):
+                    raise RuntimeError("consolidation_lease_lost_on_commit")
+
+        return stats
+
     async def invalidate_fact(
         self,
         fact_id: int,
@@ -1590,8 +2200,8 @@ class PostgresRepository:
         invalid_at: str | None = None,
     ) -> bool:
         tid, sid = validate_tenant_scope(tenant_id, scope_id)
-        now_iso = datetime.now(UTC).isoformat()
-        eff_invalid = invalid_at or now_iso
+        now_iso = now_utc_iso()
+        eff_invalid = normalize_utc_iso(invalid_at) or now_iso
         pool = self._require_pool()
         async with pool.acquire() as conn, conn.transaction():
             row = await conn.fetchrow(
@@ -1623,8 +2233,8 @@ class PostgresRepository:
         invalid_at: str | None = None,
     ) -> bool:
         tid, sid = validate_tenant_scope(tenant_id, scope_id)
-        now_iso = datetime.now(UTC).isoformat()
-        eff_invalid = invalid_at or now_iso
+        now_iso = now_utc_iso()
+        eff_invalid = normalize_utc_iso(invalid_at) or now_iso
         pool = self._require_pool()
         async with pool.acquire() as conn, conn.transaction():
             row = await conn.fetchrow(

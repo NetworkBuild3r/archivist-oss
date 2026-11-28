@@ -120,18 +120,31 @@ def test_pg_helpers_and_migration_assets():
     clause_now, params_now = _pg_bitemporal_graph_clause(
         "f", as_of=None, valid_at=None, param_idx=4
     )
-    assert clause_now == "f.expired_at IS NULL" and params_now == []
+    assert "f.expired_at IS NULL" in clause_now
+    assert "f.invalid_at > $4" in clause_now
+    assert len(params_now) == 1
 
     clause_bt, params_bt = _pg_bitemporal_graph_clause(
         "f", as_of="2025-03-01", valid_at=None, param_idx=4
     )
-    assert "$4" in clause_bt and params_bt == ["2025-03-01"]
+    assert "$4" in clause_bt and params_bt == ["2025-03-01T00:00:00.000000+00:00"]
+
+    clause_both, params_both = _pg_bitemporal_graph_clause(
+        "f", as_of="2025-03-01T00:00:00Z", valid_at="2025-02-01T00:00:00Z", param_idx=4
+    )
+    assert "$4" in clause_both and "$5" in clause_both
+    assert params_both == [
+        "2025-03-01T00:00:00.000000+00:00",
+        "2025-02-01T00:00:00.000000+00:00",
+    ]
 
     versions = list_migration_versions()
     assert "001_v3_bitemporal" in versions
     pg_sql = load_migration_sql("postgres", "001_v3_bitemporal")
     assert "CREATE EXTENSION IF NOT EXISTS vector" in pg_sql
-    assert "WHERE expired_at IS NULL" in pg_sql
+    assert "WHERE expired_at IS NULL AND suppressed = 0" in pg_sql
+    assert "lower(scope_id) <> 'global'" in pg_sql
+    assert "table_schema = current_schema()" in pg_sql
 
 
 async def test_apply_postgres_migrations_idempotent():
@@ -148,8 +161,8 @@ async def test_postgres_repo_crud_search_graph_and_consolidation():
     pool = _FakePgPool(conn)
     repo = PostgresRepository(pool=pool)  # type: ignore[arg-type]
 
-    # 1. upsert_chunk with embedding & needles
-    conn.fetchrow_responses = [_sample_chunk_row("chk_pg1")]
+    # 1. upsert_chunk with embedding & needles (pre-upsert C-1 check returns None, then RETURNING row)
+    conn.fetchrow_responses = [None, _sample_chunk_row("chk_pg1")]
     rec = await repo.upsert_chunk(
         tenant_id="t1",
         scope_id="project:pg",
@@ -267,12 +280,11 @@ async def test_postgres_repo_crud_search_graph_and_consolidation():
     )
     assert aud.prev_hash == "" and len(aud.entry_hash) == 64
 
-    # 6. Consolidation queue helpers (including FOR UPDATE SKIP LOCKED)
+    # 6. Consolidation queue helpers (single-statement CTE with FOR UPDATE SKIP LOCKED)
     qid = await repo.enqueue_consolidation(
         tenant_id="t1", scope_id="project:pg", session_id="s1", chunk_id="chk_pg1"
     )
     assert qid.startswith("cq_")
-    conn.fetchval_responses = ["s1"]
     conn.fetch_responses = [
         [{"id": qid, "chunk_id": "chk_pg1", "session_id": "s1"}],
         [_sample_chunk_row("chk_pg1")],
@@ -280,8 +292,8 @@ async def test_postgres_repo_crud_search_graph_and_consolidation():
     claimed = await repo.claim_consolidation_batch(tenant_id="t1", scope_id="project:pg")
     assert len(claimed) == 1
     assert any("FOR UPDATE SKIP LOCKED" in sql for _, sql, _ in conn.calls)
-    assert await repo.complete_consolidation_batch([qid]) == 1
-    assert await repo.release_consolidation_batch([qid], error="err") == 1
+    assert await repo.complete_consolidation_batch([qid], worker_id="worker") == 1
+    assert await repo.release_consolidation_batch([qid], error="err", worker_id="worker") == 1
     conn.fetchval_responses = [100, 300]
     assert await repo.get_consolidation_usage(
         tenant_id="t1", scope_id="project:pg", session_id="s1", day_utc="2026-11-28"
@@ -301,5 +313,146 @@ async def test_postgres_repo_crud_search_graph_and_consolidation():
     )
     assert await repo.invalidate_relationship(
         21, tenant_id="t1", scope_id="project:pg", challenger_tier=TrustTier.T0_HUMAN
+    )
+    await repo.close()
+
+
+async def test_postgres_repo_audit_c1_h4_h5_h6_sql_and_atomicity():
+    """Unit coverage for PostgresRepository C-1 hijack check, H-2 SQL pre-filter, H-4 atomic batch, H-5 fencing."""
+    from archivist.security.trust_tiers import TrustTierViolationError
+    from archivist.storage.repository import (
+        ConsolidationBatchWritePlan,
+        ConsolidationEntityWrite,
+        ConsolidationFactWrite,
+        ConsolidationInvalidationWrite,
+        ConsolidationRelationshipWrite,
+        ConsolidationSummaryWrite,
+    )
+
+    conn = _FakePgConn()
+    pool = _FakePgPool(conn)
+    repo = PostgresRepository(pool=pool)  # type: ignore[arg-type]
+
+    # C-1: cross-tenant/cross-scope collision raises PermissionError BEFORE upsert.
+    conn.fetchrow_responses = [
+        {
+            "tenant_id": "t_other",
+            "scope_id": "project:other",
+            "trust_tier": "T0_HUMAN",
+            "suppressed": 0,
+        }
+    ]
+    with pytest.raises(PermissionError, match="tenant/scope"):
+        await repo.upsert_chunk(
+            chunk_id="chk_victim",
+            tenant_id="t1",
+            scope_id="project:pg",
+            content="hijack",
+            trust_tier=TrustTier.T2_EXTERNAL,
+        )
+
+    # C-1: suppressed chunk cannot be overwritten.
+    conn.fetchrow_responses = [
+        {"tenant_id": "t1", "scope_id": "project:pg", "trust_tier": "T0_HUMAN", "suppressed": 1}
+    ]
+    with pytest.raises(PermissionError, match="suppressed"):
+        await repo.upsert_chunk(
+            chunk_id="chk_sup",
+            tenant_id="t1",
+            scope_id="project:pg",
+            content="resurrect",
+            trust_tier=TrustTier.T0_HUMAN,
+        )
+
+    # C-2: update_chunk_summaries enforces monotonic trust tier.
+    conn.fetchrow_responses = [{"trust_tier": "T0_HUMAN", "suppressed": 0}]
+    with pytest.raises(TrustTierViolationError):
+        await repo.update_chunk_summaries(
+            "chk_t0",
+            tenant_id="t1",
+            scope_id="project:pg",
+            l0="downgraded",
+            l1="downgraded",
+            challenger_tier=TrustTier.T2_EXTERNAL,
+        )
+
+    # H-4: atomic apply_consolidation_batch happy path + lease loss check.
+    conn.fetchval_responses = [0]
+    lost_plan = ConsolidationBatchWritePlan(
+        tenant_id="t1",
+        scope_id="project:pg",
+        session_id="s1",
+        worker_id="w-wrong",
+        queue_ids=("cq_1",),
+    )
+    with pytest.raises(RuntimeError, match="consolidation_lease_lost"):
+        await repo.apply_consolidation_batch(lost_plan)
+
+    conn.fetchval_responses = [
+        1,  # owned count == len(queue_ids)
+        10,  # entity SvcA id
+        20,  # entity SvcB id
+    ]
+    conn.fetchrow_responses = [
+        {"trust_tier": "T1_AGENT", "suppressed": 0},  # summary chunk tier check
+        {"id": 5, "trust_tier": "T1_AGENT"},  # supersedes fact lookup
+        None,  # relationship active lookup
+        {"id": 9, "trust_tier": "T1_AGENT"},  # invalidation fact lookup
+        None,  # audit prev hash
+    ]
+    ok_plan = ConsolidationBatchWritePlan(
+        tenant_id="t1",
+        scope_id="project:pg",
+        session_id="s1",
+        worker_id="w-ok",
+        queue_ids=("cq_1",),
+        summaries=(
+            ConsolidationSummaryWrite(
+                chunk_id="chk_1",
+                l0="L0 summary",
+                l1="L1 summary",
+                challenger_tier=TrustTier.T1_AGENT,
+            ),
+        ),
+        entities=(
+            ConsolidationEntityWrite(name="SvcA", entity_type="service"),
+            ConsolidationEntityWrite(name="SvcB", entity_type="service"),
+        ),
+        facts=(
+            ConsolidationFactWrite(
+                entity_name="SvcA",
+                fact_text="SvcA updated",
+                source_chunk_id="chk_1",
+                trust_tier=TrustTier.T1_AGENT,
+                supersedes_id=5,
+            ),
+        ),
+        relationships=(
+            ConsolidationRelationshipWrite(
+                source_name="SvcA",
+                target_name="SvcB",
+                relation_type="CALLS",
+                source_chunk_id="chk_1",
+                trust_tier=TrustTier.T1_AGENT,
+            ),
+        ),
+        invalidations=(
+            ConsolidationInvalidationWrite(fact_id=9, challenger_tier=TrustTier.T1_AGENT),
+        ),
+        audit_payload={"batch": 1},
+    )
+    stats = await repo.apply_consolidation_batch(ok_plan)
+    assert stats.summaries_updated == 1
+    assert stats.entities_upserted == 2
+    assert stats.facts_upserted == 1
+    assert stats.relationships_upserted == 1
+    assert stats.supersessions_applied == 2
+    assert stats.completed_queue_rows == 1
+
+    # H-5: defer=True release resets to pending without burning retry_count.
+    assert await repo.release_consolidation_batch(["cq_1"], worker_id="w-ok", defer=True) == 1
+    assert any(
+        "status = 'pending'" in sql and "retry_count + 1" not in sql
+        for _, sql, _ in conn.calls[-1:]
     )
     await repo.close()

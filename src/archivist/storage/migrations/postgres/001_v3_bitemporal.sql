@@ -14,7 +14,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 CREATE TABLE IF NOT EXISTS v3_chunks (
     id                      TEXT PRIMARY KEY,
     tenant_id               TEXT NOT NULL CHECK (tenant_id <> ''),
-    scope_id                TEXT NOT NULL CHECK (scope_id <> '' AND scope_id <> 'global'),
+    scope_id                TEXT NOT NULL CHECK (scope_id <> '' AND lower(scope_id) <> 'global'),
     content                 TEXT NOT NULL,
     l0                      TEXT NOT NULL DEFAULT '',
     l1                      TEXT NOT NULL DEFAULT '',
@@ -61,7 +61,7 @@ CREATE INDEX IF NOT EXISTS idx_v3_chunks_fts_simple
 CREATE TABLE IF NOT EXISTS v3_chunk_vectors (
     chunk_id   TEXT PRIMARY KEY REFERENCES v3_chunks (id) ON DELETE CASCADE,
     tenant_id  TEXT NOT NULL CHECK (tenant_id <> ''),
-    scope_id   TEXT NOT NULL CHECK (scope_id <> '' AND scope_id <> 'global'),
+    scope_id   TEXT NOT NULL CHECK (scope_id <> '' AND lower(scope_id) <> 'global'),
     vector_dim INTEGER NOT NULL,
     embedding  vector NOT NULL,
     updated_at TEXT NOT NULL
@@ -74,7 +74,7 @@ CREATE TABLE IF NOT EXISTS v3_needles (
     token       TEXT NOT NULL,
     chunk_id    TEXT NOT NULL REFERENCES v3_chunks (id) ON DELETE CASCADE,
     tenant_id   TEXT NOT NULL CHECK (tenant_id <> ''),
-    scope_id    TEXT NOT NULL CHECK (scope_id <> '' AND scope_id <> 'global'),
+    scope_id    TEXT NOT NULL CHECK (scope_id <> '' AND lower(scope_id) <> 'global'),
     needle_type TEXT NOT NULL DEFAULT 'token',
     chunk_text  TEXT NOT NULL DEFAULT '',
     ingested_at TEXT NOT NULL,
@@ -90,7 +90,7 @@ CREATE INDEX IF NOT EXISTS idx_v3_needles_chunk
 CREATE TABLE IF NOT EXISTS v3_entities (
     id            SERIAL PRIMARY KEY,
     tenant_id     TEXT NOT NULL CHECK (tenant_id <> ''),
-    scope_id      TEXT NOT NULL CHECK (scope_id <> '' AND scope_id <> 'global'),
+    scope_id      TEXT NOT NULL CHECK (scope_id <> '' AND lower(scope_id) <> 'global'),
     name          CITEXT NOT NULL,
     entity_type   TEXT NOT NULL DEFAULT 'concept',
     mention_count INTEGER NOT NULL DEFAULT 1,
@@ -106,7 +106,7 @@ CREATE INDEX IF NOT EXISTS idx_v3_entities_scope_name
 CREATE TABLE IF NOT EXISTS v3_facts (
     id              SERIAL PRIMARY KEY,
     tenant_id       TEXT NOT NULL CHECK (tenant_id <> ''),
-    scope_id        TEXT NOT NULL CHECK (scope_id <> '' AND scope_id <> 'global'),
+    scope_id        TEXT NOT NULL CHECK (scope_id <> '' AND lower(scope_id) <> 'global'),
     entity_id       INTEGER NOT NULL REFERENCES v3_entities (id) ON DELETE CASCADE,
     subject         TEXT NOT NULL DEFAULT '',
     predicate       TEXT NOT NULL DEFAULT '',
@@ -135,7 +135,7 @@ CREATE INDEX IF NOT EXISTS idx_v3_facts_source_chunk
 CREATE TABLE IF NOT EXISTS v3_relationships (
     id               SERIAL PRIMARY KEY,
     tenant_id        TEXT NOT NULL CHECK (tenant_id <> ''),
-    scope_id         TEXT NOT NULL CHECK (scope_id <> '' AND scope_id <> 'global'),
+    scope_id         TEXT NOT NULL CHECK (scope_id <> '' AND lower(scope_id) <> 'global'),
     source_entity_id INTEGER NOT NULL REFERENCES v3_entities (id) ON DELETE CASCADE,
     target_entity_id INTEGER NOT NULL REFERENCES v3_entities (id) ON DELETE CASCADE,
     relation_type    TEXT NOT NULL,
@@ -151,11 +151,11 @@ CREATE TABLE IF NOT EXISTS v3_relationships (
     suppressed       INTEGER NOT NULL DEFAULT 0
 );
 
--- Partial unique index: only one active (unexpired) edge per (tenant, scope, src, dst, type),
--- allowing superseded historical edges to remain queryable via as_of.
+-- Partial unique index: only one active (unexpired, unsuppressed) edge per (tenant, scope, src, dst, type),
+-- allowing superseded/suppressed historical edges to remain queryable without blocking new edges.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_v3_rel_active_unique
     ON v3_relationships (tenant_id, scope_id, source_entity_id, target_entity_id, relation_type)
-    WHERE expired_at IS NULL;
+    WHERE expired_at IS NULL AND suppressed = 0;
 
 CREATE INDEX IF NOT EXISTS idx_v3_rel_source
     ON v3_relationships (tenant_id, scope_id, source_entity_id, expired_at);
@@ -166,7 +166,7 @@ CREATE INDEX IF NOT EXISTS idx_v3_rel_target
 CREATE TABLE IF NOT EXISTS v3_audit_events (
     id           TEXT PRIMARY KEY,
     tenant_id    TEXT NOT NULL CHECK (tenant_id <> ''),
-    scope_id     TEXT NOT NULL CHECK (scope_id <> '' AND scope_id <> 'global'),
+    scope_id     TEXT NOT NULL CHECK (scope_id <> '' AND lower(scope_id) <> 'global'),
     actor_id     TEXT NOT NULL,
     action       TEXT NOT NULL,
     target_id    TEXT NOT NULL DEFAULT '',
@@ -182,7 +182,7 @@ CREATE INDEX IF NOT EXISTS idx_v3_audit_scope_time
 CREATE TABLE IF NOT EXISTS v3_consolidation_queue (
     id           TEXT PRIMARY KEY,
     tenant_id    TEXT NOT NULL CHECK (tenant_id <> ''),
-    scope_id     TEXT NOT NULL CHECK (scope_id <> '' AND scope_id <> 'global'),
+    scope_id     TEXT NOT NULL CHECK (scope_id <> '' AND lower(scope_id) <> 'global'),
     session_id   TEXT NOT NULL,
     chunk_id     TEXT NOT NULL REFERENCES v3_chunks (id) ON DELETE CASCADE,
     status       TEXT NOT NULL DEFAULT 'pending',
@@ -203,7 +203,7 @@ CREATE INDEX IF NOT EXISTS idx_v3_cons_queue_claimed
 CREATE TABLE IF NOT EXISTS v3_consolidation_usage (
     day_utc     TEXT NOT NULL,
     tenant_id   TEXT NOT NULL CHECK (tenant_id <> ''),
-    scope_id    TEXT NOT NULL CHECK (scope_id <> '' AND scope_id <> 'global'),
+    scope_id    TEXT NOT NULL CHECK (scope_id <> '' AND lower(scope_id) <> 'global'),
     session_id  TEXT NOT NULL,
     tokens_used INTEGER NOT NULL DEFAULT 0,
     calls_used  INTEGER NOT NULL DEFAULT 0,
@@ -212,62 +212,146 @@ CREATE TABLE IF NOT EXISTS v3_consolidation_usage (
 );
 
 -- ---------------------------------------------------------------------------
--- Idempotent upgrade for legacy v2.5.0 tables when present in the same DB.
--- Adds bi-temporal columns & replaces legacy relationships UNIQUE constraint
--- with a partial unique index (WHERE expired_at IS NULL).
+-- Idempotent upgrade for legacy v2.5.0 tables when present in the same schema.
+-- Adds bi-temporal columns, backfills canonical scope_id/valid_at/invalid_at,
+-- and replaces legacy relationships UNIQUE constraint with a partial unique
+-- index (WHERE expired_at IS NULL).
 -- ---------------------------------------------------------------------------
 DO $$
 BEGIN
-    IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'facts') THEN
-        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'facts' AND column_name = 'valid_at') THEN
+    IF EXISTS (
+        SELECT 1 FROM information_schema.tables
+        WHERE table_schema = current_schema() AND table_name = 'facts'
+    ) THEN
+        IF NOT EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'facts' AND column_name = 'valid_at'
+        ) THEN
             ALTER TABLE facts ADD COLUMN valid_at TEXT;
         END IF;
-        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'facts' AND column_name = 'invalid_at') THEN
+        IF NOT EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'facts' AND column_name = 'invalid_at'
+        ) THEN
             ALTER TABLE facts ADD COLUMN invalid_at TEXT;
         END IF;
-        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'facts' AND column_name = 'expired_at') THEN
+        IF NOT EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'facts' AND column_name = 'expired_at'
+        ) THEN
             ALTER TABLE facts ADD COLUMN expired_at TEXT;
         END IF;
-        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'facts' AND column_name = 'supersedes_id') THEN
+        IF NOT EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'facts' AND column_name = 'supersedes_id'
+        ) THEN
             ALTER TABLE facts ADD COLUMN supersedes_id INTEGER;
         END IF;
-        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'facts' AND column_name = 'trust_tier') THEN
+        IF NOT EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'facts' AND column_name = 'trust_tier'
+        ) THEN
             ALTER TABLE facts ADD COLUMN trust_tier TEXT NOT NULL DEFAULT 'T1_AGENT';
         END IF;
-        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'facts' AND column_name = 'tenant_id') THEN
+        IF NOT EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'facts' AND column_name = 'tenant_id'
+        ) THEN
             ALTER TABLE facts ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'local';
         END IF;
-        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'facts' AND column_name = 'scope_id') THEN
+        IF NOT EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'facts' AND column_name = 'scope_id'
+        ) THEN
             ALTER TABLE facts ADD COLUMN scope_id TEXT NOT NULL DEFAULT 'user:global';
+        END IF;
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'facts' AND column_name = 'valid_from'
+        ) THEN
+            UPDATE facts SET valid_at = valid_from
+            WHERE (valid_at IS NULL OR valid_at = '') AND valid_from IS NOT NULL AND valid_from <> '';
+        END IF;
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'facts' AND column_name = 'valid_until'
+        ) THEN
+            UPDATE facts SET invalid_at = valid_until
+            WHERE (invalid_at IS NULL OR invalid_at = '') AND valid_until IS NOT NULL AND valid_until <> '';
+        END IF;
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'facts' AND column_name = 'namespace'
+        ) THEN
+            UPDATE facts SET scope_id = CASE
+                WHEN lower(COALESCE(namespace, '')) IN ('', 'global') THEN 'user:global'
+                ELSE namespace
+            END
+            WHERE scope_id = 'user:global' AND lower(COALESCE(namespace, '')) NOT IN ('', 'global');
         END IF;
     END IF;
 
-    IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'relationships') THEN
-        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'relationships' AND column_name = 'valid_at') THEN
+    IF EXISTS (
+        SELECT 1 FROM information_schema.tables
+        WHERE table_schema = current_schema() AND table_name = 'relationships'
+    ) THEN
+        IF NOT EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'relationships' AND column_name = 'valid_at'
+        ) THEN
             ALTER TABLE relationships ADD COLUMN valid_at TEXT;
         END IF;
-        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'relationships' AND column_name = 'invalid_at') THEN
+        IF NOT EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'relationships' AND column_name = 'invalid_at'
+        ) THEN
             ALTER TABLE relationships ADD COLUMN invalid_at TEXT;
         END IF;
-        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'relationships' AND column_name = 'expired_at') THEN
+        IF NOT EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'relationships' AND column_name = 'expired_at'
+        ) THEN
             ALTER TABLE relationships ADD COLUMN expired_at TEXT;
         END IF;
-        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'relationships' AND column_name = 'supersedes_id') THEN
+        IF NOT EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'relationships' AND column_name = 'supersedes_id'
+        ) THEN
             ALTER TABLE relationships ADD COLUMN supersedes_id INTEGER;
         END IF;
-        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'relationships' AND column_name = 'trust_tier') THEN
+        IF NOT EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'relationships' AND column_name = 'trust_tier'
+        ) THEN
             ALTER TABLE relationships ADD COLUMN trust_tier TEXT NOT NULL DEFAULT 'T1_AGENT';
         END IF;
-        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'relationships' AND column_name = 'tenant_id') THEN
+        IF NOT EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'relationships' AND column_name = 'tenant_id'
+        ) THEN
             ALTER TABLE relationships ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'local';
         END IF;
-        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'relationships' AND column_name = 'scope_id') THEN
+        IF NOT EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'relationships' AND column_name = 'scope_id'
+        ) THEN
             ALTER TABLE relationships ADD COLUMN scope_id TEXT NOT NULL DEFAULT 'user:global';
+        END IF;
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'relationships' AND column_name = 'namespace'
+        ) THEN
+            UPDATE relationships SET scope_id = CASE
+                WHEN lower(COALESCE(namespace, '')) IN ('', 'global') THEN 'user:global'
+                ELSE namespace
+            END
+            WHERE scope_id = 'user:global' AND lower(COALESCE(namespace, '')) NOT IN ('', 'global');
         END IF;
         IF EXISTS (
             SELECT 1 FROM pg_constraint c
             JOIN pg_class t ON t.oid = c.conrelid
-            WHERE t.relname = 'relationships' AND c.conname = 'rel_unique'
+            JOIN pg_namespace n ON n.oid = t.relnamespace
+            WHERE n.nspname = current_schema() AND t.relname = 'relationships' AND c.conname = 'rel_unique'
         ) THEN
             ALTER TABLE relationships DROP CONSTRAINT rel_unique;
         END IF;
@@ -276,12 +360,31 @@ BEGIN
             WHERE expired_at IS NULL;
     END IF;
 
-    IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'entities') THEN
-        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'entities' AND column_name = 'tenant_id') THEN
+    IF EXISTS (
+        SELECT 1 FROM information_schema.tables
+        WHERE table_schema = current_schema() AND table_name = 'entities'
+    ) THEN
+        IF NOT EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'entities' AND column_name = 'tenant_id'
+        ) THEN
             ALTER TABLE entities ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'local';
         END IF;
-        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'entities' AND column_name = 'scope_id') THEN
+        IF NOT EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'entities' AND column_name = 'scope_id'
+        ) THEN
             ALTER TABLE entities ADD COLUMN scope_id TEXT NOT NULL DEFAULT 'user:global';
+        END IF;
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'entities' AND column_name = 'namespace'
+        ) THEN
+            UPDATE entities SET scope_id = CASE
+                WHEN lower(COALESCE(namespace, '')) IN ('', 'global') THEN 'user:global'
+                ELSE namespace
+            END
+            WHERE scope_id = 'user:global' AND lower(COALESCE(namespace, '')) NOT IN ('', 'global');
         END IF;
     END IF;
 END

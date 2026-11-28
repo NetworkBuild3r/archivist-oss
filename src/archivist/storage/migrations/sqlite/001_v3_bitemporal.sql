@@ -11,7 +11,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 CREATE TABLE IF NOT EXISTS v3_chunks (
     id                      TEXT PRIMARY KEY,
     tenant_id               TEXT NOT NULL CHECK (tenant_id <> ''),
-    scope_id                TEXT NOT NULL CHECK (scope_id <> '' AND scope_id <> 'global'),
+    scope_id                TEXT NOT NULL CHECK (scope_id <> '' AND lower(scope_id) <> 'global'),
     content                 TEXT NOT NULL,
     l0                      TEXT NOT NULL DEFAULT '',
     l1                      TEXT NOT NULL DEFAULT '',
@@ -57,7 +57,7 @@ CREATE TABLE IF NOT EXISTS v3_needles (
     token       TEXT NOT NULL,
     chunk_id    TEXT NOT NULL REFERENCES v3_chunks (id) ON DELETE CASCADE,
     tenant_id   TEXT NOT NULL CHECK (tenant_id <> ''),
-    scope_id    TEXT NOT NULL CHECK (scope_id <> '' AND scope_id <> 'global'),
+    scope_id    TEXT NOT NULL CHECK (scope_id <> '' AND lower(scope_id) <> 'global'),
     needle_type TEXT NOT NULL DEFAULT 'token',
     chunk_text  TEXT NOT NULL DEFAULT '',
     ingested_at TEXT NOT NULL,
@@ -73,7 +73,7 @@ CREATE INDEX IF NOT EXISTS idx_v3_needles_chunk
 CREATE TABLE IF NOT EXISTS v3_entities (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     tenant_id     TEXT NOT NULL CHECK (tenant_id <> ''),
-    scope_id      TEXT NOT NULL CHECK (scope_id <> '' AND scope_id <> 'global'),
+    scope_id      TEXT NOT NULL CHECK (scope_id <> '' AND lower(scope_id) <> 'global'),
     name          TEXT NOT NULL COLLATE NOCASE,
     entity_type   TEXT NOT NULL DEFAULT 'concept',
     mention_count INTEGER NOT NULL DEFAULT 1,
@@ -89,7 +89,7 @@ CREATE INDEX IF NOT EXISTS idx_v3_entities_scope_name
 CREATE TABLE IF NOT EXISTS v3_facts (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     tenant_id       TEXT NOT NULL CHECK (tenant_id <> ''),
-    scope_id        TEXT NOT NULL CHECK (scope_id <> '' AND scope_id <> 'global'),
+    scope_id        TEXT NOT NULL CHECK (scope_id <> '' AND lower(scope_id) <> 'global'),
     entity_id       INTEGER NOT NULL REFERENCES v3_entities (id) ON DELETE CASCADE,
     subject         TEXT NOT NULL DEFAULT '',
     predicate       TEXT NOT NULL DEFAULT '',
@@ -118,7 +118,7 @@ CREATE INDEX IF NOT EXISTS idx_v3_facts_source_chunk
 CREATE TABLE IF NOT EXISTS v3_relationships (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
     tenant_id        TEXT NOT NULL CHECK (tenant_id <> ''),
-    scope_id         TEXT NOT NULL CHECK (scope_id <> '' AND scope_id <> 'global'),
+    scope_id         TEXT NOT NULL CHECK (scope_id <> '' AND lower(scope_id) <> 'global'),
     source_entity_id INTEGER NOT NULL REFERENCES v3_entities (id) ON DELETE CASCADE,
     target_entity_id INTEGER NOT NULL REFERENCES v3_entities (id) ON DELETE CASCADE,
     relation_type    TEXT NOT NULL,
@@ -134,11 +134,11 @@ CREATE TABLE IF NOT EXISTS v3_relationships (
     suppressed       INTEGER NOT NULL DEFAULT 0
 );
 
--- Partial unique index: only one active (unexpired) edge per (tenant, scope, src, dst, type),
--- allowing superseded historical edges to remain queryable via as_of.
+-- Partial unique index: only one active (unexpired, unsuppressed) edge per (tenant, scope, src, dst, type),
+-- allowing superseded/suppressed historical edges to remain queryable without blocking new edges.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_v3_rel_active_unique
     ON v3_relationships (tenant_id, scope_id, source_entity_id, target_entity_id, relation_type)
-    WHERE expired_at IS NULL;
+    WHERE expired_at IS NULL AND suppressed = 0;
 
 CREATE INDEX IF NOT EXISTS idx_v3_rel_source
     ON v3_relationships (tenant_id, scope_id, source_entity_id, expired_at);
@@ -149,7 +149,7 @@ CREATE INDEX IF NOT EXISTS idx_v3_rel_target
 CREATE TABLE IF NOT EXISTS v3_audit_events (
     id           TEXT PRIMARY KEY,
     tenant_id    TEXT NOT NULL CHECK (tenant_id <> ''),
-    scope_id     TEXT NOT NULL CHECK (scope_id <> '' AND scope_id <> 'global'),
+    scope_id     TEXT NOT NULL CHECK (scope_id <> '' AND lower(scope_id) <> 'global'),
     actor_id     TEXT NOT NULL,
     action       TEXT NOT NULL,
     target_id    TEXT NOT NULL DEFAULT '',
@@ -165,7 +165,7 @@ CREATE INDEX IF NOT EXISTS idx_v3_audit_scope_time
 CREATE TABLE IF NOT EXISTS v3_consolidation_queue (
     id           TEXT PRIMARY KEY,
     tenant_id    TEXT NOT NULL CHECK (tenant_id <> ''),
-    scope_id     TEXT NOT NULL CHECK (scope_id <> '' AND scope_id <> 'global'),
+    scope_id     TEXT NOT NULL CHECK (scope_id <> '' AND lower(scope_id) <> 'global'),
     session_id   TEXT NOT NULL,
     chunk_id     TEXT NOT NULL REFERENCES v3_chunks (id) ON DELETE CASCADE,
     status       TEXT NOT NULL DEFAULT 'pending',
@@ -186,7 +186,7 @@ CREATE INDEX IF NOT EXISTS idx_v3_cons_queue_claimed
 CREATE TABLE IF NOT EXISTS v3_consolidation_usage (
     day_utc     TEXT NOT NULL,
     tenant_id   TEXT NOT NULL CHECK (tenant_id <> ''),
-    scope_id    TEXT NOT NULL CHECK (scope_id <> '' AND scope_id <> 'global'),
+    scope_id    TEXT NOT NULL CHECK (scope_id <> '' AND lower(scope_id) <> 'global'),
     session_id  TEXT NOT NULL,
     tokens_used INTEGER NOT NULL DEFAULT 0,
     calls_used  INTEGER NOT NULL DEFAULT 0,

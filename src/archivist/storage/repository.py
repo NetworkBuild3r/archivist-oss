@@ -10,14 +10,77 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any, Literal, Protocol, runtime_checkable
 
 from archivist.security.trust_tiers import TrustTier
+from archivist.utils.chunking import NEEDLE_PATTERNS
 
 # Bare 'global' is forbidden as a scope_id; use canonical 'user:global' or 'repo:...'.
 FORBIDDEN_SENTINEL_SCOPES: frozenset[str] = frozenset({"", "global"})
+
+_UTC_ISO_FMT = "%Y-%m-%dT%H:%M:%S.%f+00:00"
+_FILE_PATH_NEEDLE_RE = re.compile(r"(?:^|[\s'\"(])(/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)")
+
+
+def now_utc_iso() -> str:
+    """Return current UTC timestamp in canonical fixed-width ISO-8601 format."""
+    return datetime.now(UTC).strftime(_UTC_ISO_FMT)
+
+
+def normalize_utc_iso(value: str | datetime | None) -> str | None:
+    """Normalize an ISO-8601 string or datetime to fixed-width UTC ISO-8601.
+
+    Fixed-width ``YYYY-MM-DDTHH:MM:SS.ffffff+00:00`` ensures lexicographical
+    SQL ordering matches chronological UTC ordering across ``Z``, offsets
+    (e.g. ``-07:00``), and varying fractional-second precisions.
+    """
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+        return dt.astimezone(UTC).strftime(_UTC_ISO_FMT)
+    raw = str(value).strip()
+    if not raw:
+        return None
+    if len(raw) == 10 and raw[4] == "-" and raw[7] == "-":
+        raw = f"{raw}T00:00:00+00:00"
+    elif raw.endswith(("Z", "z")):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError as exc:
+        raise ValueError(f"Invalid ISO-8601 timestamp: {value!r}") from exc
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC).strftime(_UTC_ISO_FMT)
+
+
+def escape_like_pattern(term: str) -> str:
+    """Escape SQL LIKE/ILIKE wildcard characters using backslash as ESCAPE."""
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def extract_storage_needles(text: str) -> list[tuple[str, str]]:
+    """Extract exact technical needle tokens (including POSIX file paths) at write time."""
+    seen: set[str] = set()
+    out: list[tuple[str, str]] = []
+    body = text or ""
+    for pat in NEEDLE_PATTERNS:
+        for match in pat.finditer(body):
+            tok = match.group().strip()
+            if tok and len(tok) >= 3 and tok not in seen:
+                seen.add(tok)
+                out.append((tok, "token"))
+    for match in _FILE_PATH_NEEDLE_RE.finditer(body):
+        tok = match.group(1).strip()
+        if tok and len(tok) >= 3 and tok not in seen:
+            seen.add(tok)
+            out.append((tok, "path"))
+    return out
 
 
 def validate_tenant_scope(tenant_id: str, scope_id: str) -> tuple[str, str]:
@@ -366,6 +429,7 @@ class StorageRepository(Protocol):
         as_of: str | None = None,
         valid_at: str | None = None,
         include_quarantined: bool = False,
+        kind: str | None = None,
     ) -> list[ChunkHit]:
         """Exact needle-token lookup with bi-temporal, suppression, and trust filters."""
         ...
@@ -462,3 +526,134 @@ class StorageRepository(Protocol):
     ) -> AuditEventRecord:
         """Append a SHA-256 hash-chained audit record."""
         ...
+
+
+@dataclass(frozen=True)
+class ConsolidationSummaryWrite:
+    """Validated L0/L1 chunk summary update for atomic batch persistence."""
+
+    chunk_id: str
+    l0: str
+    l1: str
+    challenger_tier: TrustTier
+
+
+@dataclass(frozen=True)
+class ConsolidationEntityWrite:
+    """Validated entity upsert for atomic batch persistence."""
+
+    name: str
+    entity_type: str = "concept"
+
+
+@dataclass(frozen=True)
+class ConsolidationFactWrite:
+    """Validated bi-temporal fact write for atomic batch persistence."""
+
+    entity_name: str
+    fact_text: str
+    subject: str = ""
+    predicate: str = ""
+    object_val: str = ""
+    source_chunk_id: str = ""
+    trust_tier: TrustTier = TrustTier.T1_AGENT
+    confidence: float = 0.9
+    valid_at: str | None = None
+    invalid_at: str | None = None
+    supersedes_id: int | None = None
+
+
+@dataclass(frozen=True)
+class ConsolidationRelationshipWrite:
+    """Validated bi-temporal relationship write for atomic batch persistence."""
+
+    source_name: str
+    target_name: str
+    relation_type: str
+    evidence: str = ""
+    source_chunk_id: str = ""
+    trust_tier: TrustTier = TrustTier.T1_AGENT
+    confidence: float = 0.9
+    valid_at: str | None = None
+    invalid_at: str | None = None
+    supersedes_id: int | None = None
+    supersede_existing: bool = False
+
+
+@dataclass(frozen=True)
+class ConsolidationInvalidationWrite:
+    """Validated explicit fact invalidation for atomic batch persistence."""
+
+    fact_id: int
+    challenger_tier: TrustTier
+    invalid_at: str | None = None
+
+
+@dataclass(frozen=True)
+class ConsolidationBatchWritePlan:
+    """Complete pre-validated unit-of-work applied atomically in one DB transaction."""
+
+    tenant_id: str
+    scope_id: str
+    session_id: str
+    worker_id: str
+    queue_ids: tuple[str, ...]
+    summaries: tuple[ConsolidationSummaryWrite, ...] = ()
+    entities: tuple[ConsolidationEntityWrite, ...] = ()
+    facts: tuple[ConsolidationFactWrite, ...] = ()
+    relationships: tuple[ConsolidationRelationshipWrite, ...] = ()
+    invalidations: tuple[ConsolidationInvalidationWrite, ...] = ()
+    audit_payload: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class ConsolidationApplyStats:
+    """Counters returned by atomic ``apply_consolidation_batch``."""
+
+    summaries_updated: int = 0
+    entities_upserted: int = 0
+    facts_upserted: int = 0
+    relationships_upserted: int = 0
+    supersessions_applied: int = 0
+    supersessions_blocked: int = 0
+    completed_queue_rows: int = 0
+
+
+def create_storage_repository(
+    *,
+    backend: str | None = None,
+    sqlite_path: Any | None = None,
+    db_path: Any | None = None,
+    vector_dim: int = 384,
+    vector_backend: str = "sqlite-vec",
+) -> Any:
+    """Construct the dialect-native :class:`StorageRepository` for the configured backend.
+
+    Imports backend modules lazily so lean local installs never pull optional
+    PostgreSQL/vector server packages unless requested.
+    """
+    import os
+    from pathlib import Path
+
+    eff_backend = (backend or os.environ.get("ARCHIVIST_STORAGE_BACKEND", "sqlite")).strip().lower()
+    if eff_backend in ("postgres", "postgresql", "pg"):
+        from archivist.storage.postgres_repo import PostgresRepository
+
+        return PostgresRepository()
+
+    from archivist.storage.sqlite_repo import SqliteRepository
+
+    chosen_path = sqlite_path if sqlite_path is not None else db_path
+    default_path = (
+        str(chosen_path)
+        if chosen_path is not None
+        else (
+            os.environ.get("ARCHIVIST_LOCAL_DB", "").strip()
+            or str(Path.home() / ".archivist" / "memory.db")
+        )
+    )
+    return SqliteRepository(
+        default_path,
+        vector_dim=vector_dim,
+        vector_backend=vector_backend,
+    )

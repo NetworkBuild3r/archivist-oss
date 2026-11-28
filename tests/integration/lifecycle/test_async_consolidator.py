@@ -68,7 +68,7 @@ async def test_consolidator_one_pass_batch_firewall_and_provenance(tmp_path):
             tenant_id=tenant,
             scope_id=scope,
             content="AuthService moved from HS256 to EdDSA in June 2025.",
-            trust_tier=TrustTier.T0_HUMAN,
+            trust_tier=TrustTier.T1_AGENT,
             valid_from="2025-06-01T00:00:00+00:00",
         )
         c2 = await repo.upsert_chunk(

@@ -24,8 +24,8 @@ from typing import Any, Literal
 
 from archivist.security.trust_tiers import (
     TrustTier,
+    TrustTierViolationError,
     assert_monotonic_supersession,
-    is_retrievable_by_default,
 )
 from archivist.storage.local_vector import (
     LocalVectorIndex,
@@ -37,16 +37,21 @@ from archivist.storage.repository import (
     AuditEventRecord,
     ChunkHit,
     ChunkRecord,
+    ConsolidationApplyStats,
+    ConsolidationBatchWritePlan,
     EntityRecord,
     FactRecord,
     GraphNeighborhood,
     RelationshipRecord,
     ScopeInventory,
     compute_audit_entry_hash,
+    escape_like_pattern,
+    extract_storage_needles,
+    normalize_utc_iso,
+    now_utc_iso,
     validate_read_scopes,
     validate_tenant_scope,
 )
-from archivist.utils.chunking import NEEDLE_PATTERNS
 from archivist.utils.tokenizer import count_tokens
 from archivist.write.tiering import extract_l0_deterministic, extract_l1_query_window
 
@@ -64,15 +69,7 @@ def _make_fts_query(query: str) -> str:
 
 
 def _extract_needles(text: str) -> list[tuple[str, str]]:
-    seen: set[str] = set()
-    out: list[tuple[str, str]] = []
-    for pat in NEEDLE_PATTERNS:
-        for match in pat.finditer(text or ""):
-            tok = match.group().strip()
-            if tok and len(tok) >= 3 and tok not in seen:
-                seen.add(tok)
-                out.append((tok, "token"))
-    return out
+    return extract_storage_needles(text)
 
 
 def _composite_vector_scope(tenant_id: str, scope_id: str) -> str:
@@ -169,24 +166,48 @@ def _rel_from_row(row: sqlite3.Row, hop: int = 0) -> RelationshipRecord:
     )
 
 
-def _chunk_matches_bitemporal(
-    chunk: ChunkRecord,
+def _bitemporal_chunk_sql_clause(
+    alias: str,
     *,
     as_of: str | None,
     valid_at: str | None,
-) -> bool:
-    """Evaluate bi-temporal visibility for *chunk*."""
-    target_valid = valid_at or as_of
-    if target_valid is None:
-        return chunk.superseded_at is None
-    if chunk.valid_from:
-        if chunk.valid_from > target_valid:
-            return False
-        return not (chunk.valid_to and chunk.valid_to <= target_valid)
-    # Fallback to transaction time when valid_from is absent.
-    if chunk.ingested_at and chunk.ingested_at > target_valid:
-        return False
-    return not (chunk.superseded_at and chunk.superseded_at <= target_valid)
+) -> tuple[str, list[Any]]:
+    """Build explicit SQLite bi-temporal WHERE fragment for ``v3_chunks``."""
+    as_of_utc = normalize_utc_iso(as_of)
+    valid_at_utc = normalize_utc_iso(valid_at)
+
+    if as_of_utc is None and valid_at_utc is None:
+        now_iso = now_utc_iso()
+        clause = (
+            f"({alias}.superseded_at IS NULL "
+            f"AND ({alias}.valid_from = '' OR {alias}.valid_from <= ?) "
+            f"AND ({alias}.valid_to IS NULL OR {alias}.valid_to = '' OR {alias}.valid_to > ?))"
+        )
+        return clause, [now_iso, now_iso]
+
+    if as_of_utc is not None and valid_at_utc is not None:
+        # True 2-axis bi-temporal query: transaction time (as_of) AND valid time (valid_at).
+        clause = (
+            f"({alias}.ingested_at <= ? "
+            f"AND ({alias}.superseded_at IS NULL OR {alias}.superseded_at = '' OR {alias}.superseded_at > ?) "
+            f"AND ({alias}.valid_from = '' OR {alias}.valid_from <= ?) "
+            f"AND ({alias}.valid_to IS NULL OR {alias}.valid_to = '' OR {alias}.valid_to > ?))"
+        )
+        return clause, [as_of_utc, as_of_utc, valid_at_utc, valid_at_utc]
+
+    target = valid_at_utc or as_of_utc
+    assert target is not None
+    clause = (
+        f"(("
+        f"({alias}.valid_from <> '' AND {alias}.valid_from <= ?) "
+        f"AND ({alias}.valid_to IS NULL OR {alias}.valid_to = '' OR {alias}.valid_to > ?)"
+        f") OR ("
+        f"{alias}.valid_from = '' "
+        f"AND {alias}.ingested_at <= ? "
+        f"AND ({alias}.superseded_at IS NULL OR {alias}.superseded_at = '' OR {alias}.superseded_at > ?)"
+        f"))"
+    )
+    return clause, [target, target, target, target]
 
 
 def _bitemporal_graph_sql_clause(
@@ -196,9 +217,29 @@ def _bitemporal_graph_sql_clause(
     valid_at: str | None,
 ) -> tuple[str, list[Any]]:
     """Build explicit SQLite bi-temporal WHERE fragment for ``v3_facts`` / ``v3_relationships``."""
-    target_valid = valid_at or as_of
-    if target_valid is None:
-        return f"{alias}.expired_at IS NULL", []
+    as_of_utc = normalize_utc_iso(as_of)
+    valid_at_utc = normalize_utc_iso(valid_at)
+
+    if as_of_utc is None and valid_at_utc is None:
+        now_iso = now_utc_iso()
+        clause = (
+            f"({alias}.expired_at IS NULL "
+            f"AND ({alias}.valid_at IS NULL OR {alias}.valid_at = '' OR {alias}.valid_at <= ?) "
+            f"AND ({alias}.invalid_at IS NULL OR {alias}.invalid_at = '' OR {alias}.invalid_at > ?))"
+        )
+        return clause, [now_iso, now_iso]
+
+    if as_of_utc is not None and valid_at_utc is not None:
+        clause = (
+            f"({alias}.created_at <= ? "
+            f"AND ({alias}.expired_at IS NULL OR {alias}.expired_at = '' OR {alias}.expired_at > ?) "
+            f"AND ({alias}.valid_at IS NULL OR {alias}.valid_at = '' OR {alias}.valid_at <= ?) "
+            f"AND ({alias}.invalid_at IS NULL OR {alias}.invalid_at = '' OR {alias}.invalid_at > ?))"
+        )
+        return clause, [as_of_utc, as_of_utc, valid_at_utc, valid_at_utc]
+
+    target = valid_at_utc or as_of_utc
+    assert target is not None
     clause = (
         f"(("
         f"({alias}.valid_at IS NOT NULL AND {alias}.valid_at <> '' AND {alias}.valid_at <= ?) "
@@ -206,10 +247,10 @@ def _bitemporal_graph_sql_clause(
         f") OR ("
         f"({alias}.valid_at IS NULL OR {alias}.valid_at = '') "
         f"AND {alias}.created_at <= ? "
-        f"AND ({alias}.expired_at IS NULL OR {alias}.expired_at > ?)"
+        f"AND ({alias}.expired_at IS NULL OR {alias}.expired_at = '' OR {alias}.expired_at > ?)"
         f"))"
     )
-    return clause, [target_valid, target_valid, target_valid, target_valid]
+    return clause, [target, target, target, target]
 
 
 class SqliteRepository:
@@ -334,9 +375,10 @@ class SqliteRepository:
         if not (content or "").strip():
             raise ValueError("content must be non-empty")
 
-        now_iso = datetime.now(UTC).isoformat()
-        ev_time = event_time or now_iso
-        v_from = valid_from or ev_time
+        now_iso = now_utc_iso()
+        ev_time = normalize_utc_iso(event_time) or now_iso
+        v_from = normalize_utc_iso(valid_from) or ev_time
+        v_to = normalize_utc_iso(valid_to)
         cid = chunk_id or f"chk_{uuid.uuid4().hex[:12]}"
         l0_val = l0 or extract_l0_deterministic(content, max_tokens=100)
         l1_val = l1 or extract_l1_query_window(content, "", max_tokens=300)
@@ -350,22 +392,31 @@ class SqliteRepository:
 
         with self._write_lock:
             wconn = self._wconn()
-            if chunk_id is not None:
-                existing = wconn.execute(
-                    "SELECT trust_tier FROM v3_chunks WHERE id = ? AND tenant_id = ?",
-                    (cid, tid),
-                ).fetchone()
-                if existing is not None:
-                    assert_monotonic_supersession(
-                        trust_tier, TrustTier(str(existing["trust_tier"]))
+            existing = wconn.execute(
+                "SELECT tenant_id, scope_id, trust_tier, suppressed FROM v3_chunks WHERE id = ?",
+                (cid,),
+            ).fetchone()
+            if existing is not None:
+                if (str(existing["tenant_id"]), str(existing["scope_id"])) != (tid, sid):
+                    raise PermissionError(
+                        f"Chunk id {cid!r} belongs to another tenant/scope and cannot be overwritten"
                     )
+                if bool(existing["suppressed"]):
+                    raise PermissionError(
+                        f"Chunk id {cid!r} is suppressed and cannot be overwritten"
+                    )
+                assert_monotonic_supersession(trust_tier, TrustTier(str(existing["trust_tier"])))
 
             if supersedes_id:
                 prev = wconn.execute(
-                    "SELECT trust_tier FROM v3_chunks WHERE id = ? AND tenant_id = ?",
-                    (supersedes_id, tid),
+                    "SELECT tenant_id, scope_id, trust_tier FROM v3_chunks WHERE id = ?",
+                    (supersedes_id,),
                 ).fetchone()
                 if prev is not None:
+                    if (str(prev["tenant_id"]), str(prev["scope_id"])) != (tid, sid):
+                        raise PermissionError(
+                            f"Cannot supersede chunk {supersedes_id!r} from another tenant/scope"
+                        )
                     assert_monotonic_supersession(trust_tier, TrustTier(str(prev["trust_tier"])))
 
             try:
@@ -376,8 +427,8 @@ class SqliteRepository:
                             "SET superseded_at = ?, "
                             "    valid_to = COALESCE(NULLIF(valid_to, ''), ?), "
                             "    updated_at = ? "
-                            "WHERE id = ? AND tenant_id = ? AND superseded_at IS NULL",
-                            (now_iso, v_from, now_iso, supersedes_id, tid),
+                            "WHERE id = ? AND tenant_id = ? AND scope_id = ? AND superseded_at IS NULL",
+                            (now_iso, v_from, now_iso, supersedes_id, tid, sid),
                         )
 
                     wconn.execute(
@@ -390,8 +441,6 @@ class SqliteRepository:
                             content_hash, token_count, updated_at
                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 0, '', ?, ?, ?, ?)
                         ON CONFLICT (id) DO UPDATE SET
-                            tenant_id = excluded.tenant_id,
-                            scope_id = excluded.scope_id,
                             content = excluded.content,
                             l0 = excluded.l0,
                             l1 = excluded.l1,
@@ -403,9 +452,8 @@ class SqliteRepository:
                             event_time = excluded.event_time,
                             valid_from = excluded.valid_from,
                             valid_to = excluded.valid_to,
+                            superseded_at = NULL,
                             supersedes_id = excluded.supersedes_id,
-                            suppressed = 0,
-                            suppress_reason = '',
                             quarantine_reasons_json = excluded.quarantine_reasons_json,
                             content_hash = excluded.content_hash,
                             token_count = excluded.token_count,
@@ -425,7 +473,7 @@ class SqliteRepository:
                             source_client,
                             ev_time,
                             v_from,
-                            valid_to,
+                            v_to,
                             now_iso,
                             supersedes_id,
                             json.dumps(q_reasons),
@@ -456,6 +504,8 @@ class SqliteRepository:
                         )
                     if embedding is not None:
                         self.vector_index.upsert(wconn, cid, embedding, scope_id=v_scope)
+                    elif existing is not None:
+                        self.vector_index.delete(wconn, cid)
 
                     row = wconn.execute("SELECT * FROM v3_chunks WHERE id = ?", (cid,)).fetchone()
                 self.vector_index.on_commit()
@@ -529,7 +579,7 @@ class SqliteRepository:
         if norm_mode not in ("suppress", "delete"):
             raise ValueError(f"mode must be 'suppress' or 'delete', got {mode!r}")
 
-        now_iso = datetime.now(UTC).isoformat()
+        now_iso = now_utc_iso()
         with self._write_lock:
             wconn = self._wconn()
             existing = wconn.execute(
@@ -566,14 +616,14 @@ class SqliteRepository:
                             (reason or "user_suppressed", now_iso, chunk_id, tid, sid),
                         )
                         wconn.execute(
-                            "UPDATE v3_facts SET suppressed = 1 "
+                            "UPDATE v3_facts SET suppressed = 1, expired_at = COALESCE(expired_at, ?) "
                             "WHERE source_chunk_id = ? AND tenant_id = ? AND scope_id = ?",
-                            (chunk_id, tid, sid),
+                            (now_iso, chunk_id, tid, sid),
                         )
                         wconn.execute(
-                            "UPDATE v3_relationships SET suppressed = 1 "
+                            "UPDATE v3_relationships SET suppressed = 1, expired_at = COALESCE(expired_at, ?) "
                             "WHERE source_chunk_id = ? AND tenant_id = ? AND scope_id = ?",
-                            (chunk_id, tid, sid),
+                            (now_iso, chunk_id, tid, sid),
                         )
                 self.vector_index.on_commit()
             except Exception:
@@ -661,51 +711,72 @@ class SqliteRepository:
         if limit <= 0:
             return []
         tid, clean_scopes = validate_read_scopes(tenant_id, scopes)
-        raw_scores: dict[str, float] = {}
-        fetch_limit = max(limit * 4, 32)
+        bt_sql, bt_params = _bitemporal_chunk_sql_clause("c", as_of=as_of, valid_at=valid_at)
+        trust_sql = "" if include_quarantined else " AND c.trust_tier <> 'T3_QUARANTINED'"
+        kind_sql = " AND c.kind = ?" if kind else ""
+        kind_params: list[Any] = [kind] if kind else []
+        scope_ph = ",".join("?" for _ in clean_scopes)
+
         with self._read_lock:
             rconn = self._rconn()
-            for sid in clean_scopes:
-                v_scope = _composite_vector_scope(tid, sid)
-                hits = self.vector_index.search(
-                    rconn, query_vector, scope_id=v_scope, limit=fetch_limit
-                )
-                for cid, sim in hits:
-                    prev = raw_scores.get(cid)
-                    if prev is None or sim > prev:
-                        raw_scores[cid] = float(sim)
-
-            if not raw_scores:
+            total_in_scope = int(
+                rconn.execute(
+                    f"SELECT COUNT(*) FROM v3_chunks c "
+                    f"WHERE c.tenant_id = ? AND c.scope_id IN ({scope_ph}) AND c.suppressed = 0",
+                    [tid, *clean_scopes],
+                ).fetchone()[0]
+                or 0
+            )
+            if total_in_scope == 0:
                 return []
 
-            ordered_ids = [
-                cid for cid, _ in sorted(raw_scores.items(), key=lambda kv: kv[1], reverse=True)
-            ]
-            ph = ",".join("?" for _ in ordered_ids)
-            scope_ph = ",".join("?" for _ in clean_scopes)
-            rows = rconn.execute(
-                f"SELECT * FROM v3_chunks "
-                f"WHERE id IN ({ph}) AND tenant_id = ? AND scope_id IN ({scope_ph}) "
-                f"AND suppressed = 0",
-                [*ordered_ids, tid, *clean_scopes],
-            ).fetchall()
+            max_fetch = max(total_in_scope, limit)
+            fetch_limit = min(max(limit * 4, 32), max_fetch)
+            out: list[ChunkHit] = []
+            while True:
+                raw_scores: dict[str, float] = {}
+                saturated = False
+                for sid in clean_scopes:
+                    v_scope = _composite_vector_scope(tid, sid)
+                    hits = self.vector_index.search(
+                        rconn, query_vector, scope_id=v_scope, limit=fetch_limit
+                    )
+                    if len(hits) >= fetch_limit:
+                        saturated = True
+                    for cid, sim in hits:
+                        prev = raw_scores.get(cid)
+                        if prev is None or sim > prev:
+                            raw_scores[cid] = float(sim)
 
-        by_id = {str(r["id"]): _chunk_from_row(r) for r in rows}
-        out: list[ChunkHit] = []
-        for cid in ordered_ids:
-            chunk = by_id.get(cid)
-            if chunk is None:
-                continue
-            if not include_quarantined and not is_retrievable_by_default(chunk.trust_tier):
-                continue
-            if kind and chunk.kind != kind:
-                continue
-            if not _chunk_matches_bitemporal(chunk, as_of=as_of, valid_at=valid_at):
-                continue
-            out.append(ChunkHit(chunk=chunk, score=round(raw_scores[cid], 6), channel="vector"))
-            if len(out) >= limit:
-                break
-        return out
+                if not raw_scores:
+                    return []
+
+                ordered_ids = [
+                    cid for cid, _ in sorted(raw_scores.items(), key=lambda kv: kv[1], reverse=True)
+                ]
+                ph = ",".join("?" for _ in ordered_ids)
+                rows = rconn.execute(
+                    f"SELECT c.* FROM v3_chunks c "
+                    f"WHERE c.id IN ({ph}) AND c.tenant_id = ? AND c.scope_id IN ({scope_ph}) "
+                    f"AND c.suppressed = 0{trust_sql}{kind_sql} AND {bt_sql}",
+                    [*ordered_ids, tid, *clean_scopes, *kind_params, *bt_params],
+                ).fetchall()
+
+                by_id = {str(r["id"]): _chunk_from_row(r) for r in rows}
+                out = []
+                for cid in ordered_ids:
+                    chunk = by_id.get(cid)
+                    if chunk is None:
+                        continue
+                    out.append(
+                        ChunkHit(chunk=chunk, score=round(raw_scores[cid], 6), channel="vector")
+                    )
+                    if len(out) >= limit:
+                        return out
+
+                if not saturated or fetch_limit >= max_fetch:
+                    return out
+                fetch_limit = min(fetch_limit * 4, max_fetch)
 
     async def search_vector(
         self,
@@ -755,43 +826,39 @@ class SqliteRepository:
             return []
 
         scope_ph = ",".join("?" for _ in clean_scopes)
-        fetch_limit = max(limit * 4, 32)
+        bt_sql, bt_params = _bitemporal_chunk_sql_clause("c", as_of=as_of, valid_at=valid_at)
+        trust_sql = "" if include_quarantined else " AND c.trust_tier <> 'T3_QUARANTINED'"
+        kind_sql = " AND c.kind = ?" if kind else ""
+        kind_params: list[Any] = [kind] if kind else []
         with self._read_lock:
             rconn = self._rconn()
-            fts_rows = rconn.execute(
-                f"SELECT chunk_id, bm25(v3_chunks_fts) AS rank_score "
-                f"FROM v3_chunks_fts "
-                f"WHERE v3_chunks_fts MATCH ? AND tenant_id = ? AND scope_id IN ({scope_ph}) "
-                f"ORDER BY rank_score LIMIT ?",
-                [fts_q, tid, *clean_scopes, fetch_limit],
-            ).fetchall()
-            if not fts_rows:
-                return []
-            ordered = [(str(r["chunk_id"]), max(0.0, -float(r["rank_score"]))) for r in fts_rows]
-            ids = [cid for cid, _ in ordered]
-            ph = ",".join("?" for _ in ids)
             rows = rconn.execute(
-                f"SELECT * FROM v3_chunks "
-                f"WHERE id IN ({ph}) AND tenant_id = ? AND scope_id IN ({scope_ph}) "
-                f"AND suppressed = 0",
-                [*ids, tid, *clean_scopes],
+                f"SELECT c.*, bm25(v3_chunks_fts) AS rank_score "
+                f"FROM v3_chunks_fts "
+                f"JOIN v3_chunks c ON c.id = v3_chunks_fts.chunk_id "
+                f"WHERE v3_chunks_fts MATCH ? "
+                f"AND v3_chunks_fts.tenant_id = ? "
+                f"AND v3_chunks_fts.scope_id IN ({scope_ph}) "
+                f"AND c.tenant_id = ? AND c.scope_id IN ({scope_ph}) "
+                f"AND c.suppressed = 0{trust_sql}{kind_sql} AND {bt_sql} "
+                f"ORDER BY rank_score LIMIT ?",
+                [
+                    fts_q,
+                    tid,
+                    *clean_scopes,
+                    tid,
+                    *clean_scopes,
+                    *kind_params,
+                    *bt_params,
+                    limit,
+                ],
             ).fetchall()
 
-        by_id = {str(r["id"]): _chunk_from_row(r) for r in rows}
         out: list[ChunkHit] = []
-        for cid, bm25_score in ordered:
-            chunk = by_id.get(cid)
-            if chunk is None:
-                continue
-            if not include_quarantined and not is_retrievable_by_default(chunk.trust_tier):
-                continue
-            if kind and chunk.kind != kind:
-                continue
-            if not _chunk_matches_bitemporal(chunk, as_of=as_of, valid_at=valid_at):
-                continue
+        for r in rows:
+            chunk = _chunk_from_row(r)
+            bm25_score = max(0.0, -float(r["rank_score"]))
             out.append(ChunkHit(chunk=chunk, score=round(bm25_score, 6), channel="fts"))
-            if len(out) >= limit:
-                break
         return out
 
     async def search_fts(
@@ -832,6 +899,7 @@ class SqliteRepository:
         as_of: str | None,
         valid_at: str | None,
         include_quarantined: bool,
+        kind: str | None,
     ) -> list[ChunkHit]:
         if limit <= 0:
             return []
@@ -842,6 +910,10 @@ class SqliteRepository:
 
         tok_ph = ",".join("?" for _ in clean_tokens)
         scope_ph = ",".join("?" for _ in clean_scopes)
+        bt_sql, bt_params = _bitemporal_chunk_sql_clause("c", as_of=as_of, valid_at=valid_at)
+        trust_sql = "" if include_quarantined else " AND c.trust_tier <> 'T3_QUARANTINED'"
+        kind_sql = " AND c.kind = ?" if kind else ""
+        kind_params: list[Any] = [kind] if kind else []
         with self._read_lock:
             rconn = self._rconn()
             rows = rconn.execute(
@@ -850,25 +922,29 @@ class SqliteRepository:
                 f"JOIN v3_chunks c ON c.id = n.chunk_id "
                 f"WHERE n.tenant_id = ? AND n.scope_id IN ({scope_ph}) "
                 f"AND n.token IN ({tok_ph}) "
-                f"AND c.tenant_id = ? AND c.suppressed = 0 "
+                f"AND c.tenant_id = ? AND c.scope_id IN ({scope_ph}) "
+                f"AND c.suppressed = 0{trust_sql}{kind_sql} AND {bt_sql} "
                 f"GROUP BY c.id "
                 f"ORDER BY match_count DESC, c.ingested_at DESC "
                 f"LIMIT ?",
-                [tid, *clean_scopes, *clean_tokens, tid, max(limit * 3, 24)],
+                [
+                    tid,
+                    *clean_scopes,
+                    *clean_tokens,
+                    tid,
+                    *clean_scopes,
+                    *kind_params,
+                    *bt_params,
+                    limit,
+                ],
             ).fetchall()
 
         out: list[ChunkHit] = []
         denom = float(len(clean_tokens))
         for r in rows:
             chunk = _chunk_from_row(r)
-            if not include_quarantined and not is_retrievable_by_default(chunk.trust_tier):
-                continue
-            if not _chunk_matches_bitemporal(chunk, as_of=as_of, valid_at=valid_at):
-                continue
             score = round(float(r["match_count"]) / denom, 6)
             out.append(ChunkHit(chunk=chunk, score=score, channel="needle"))
-            if len(out) >= limit:
-                break
         return out
 
     async def search_needles(
@@ -881,6 +957,7 @@ class SqliteRepository:
         as_of: str | None = None,
         valid_at: str | None = None,
         include_quarantined: bool = False,
+        kind: str | None = None,
     ) -> list[ChunkHit]:
         return await asyncio.to_thread(
             self._search_needles_sync,
@@ -891,6 +968,7 @@ class SqliteRepository:
             as_of=as_of,
             valid_at=valid_at,
             include_quarantined=include_quarantined,
+            kind=kind,
         )
 
     # ------------------------------------------------------------------
@@ -910,7 +988,7 @@ class SqliteRepository:
         clean_name = (name or "").strip()
         if not clean_name:
             raise ValueError("entity name must be non-empty")
-        now_iso = datetime.now(UTC).isoformat()
+        now_iso = now_utc_iso()
         meta_json = json.dumps(metadata or {}, sort_keys=True)
 
         with self._write_lock:
@@ -986,8 +1064,9 @@ class SqliteRepository:
         tid, sid = validate_tenant_scope(tenant_id, scope_id)
         if not (fact_text or "").strip():
             raise ValueError("fact_text must be non-empty")
-        now_iso = datetime.now(UTC).isoformat()
-        eff_valid_at = valid_at if valid_at is not None else now_iso
+        now_iso = now_utc_iso()
+        eff_valid_at = normalize_utc_iso(valid_at) if valid_at is not None else now_iso
+        eff_invalid_at = normalize_utc_iso(invalid_at)
 
         with self._write_lock:
             wconn = self._wconn()
@@ -1031,7 +1110,7 @@ class SqliteRepository:
                         trust_tier.value,
                         float(confidence),
                         eff_valid_at,
-                        invalid_at,
+                        eff_invalid_at,
                         now_iso,
                         supersedes_id,
                     ),
@@ -1106,8 +1185,9 @@ class SqliteRepository:
         rel_type = (relation_type or "").strip()
         if not rel_type:
             raise ValueError("relation_type must be non-empty")
-        now_iso = datetime.now(UTC).isoformat()
-        eff_valid_at = valid_at if valid_at is not None else now_iso
+        now_iso = now_utc_iso()
+        eff_valid_at = normalize_utc_iso(valid_at) if valid_at is not None else now_iso
+        eff_invalid_at = normalize_utc_iso(invalid_at)
 
         with self._write_lock:
             wconn = self._wconn()
@@ -1117,7 +1197,7 @@ class SqliteRepository:
                     "SELECT id, trust_tier FROM v3_relationships "
                     "WHERE tenant_id = ? AND scope_id = ? "
                     "AND source_entity_id = ? AND target_entity_id = ? "
-                    "AND relation_type = ? AND expired_at IS NULL",
+                    "AND relation_type = ? AND expired_at IS NULL AND suppressed = 0",
                     (tid, sid, source_entity_id, target_entity_id, rel_type),
                 ).fetchone()
 
@@ -1206,7 +1286,7 @@ class SqliteRepository:
                         trust_tier.value,
                         float(confidence),
                         eff_valid_at,
-                        invalid_at,
+                        eff_invalid_at,
                         now_iso,
                         target_prev_id,
                     ),
@@ -1283,27 +1363,29 @@ class SqliteRepository:
         with self._read_lock:
             rconn = self._rconn()
 
-            # Resolve term seeds against scoped entities.
+            # Resolve term seeds against scoped entities (wildcards escaped).
             clean_terms = [t.strip() for t in seed_terms if t and len(t.strip()) >= 2][:16]
             for term in clean_terms:
+                escaped = escape_like_pattern(term)
                 rows = rconn.execute(
                     f"SELECT id FROM v3_entities "
                     f"WHERE tenant_id = ? AND scope_id IN ({scope_ph}) "
-                    f"AND name LIKE ? COLLATE NOCASE "
+                    f"AND name LIKE ? ESCAPE '\\' COLLATE NOCASE "
                     f"ORDER BY mention_count DESC LIMIT 5",
-                    [tid, *clean_scopes, f"%{term}%"],
+                    [tid, *clean_scopes, f"%{escaped}%"],
                 ).fetchall()
                 for r in rows:
                     seed_eids.add(int(r["id"]))
 
             # Hit-seeded expansion from retrieved chunk IDs (facts + relationships).
+            seed_trust_sql = "" if include_quarantined else " AND trust_tier <> 'T3_QUARANTINED'"
             clean_cids = [c.strip() for c in seed_chunk_ids if c and c.strip()][:24]
             if clean_cids:
                 c_ph = ",".join("?" for _ in clean_cids)
                 f_rows = rconn.execute(
                     f"SELECT DISTINCT entity_id FROM v3_facts "
                     f"WHERE tenant_id = ? AND scope_id IN ({scope_ph}) "
-                    f"AND source_chunk_id IN ({c_ph}) AND suppressed = 0",
+                    f"AND source_chunk_id IN ({c_ph}) AND suppressed = 0{seed_trust_sql}",
                     [tid, *clean_scopes, *clean_cids],
                 ).fetchall()
                 for r in f_rows:
@@ -1311,7 +1393,7 @@ class SqliteRepository:
                 r_rows = rconn.execute(
                     f"SELECT source_entity_id, target_entity_id FROM v3_relationships "
                     f"WHERE tenant_id = ? AND scope_id IN ({scope_ph}) "
-                    f"AND source_chunk_id IN ({c_ph}) AND suppressed = 0",
+                    f"AND source_chunk_id IN ({c_ph}) AND suppressed = 0{seed_trust_sql}",
                     [tid, *clean_scopes, *clean_cids],
                 ).fetchall()
                 for r in r_rows:
@@ -1555,7 +1637,7 @@ class SqliteRepository:
     ) -> AuditEventRecord:
         tid, sid = validate_tenant_scope(tenant_id, scope_id)
         eid = f"aud_{uuid.uuid4().hex[:16]}"
-        now_iso = datetime.now(UTC).isoformat()
+        now_iso = now_utc_iso()
         payload_dict = dict(payload or {})
         payload_json = json.dumps(payload_dict, sort_keys=True, separators=(",", ":"))
 
@@ -1648,7 +1730,7 @@ class SqliteRepository:
     ) -> str:
         tid, sid = validate_tenant_scope(tenant_id, scope_id)
         qid = f"cq_{uuid.uuid4().hex[:12]}"
-        now_iso = datetime.now(UTC).isoformat()
+        now_iso = now_utc_iso()
         with self._write_lock:
             wconn = self._wconn()
             with wconn:
@@ -1687,29 +1769,61 @@ class SqliteRepository:
         worker_id: str,
         limit: int,
         claim_ttl_seconds: int,
+        max_retries: int,
+        debounce_seconds: float,
     ) -> list[tuple[str, str, ChunkRecord]]:
         tid, sid = validate_tenant_scope(tenant_id, scope_id)
         now = datetime.now(UTC)
-        now_iso = now.isoformat()
-        stale_cutoff = (now - timedelta(seconds=claim_ttl_seconds)).isoformat()
+        now_iso = normalize_utc_iso(now)
+        assert now_iso is not None
+        stale_cutoff = normalize_utc_iso(now - timedelta(seconds=claim_ttl_seconds))
+        assert stale_cutoff is not None
+        eff_max_retries = max(1, int(max_retries))
+        debounce_cutoff = (
+            normalize_utc_iso(now - timedelta(seconds=float(debounce_seconds)))
+            if debounce_seconds > 0.0
+            else None
+        )
 
         with self._write_lock:
             wconn = self._wconn()
             with wconn:
-                # Reclaim stale crashed claims.
-                wconn.execute(
+                # Reclaim stale crashed claims strictly within (tenant_id, scope_id[, session_id])
+                # and increment retry_count so poison-pill rows cap cleanly at 'failed'.
+                reclaim_sql = (
                     "UPDATE v3_consolidation_queue "
-                    "SET status = 'pending', claimed_by = '', claimed_at = NULL "
-                    "WHERE status = 'claimed' AND claimed_at < ?",
-                    (stale_cutoff,),
+                    "SET retry_count = retry_count + 1, "
+                    "    status = CASE WHEN retry_count + 1 >= ? THEN 'failed' ELSE 'pending' END, "
+                    "    error = CASE WHEN retry_count + 1 >= ? THEN 'claim_lease_expired_max_retries' ELSE error END, "
+                    "    claimed_by = '', "
+                    "    claimed_at = NULL "
+                    "WHERE tenant_id = ? AND scope_id = ? "
+                    "AND status = 'claimed' AND claimed_at < ?"
                 )
+                reclaim_params: list[Any] = [
+                    eff_max_retries,
+                    eff_max_retries,
+                    tid,
+                    sid,
+                    stale_cutoff,
+                ]
+                if session_id:
+                    reclaim_sql += " AND session_id = ?"
+                    reclaim_params.append(session_id)
+                wconn.execute(reclaim_sql, reclaim_params)
+
+                debounce_sql = " AND created_at <= ?" if debounce_cutoff is not None else ""
+                debounce_params: list[Any] = (
+                    [debounce_cutoff] if debounce_cutoff is not None else []
+                )
+
                 target_session = session_id
                 if not target_session:
                     s_row = wconn.execute(
                         "SELECT session_id FROM v3_consolidation_queue "
-                        "WHERE tenant_id = ? AND scope_id = ? AND status = 'pending' "
+                        f"WHERE tenant_id = ? AND scope_id = ? AND status = 'pending'{debounce_sql} "
                         "ORDER BY created_at ASC LIMIT 1",
-                        (tid, sid),
+                        [tid, sid, *debounce_params],
                     ).fetchone()
                     if s_row is None:
                         return []
@@ -1717,9 +1831,9 @@ class SqliteRepository:
 
                 q_rows = wconn.execute(
                     "SELECT id, chunk_id, session_id FROM v3_consolidation_queue "
-                    "WHERE tenant_id = ? AND scope_id = ? AND session_id = ? AND status = 'pending' "
+                    f"WHERE tenant_id = ? AND scope_id = ? AND session_id = ? AND status = 'pending'{debounce_sql} "
                     "ORDER BY created_at ASC LIMIT ?",
-                    (tid, sid, target_session, max(1, int(limit))),
+                    [tid, sid, target_session, *debounce_params, max(1, int(limit))],
                 ).fetchall()
                 if not q_rows:
                     return []
@@ -1729,14 +1843,14 @@ class SqliteRepository:
                 wconn.execute(
                     f"UPDATE v3_consolidation_queue "
                     f"SET status = 'claimed', claimed_by = ?, claimed_at = ? "
-                    f"WHERE id IN ({q_ph}) AND status = 'pending'",
-                    [worker_id, now_iso, *q_ids],
+                    f"WHERE id IN ({q_ph}) AND tenant_id = ? AND scope_id = ? AND status = 'pending'",
+                    [worker_id, now_iso, *q_ids, tid, sid],
                 )
                 chunk_ids = [str(r["chunk_id"]) for r in q_rows]
                 c_ph = ",".join("?" for _ in chunk_ids)
                 c_rows = wconn.execute(
-                    f"SELECT * FROM v3_chunks WHERE id IN ({c_ph}) AND tenant_id = ?",
-                    [*chunk_ids, tid],
+                    f"SELECT * FROM v3_chunks WHERE id IN ({c_ph}) AND tenant_id = ? AND scope_id = ?",
+                    [*chunk_ids, tid, sid],
                 ).fetchall()
                 by_cid = {str(r["id"]): _chunk_from_row(r) for r in c_rows}
 
@@ -1756,6 +1870,8 @@ class SqliteRepository:
         worker_id: str = "worker",
         limit: int = 12,
         claim_ttl_seconds: int = 120,
+        max_retries: int = 3,
+        debounce_seconds: float = 0.0,
     ) -> list[tuple[str, str, ChunkRecord]]:
         return await asyncio.to_thread(
             self._claim_consolidation_batch_sync,
@@ -1765,27 +1881,39 @@ class SqliteRepository:
             worker_id=worker_id,
             limit=limit,
             claim_ttl_seconds=claim_ttl_seconds,
+            max_retries=max_retries,
+            debounce_seconds=debounce_seconds,
         )
 
-    def _complete_consolidation_batch_sync(self, queue_ids: Sequence[str]) -> int:
+    def _complete_consolidation_batch_sync(
+        self, queue_ids: Sequence[str], *, worker_id: str | None
+    ) -> int:
         ids = [str(q) for q in queue_ids if q]
         if not ids:
             return 0
-        now_iso = datetime.now(UTC).isoformat()
+        now_iso = now_utc_iso()
         ph = ",".join("?" for _ in ids)
+        fence_sql = " AND claimed_by = ?" if worker_id is not None else ""
+        params: list[Any] = [now_iso, *ids]
+        if worker_id is not None:
+            params.append(worker_id)
         with self._write_lock:
             wconn = self._wconn()
             with wconn:
                 cur = wconn.execute(
                     f"UPDATE v3_consolidation_queue "
                     f"SET status = 'completed', completed_at = ? "
-                    f"WHERE id IN ({ph}) AND status = 'claimed'",
-                    [now_iso, *ids],
+                    f"WHERE id IN ({ph}) AND status = 'claimed'{fence_sql}",
+                    params,
                 )
                 return int(cur.rowcount or 0)
 
-    async def complete_consolidation_batch(self, queue_ids: Sequence[str]) -> int:
-        return await asyncio.to_thread(self._complete_consolidation_batch_sync, queue_ids)
+    async def complete_consolidation_batch(
+        self, queue_ids: Sequence[str], *, worker_id: str | None = None
+    ) -> int:
+        return await asyncio.to_thread(
+            self._complete_consolidation_batch_sync, queue_ids, worker_id=worker_id
+        )
 
     def _release_consolidation_batch_sync(
         self,
@@ -1793,24 +1921,41 @@ class SqliteRepository:
         *,
         error: str,
         max_retries: int,
+        worker_id: str | None,
+        defer: bool,
     ) -> int:
         ids = [str(q) for q in queue_ids if q]
         if not ids:
             return 0
         ph = ",".join("?" for _ in ids)
+        fence_sql = " AND claimed_by = ?" if worker_id is not None else ""
         with self._write_lock:
             wconn = self._wconn()
             with wconn:
-                cur = wconn.execute(
-                    f"UPDATE v3_consolidation_queue "
-                    f"SET retry_count = retry_count + 1, "
-                    f"    error = ?, "
-                    f"    status = CASE WHEN retry_count + 1 >= ? THEN 'failed' ELSE 'pending' END, "
-                    f"    claimed_by = '', "
-                    f"    claimed_at = NULL "
-                    f"WHERE id IN ({ph}) AND status = 'claimed'",
-                    [error[:1000], max(1, int(max_retries)), *ids],
-                )
+                if defer:
+                    params: list[Any] = [error[:1000], *ids]
+                    if worker_id is not None:
+                        params.append(worker_id)
+                    cur = wconn.execute(
+                        f"UPDATE v3_consolidation_queue "
+                        f"SET status = 'pending', error = ?, claimed_by = '', claimed_at = NULL "
+                        f"WHERE id IN ({ph}) AND status = 'claimed'{fence_sql}",
+                        params,
+                    )
+                else:
+                    params = [error[:1000], max(1, int(max_retries)), *ids]
+                    if worker_id is not None:
+                        params.append(worker_id)
+                    cur = wconn.execute(
+                        f"UPDATE v3_consolidation_queue "
+                        f"SET retry_count = retry_count + 1, "
+                        f"    error = ?, "
+                        f"    status = CASE WHEN retry_count + 1 >= ? THEN 'failed' ELSE 'pending' END, "
+                        f"    claimed_by = '', "
+                        f"    claimed_at = NULL "
+                        f"WHERE id IN ({ph}) AND status = 'claimed'{fence_sql}",
+                        params,
+                    )
                 return int(cur.rowcount or 0)
 
     async def release_consolidation_batch(
@@ -1819,12 +1964,16 @@ class SqliteRepository:
         *,
         error: str = "",
         max_retries: int = 3,
+        worker_id: str | None = None,
+        defer: bool = False,
     ) -> int:
         return await asyncio.to_thread(
             self._release_consolidation_batch_sync,
             queue_ids,
             error=error,
             max_retries=max_retries,
+            worker_id=worker_id,
+            defer=defer,
         )
 
     def _get_consolidation_usage_sync(
@@ -1876,7 +2025,7 @@ class SqliteRepository:
         tokens_used: int,
     ) -> None:
         tid, sid = validate_tenant_scope(tenant_id, scope_id)
-        now_iso = datetime.now(UTC).isoformat()
+        now_iso = now_utc_iso()
         with self._write_lock:
             wconn = self._wconn()
             with wconn:
@@ -1911,6 +2060,23 @@ class SqliteRepository:
             tokens_used=tokens_used,
         )
 
+    def _refresh_fts_row_sync(
+        self, wconn: sqlite3.Connection, chunk_id: str, tid: str, sid: str
+    ) -> None:
+        row = wconn.execute(
+            "SELECT content, l0, tags_json, suppressed FROM v3_chunks "
+            "WHERE id = ? AND tenant_id = ? AND scope_id = ?",
+            (chunk_id, tid, sid),
+        ).fetchone()
+        wconn.execute("DELETE FROM v3_chunks_fts WHERE chunk_id = ?", (chunk_id,))
+        if row is not None and not bool(row["suppressed"]):
+            tags = " ".join(json.loads(row["tags_json"] or "[]"))
+            wconn.execute(
+                "INSERT INTO v3_chunks_fts (chunk_id, tenant_id, scope_id, content, l0, tags) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (chunk_id, tid, sid, str(row["content"]), str(row["l0"] or ""), tags),
+            )
+
     def _update_chunk_summaries_sync(
         self,
         chunk_id: str,
@@ -1919,17 +2085,30 @@ class SqliteRepository:
         scope_id: str,
         l0: str,
         l1: str,
+        challenger_tier: TrustTier | None = None,
     ) -> None:
         tid, sid = validate_tenant_scope(tenant_id, scope_id)
-        now_iso = datetime.now(UTC).isoformat()
+        now_iso = now_utc_iso()
         with self._write_lock:
             wconn = self._wconn()
             with wconn:
+                row = wconn.execute(
+                    "SELECT trust_tier, suppressed FROM v3_chunks "
+                    "WHERE id = ? AND tenant_id = ? AND scope_id = ?",
+                    (chunk_id, tid, sid),
+                ).fetchone()
+                if row is None or bool(row["suppressed"]):
+                    return
+                if challenger_tier is not None:
+                    assert_monotonic_supersession(
+                        challenger_tier, TrustTier(str(row["trust_tier"]))
+                    )
                 wconn.execute(
                     "UPDATE v3_chunks SET l0 = ?, l1 = ?, updated_at = ? "
                     "WHERE id = ? AND tenant_id = ? AND scope_id = ?",
                     (l0, l1, now_iso, chunk_id, tid, sid),
                 )
+                self._refresh_fts_row_sync(wconn, chunk_id, tid, sid)
 
     async def update_chunk_summaries(
         self,
@@ -1939,6 +2118,7 @@ class SqliteRepository:
         scope_id: str,
         l0: str,
         l1: str,
+        challenger_tier: TrustTier | None = None,
     ) -> None:
         await asyncio.to_thread(
             self._update_chunk_summaries_sync,
@@ -1947,7 +2127,385 @@ class SqliteRepository:
             scope_id=scope_id,
             l0=l0,
             l1=l1,
+            challenger_tier=challenger_tier,
         )
+
+    def _apply_consolidation_batch_sync(
+        self, plan: ConsolidationBatchWritePlan
+    ) -> ConsolidationApplyStats:
+        """Apply an entire validated consolidation batch inside ONE atomic SQLite transaction."""
+        tid, sid = validate_tenant_scope(plan.tenant_id, plan.scope_id)
+        now_iso = now_utc_iso()
+        stats = ConsolidationApplyStats()
+
+        with self._write_lock:
+            wconn = self._wconn()
+            with wconn:
+                # Verify lease ownership before mutating anything.
+                q_ids = [str(q) for q in plan.queue_ids if q]
+                if q_ids:
+                    q_ph = ",".join("?" for _ in q_ids)
+                    owned = int(
+                        wconn.execute(
+                            f"SELECT COUNT(*) FROM v3_consolidation_queue "
+                            f"WHERE id IN ({q_ph}) AND status = 'claimed' AND claimed_by = ?",
+                            [*q_ids, plan.worker_id],
+                        ).fetchone()[0]
+                        or 0
+                    )
+                    if owned != len(q_ids):
+                        raise RuntimeError(
+                            f"consolidation_lease_lost: worker {plan.worker_id!r} owns "
+                            f"{owned}/{len(q_ids)} rows"
+                        )
+
+                entity_ids: dict[str, int] = {}
+
+                def _ensure_ent(name: str, entity_type: str = "concept") -> int:
+                    key = name.lower()
+                    if key in entity_ids:
+                        return entity_ids[key]
+                    wconn.execute(
+                        """
+                        INSERT INTO v3_entities (
+                            tenant_id, scope_id, name, entity_type, mention_count,
+                            metadata_json, first_seen, last_seen
+                        ) VALUES (?, ?, ?, ?, 1, '{}', ?, ?)
+                        ON CONFLICT (tenant_id, scope_id, name) DO UPDATE SET
+                            mention_count = v3_entities.mention_count + 1,
+                            entity_type = CASE
+                                WHEN excluded.entity_type <> 'concept' THEN excluded.entity_type
+                                ELSE v3_entities.entity_type
+                            END,
+                            last_seen = excluded.last_seen
+                        """,
+                        (tid, sid, name, entity_type or "concept", now_iso, now_iso),
+                    )
+                    erow = wconn.execute(
+                        "SELECT id FROM v3_entities WHERE tenant_id = ? AND scope_id = ? AND name = ?",
+                        (tid, sid, name),
+                    ).fetchone()
+                    if erow is None:
+                        raise RuntimeError(f"Upserted entity {name!r} not found")
+                    eid = int(erow["id"])
+                    entity_ids[key] = eid
+                    stats.entities_upserted += 1
+                    return eid
+
+                # 1. Chunk L0/L1 summaries (strict monotonic trust check + FTS5 sync).
+                for s in plan.summaries:
+                    crow = wconn.execute(
+                        "SELECT trust_tier, suppressed FROM v3_chunks "
+                        "WHERE id = ? AND tenant_id = ? AND scope_id = ?",
+                        (s.chunk_id, tid, sid),
+                    ).fetchone()
+                    if crow is None or bool(crow["suppressed"]):
+                        continue
+                    try:
+                        assert_monotonic_supersession(
+                            s.challenger_tier, TrustTier(str(crow["trust_tier"]))
+                        )
+                    except TrustTierViolationError:
+                        stats.supersessions_blocked += 1
+                        continue
+                    wconn.execute(
+                        "UPDATE v3_chunks SET l0 = ?, l1 = ?, updated_at = ? "
+                        "WHERE id = ? AND tenant_id = ? AND scope_id = ?",
+                        (s.l0, s.l1, now_iso, s.chunk_id, tid, sid),
+                    )
+                    self._refresh_fts_row_sync(wconn, s.chunk_id, tid, sid)
+                    stats.summaries_updated += 1
+
+                # 2. Entities.
+                for ent in plan.entities:
+                    _ensure_ent(ent.name, ent.entity_type)
+
+                # 3. Bi-temporal facts.
+                for f in plan.facts:
+                    eff_valid_at = (
+                        normalize_utc_iso(f.valid_at) if f.valid_at is not None else now_iso
+                    )
+                    eff_invalid_at = normalize_utc_iso(f.invalid_at)
+                    sup_id = f.supersedes_id
+                    if sup_id is not None:
+                        prev = wconn.execute(
+                            "SELECT id, trust_tier FROM v3_facts "
+                            "WHERE id = ? AND tenant_id = ? AND scope_id = ?",
+                            (sup_id, tid, sid),
+                        ).fetchone()
+                        if prev is None:
+                            logger.warning(
+                                "consolidator.skip_missing_supersedes_fact: id=%s", sup_id
+                            )
+                            stats.supersessions_blocked += 1
+                            continue
+                        try:
+                            assert_monotonic_supersession(
+                                f.trust_tier, TrustTier(str(prev["trust_tier"]))
+                            )
+                        except TrustTierViolationError:
+                            stats.supersessions_blocked += 1
+                            continue
+                        wconn.execute(
+                            "UPDATE v3_facts "
+                            "SET expired_at = COALESCE(expired_at, ?), "
+                            "    invalid_at = COALESCE(NULLIF(invalid_at, ''), ?) "
+                            "WHERE id = ? AND tenant_id = ? AND scope_id = ?",
+                            (now_iso, eff_valid_at, sup_id, tid, sid),
+                        )
+                        stats.supersessions_applied += 1
+
+                    eid = _ensure_ent(f.entity_name)
+                    wconn.execute(
+                        """
+                        INSERT INTO v3_facts (
+                            tenant_id, scope_id, entity_id, subject, predicate, object,
+                            fact_text, source_chunk_id, trust_tier, confidence,
+                            valid_at, invalid_at, created_at, expired_at, supersedes_id, suppressed
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 0)
+                        """,
+                        (
+                            tid,
+                            sid,
+                            eid,
+                            f.subject,
+                            f.predicate,
+                            f.object_val,
+                            f.fact_text,
+                            f.source_chunk_id,
+                            f.trust_tier.value,
+                            float(f.confidence),
+                            eff_valid_at,
+                            eff_invalid_at,
+                            now_iso,
+                            sup_id,
+                        ),
+                    )
+                    stats.facts_upserted += 1
+
+                # 4. Bi-temporal relationships.
+                for r in plan.relationships:
+                    eff_valid_at = (
+                        normalize_utc_iso(r.valid_at) if r.valid_at is not None else now_iso
+                    )
+                    eff_invalid_at = normalize_utc_iso(r.invalid_at)
+                    src_eid = _ensure_ent(r.source_name)
+                    tgt_eid = _ensure_ent(r.target_name)
+                    existing_active = wconn.execute(
+                        "SELECT id, trust_tier FROM v3_relationships "
+                        "WHERE tenant_id = ? AND scope_id = ? "
+                        "AND source_entity_id = ? AND target_entity_id = ? "
+                        "AND relation_type = ? AND expired_at IS NULL AND suppressed = 0",
+                        (tid, sid, src_eid, tgt_eid, r.relation_type),
+                    ).fetchone()
+
+                    target_prev_id = r.supersedes_id
+                    if target_prev_id is not None:
+                        prev_r = wconn.execute(
+                            "SELECT id, trust_tier FROM v3_relationships "
+                            "WHERE id = ? AND tenant_id = ? AND scope_id = ?",
+                            (target_prev_id, tid, sid),
+                        ).fetchone()
+                        if prev_r is None:
+                            logger.warning(
+                                "consolidator.skip_missing_supersedes_rel: id=%s", target_prev_id
+                            )
+                            stats.supersessions_blocked += 1
+                            continue
+                        try:
+                            assert_monotonic_supersession(
+                                r.trust_tier, TrustTier(str(prev_r["trust_tier"]))
+                            )
+                            if (
+                                existing_active is not None
+                                and int(existing_active["id"]) != target_prev_id
+                            ):
+                                assert_monotonic_supersession(
+                                    r.trust_tier, TrustTier(str(existing_active["trust_tier"]))
+                                )
+                        except TrustTierViolationError:
+                            stats.supersessions_blocked += 1
+                            continue
+                        wconn.execute(
+                            "UPDATE v3_relationships "
+                            "SET expired_at = COALESCE(expired_at, ?), "
+                            "    invalid_at = COALESCE(NULLIF(invalid_at, ''), ?) "
+                            "WHERE id = ? AND tenant_id = ? AND scope_id = ?",
+                            (now_iso, eff_valid_at, target_prev_id, tid, sid),
+                        )
+                        if (
+                            existing_active is not None
+                            and int(existing_active["id"]) != target_prev_id
+                        ):
+                            wconn.execute(
+                                "UPDATE v3_relationships "
+                                "SET expired_at = ?, invalid_at = COALESCE(NULLIF(invalid_at, ''), ?) "
+                                "WHERE id = ?",
+                                (now_iso, eff_valid_at, int(existing_active["id"])),
+                            )
+                        stats.supersessions_applied += 1
+                    elif existing_active is not None and r.supersede_existing:
+                        try:
+                            assert_monotonic_supersession(
+                                r.trust_tier, TrustTier(str(existing_active["trust_tier"]))
+                            )
+                        except TrustTierViolationError:
+                            stats.supersessions_blocked += 1
+                            continue
+                        target_prev_id = int(existing_active["id"])
+                        wconn.execute(
+                            "UPDATE v3_relationships "
+                            "SET expired_at = ?, invalid_at = COALESCE(NULLIF(invalid_at, ''), ?) "
+                            "WHERE id = ?",
+                            (now_iso, eff_valid_at, target_prev_id),
+                        )
+                        stats.supersessions_applied += 1
+                    elif existing_active is not None:
+                        try:
+                            assert_monotonic_supersession(
+                                r.trust_tier, TrustTier(str(existing_active["trust_tier"]))
+                            )
+                        except TrustTierViolationError:
+                            stats.supersessions_blocked += 1
+                            continue
+                        wconn.execute(
+                            "UPDATE v3_relationships "
+                            "SET evidence = CASE WHEN ? <> '' THEN ? ELSE evidence END, "
+                            "    source_chunk_id = CASE WHEN ? <> '' THEN ? ELSE source_chunk_id END, "
+                            "    confidence = MIN(confidence + 0.05, 1.0) "
+                            "WHERE id = ?",
+                            (
+                                r.evidence,
+                                r.evidence,
+                                r.source_chunk_id,
+                                r.source_chunk_id,
+                                int(existing_active["id"]),
+                            ),
+                        )
+                        stats.relationships_upserted += 1
+                        continue
+
+                    wconn.execute(
+                        """
+                        INSERT INTO v3_relationships (
+                            tenant_id, scope_id, source_entity_id, target_entity_id,
+                            relation_type, evidence, source_chunk_id, trust_tier,
+                            confidence, valid_at, invalid_at, created_at, expired_at,
+                            supersedes_id, suppressed
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 0)
+                        """,
+                        (
+                            tid,
+                            sid,
+                            src_eid,
+                            tgt_eid,
+                            r.relation_type,
+                            r.evidence,
+                            r.source_chunk_id,
+                            r.trust_tier.value,
+                            float(r.confidence),
+                            eff_valid_at,
+                            eff_invalid_at,
+                            now_iso,
+                            target_prev_id,
+                        ),
+                    )
+                    stats.relationships_upserted += 1
+
+                # 5. Explicit fact invalidations.
+                for inv in plan.invalidations:
+                    frow = wconn.execute(
+                        "SELECT id, trust_tier FROM v3_facts "
+                        "WHERE id = ? AND tenant_id = ? AND scope_id = ? AND expired_at IS NULL",
+                        (inv.fact_id, tid, sid),
+                    ).fetchone()
+                    if frow is None:
+                        continue
+                    try:
+                        assert_monotonic_supersession(
+                            inv.challenger_tier, TrustTier(str(frow["trust_tier"]))
+                        )
+                    except TrustTierViolationError:
+                        stats.supersessions_blocked += 1
+                        continue
+                    eff_inv = normalize_utc_iso(inv.invalid_at) or now_iso
+                    wconn.execute(
+                        "UPDATE v3_facts SET expired_at = ?, "
+                        "invalid_at = COALESCE(NULLIF(invalid_at, ''), ?) WHERE id = ?",
+                        (now_iso, eff_inv, inv.fact_id),
+                    )
+                    stats.supersessions_applied += 1
+
+                # 6. Hash-chained audit event inside the same transaction.
+                audit_payload = dict(plan.audit_payload)
+                audit_payload.update(
+                    {
+                        "entities_upserted": stats.entities_upserted,
+                        "facts_upserted": stats.facts_upserted,
+                        "relationships_upserted": stats.relationships_upserted,
+                        "supersessions_applied": stats.supersessions_applied,
+                        "supersessions_blocked": stats.supersessions_blocked,
+                    }
+                )
+                audit_eid = f"aud_{uuid.uuid4().hex[:16]}"
+                payload_json = json.dumps(audit_payload, sort_keys=True, separators=(",", ":"))
+                prev_row = wconn.execute(
+                    "SELECT entry_hash FROM v3_audit_events "
+                    "WHERE tenant_id = ? AND scope_id = ? ORDER BY rowid DESC LIMIT 1",
+                    (tid, sid),
+                ).fetchone()
+                prev_hash = str(prev_row["entry_hash"]) if prev_row is not None else ""
+                entry_hash = compute_audit_entry_hash(
+                    prev_hash=prev_hash,
+                    event_id=audit_eid,
+                    tenant_id=tid,
+                    scope_id=sid,
+                    actor_id=plan.worker_id,
+                    action="consolidation.batch_completed",
+                    target_id=plan.session_id,
+                    payload_json=payload_json,
+                    created_at=now_iso,
+                )
+                wconn.execute(
+                    """
+                    INSERT INTO v3_audit_events (
+                        id, tenant_id, scope_id, actor_id, action, target_id,
+                        payload_json, prev_hash, entry_hash, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        audit_eid,
+                        tid,
+                        sid,
+                        plan.worker_id,
+                        "consolidation.batch_completed",
+                        plan.session_id,
+                        payload_json,
+                        prev_hash,
+                        entry_hash,
+                        now_iso,
+                    ),
+                )
+
+                # 7. Fenced queue completion inside the exact same transaction.
+                if q_ids:
+                    q_ph = ",".join("?" for _ in q_ids)
+                    cur = wconn.execute(
+                        f"UPDATE v3_consolidation_queue "
+                        f"SET status = 'completed', completed_at = ? "
+                        f"WHERE id IN ({q_ph}) AND status = 'claimed' AND claimed_by = ?",
+                        [now_iso, *q_ids, plan.worker_id],
+                    )
+                    stats.completed_queue_rows = int(cur.rowcount or 0)
+                    if stats.completed_queue_rows != len(q_ids):
+                        raise RuntimeError("consolidation_lease_lost_on_commit")
+
+        return stats
+
+    async def apply_consolidation_batch(
+        self, plan: ConsolidationBatchWritePlan
+    ) -> ConsolidationApplyStats:
+        return await asyncio.to_thread(self._apply_consolidation_batch_sync, plan)
 
     def _invalidate_fact_sync(
         self,
@@ -1959,8 +2517,8 @@ class SqliteRepository:
         invalid_at: str | None,
     ) -> bool:
         tid, sid = validate_tenant_scope(tenant_id, scope_id)
-        now_iso = datetime.now(UTC).isoformat()
-        eff_invalid = invalid_at or now_iso
+        now_iso = now_utc_iso()
+        eff_invalid = normalize_utc_iso(invalid_at) or now_iso
         with self._write_lock:
             wconn = self._wconn()
             with wconn:
@@ -2007,8 +2565,8 @@ class SqliteRepository:
         invalid_at: str | None,
     ) -> bool:
         tid, sid = validate_tenant_scope(tenant_id, scope_id)
-        now_iso = datetime.now(UTC).isoformat()
-        eff_invalid = invalid_at or now_iso
+        now_iso = now_utc_iso()
+        eff_invalid = normalize_utc_iso(invalid_at) or now_iso
         with self._write_lock:
             wconn = self._wconn()
             with wconn:

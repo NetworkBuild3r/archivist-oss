@@ -152,7 +152,7 @@ async def process_extraction(data: dict, agent_id: str, source_file: str):
     """Store extracted knowledge in the graph."""
     from archivist.core.rbac import get_namespace_for_agent
 
-    _ns = get_namespace_for_agent(agent_id) if agent_id else "global"
+    _ns = get_namespace_for_agent(agent_id) if agent_id else "user:global"
 
     entity_retention: dict[str, str] = {}
     for ent in data.get("entities", []):

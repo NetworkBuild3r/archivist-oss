@@ -425,6 +425,14 @@ class LocalMemoryStore:
         if not (content or "").strip():
             raise ValueError("content must be non-empty")
 
+        from archivist.storage.repository import (
+            normalize_utc_iso,
+            now_utc_iso,
+            validate_tenant_scope,
+        )
+
+        _, scope = validate_tenant_scope("local", scope)
+
         fw_result = self._screen_content(content, ctx=ctx, trust_tier=trust_tier)
         sanitized = fw_result.text
         effective_tier = fw_result.trust_tier
@@ -471,7 +479,7 @@ class LocalMemoryStore:
         # Embed strictly AFTER firewall redaction (never exfiltrate raw secrets to embedder).
         vec = self.onnx.embed_one(sanitized)
 
-        now_iso = datetime.now(UTC).isoformat()
+        now_iso = now_utc_iso()
         actor_id = ctx.principal_id if ctx is not None else "local"
         source_client = ctx.source_client if ctx is not None else "unknown"
         mid = memory_id or f"mem_{uuid.uuid4().hex[:12]}"
@@ -479,13 +487,20 @@ class LocalMemoryStore:
         with self._write_lock:
             wconn = self._require_write_conn()
 
-            # HIGH-5: Enforce trust-tier monotonicity on explicit memory_id overwrites.
+            # HIGH-5 / C-1: Enforce scope isolation, suppression protection, and
+            # trust-tier monotonicity on explicit memory_id overwrites.
             if memory_id is not None:
                 existing_row = wconn.execute(
-                    "SELECT trust_tier FROM memory_chunks WHERE id = ?",
+                    "SELECT scope_id, trust_tier, suppressed FROM memory_chunks WHERE id = ?",
                     (mid,),
                 ).fetchone()
                 if existing_row is not None:
+                    if str(existing_row["scope_id"]) != scope:
+                        raise PermissionError(
+                            f"Cannot overwrite chunk '{mid}' belonging to a different scope"
+                        )
+                    if int(existing_row["suppressed"] or 0) != 0:
+                        raise PermissionError(f"Cannot overwrite suppressed chunk '{mid}'")
                     assert_monotonic_supersession(
                         effective_tier,
                         TrustTier(str(existing_row["trust_tier"])),
@@ -493,8 +508,8 @@ class LocalMemoryStore:
 
             if supersedes_id:
                 prev_row = wconn.execute(
-                    "SELECT trust_tier FROM memory_chunks WHERE id = ?",
-                    (supersedes_id,),
+                    "SELECT trust_tier FROM memory_chunks WHERE id = ? AND scope_id = ?",
+                    (supersedes_id, scope),
                 ).fetchone()
                 if prev_row is not None:
                     assert_monotonic_supersession(
@@ -502,7 +517,8 @@ class LocalMemoryStore:
                         TrustTier(str(prev_row["trust_tier"])),
                     )
 
-            eff_valid_from = valid_from or valid_at or event_time or now_iso
+            eff_valid_from = normalize_utc_iso(valid_from or valid_at or event_time) or now_iso
+            eff_valid_to = normalize_utc_iso(valid_to)
 
             if deduplicate and memory_id is None and not supersedes_id:
                 dup = wconn.execute(
@@ -532,8 +548,8 @@ class LocalMemoryStore:
                             "SET expired_at = COALESCE(expired_at, ?), "
                             "    invalid_at = COALESCE(NULLIF(invalid_at, ''), ?), "
                             "    updated_at = ? "
-                            "WHERE id = ? AND expired_at IS NULL",
-                            (now_iso, eff_valid_from, now_iso, supersedes_id),
+                            "WHERE id = ? AND scope_id = ? AND expired_at IS NULL",
+                            (now_iso, eff_valid_from, now_iso, supersedes_id, scope),
                         )
                     wconn.execute(
                         """
@@ -544,7 +560,6 @@ class LocalMemoryStore:
                             quarantine_reasons_json, content_hash, token_count
                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, '', ?, ?, ?)
                         ON CONFLICT (id) DO UPDATE SET
-                            scope_id = excluded.scope_id,
                             content = excluded.content,
                             l0 = excluded.l0,
                             l1 = excluded.l1,
@@ -556,8 +571,7 @@ class LocalMemoryStore:
                             updated_at = excluded.updated_at,
                             valid_at = excluded.valid_at,
                             invalid_at = excluded.invalid_at,
-                            suppressed = 0,
-                            suppress_reason = '',
+                            expired_at = NULL,
                             quarantine_reasons_json = excluded.quarantine_reasons_json,
                             content_hash = excluded.content_hash,
                             token_count = excluded.token_count
@@ -576,7 +590,7 @@ class LocalMemoryStore:
                             now_iso,
                             now_iso,
                             eff_valid_from,
-                            valid_to,
+                            eff_valid_to,
                             json.dumps(quarantine_reasons),
                             content_hash,
                             tok_count,
@@ -781,6 +795,11 @@ class LocalMemoryStore:
             ).fetchall()
         by_id = {str(r["id"]): self._row_to_dict(r) for r in rows}
 
+        from archivist.storage.repository import normalize_utc_iso, now_utc_iso
+
+        norm_as_of = normalize_utc_iso(as_of) if as_of else None
+        now_iso = now_utc_iso()
+
         filtered: list[dict[str, Any]] = []
         for cid in cand_ids:
             item = by_id.get(cid)
@@ -790,23 +809,26 @@ class LocalMemoryStore:
                 continue
             if kind and item["kind"] != kind:
                 continue
-            if as_of:
-                v_from = str(item.get("valid_at") or "")
-                v_to = item.get("invalid_at")
+            v_from = normalize_utc_iso(item.get("valid_at")) or ""
+            v_to = normalize_utc_iso(item.get("invalid_at"))
+            created = normalize_utc_iso(item.get("created_at")) or ""
+            expired = normalize_utc_iso(item.get("expired_at"))
+            if norm_as_of:
                 if v_from:
-                    if v_from > as_of:
+                    if v_from > norm_as_of:
                         continue
-                    if v_to and str(v_to) <= as_of:
+                    if v_to and v_to <= norm_as_of:
                         continue
                 else:
-                    created = str(item.get("created_at") or "")
-                    expired = item.get("expired_at")
-                    if created and created > as_of:
+                    if created and created > norm_as_of:
                         continue
-                    if expired and str(expired) <= as_of:
+                    if expired and expired <= norm_as_of:
                         continue
-            elif item.get("expired_at"):
-                continue
+            else:
+                if expired:
+                    continue
+                if v_to and v_to <= now_iso:
+                    continue
             item["score"] = round(rrf_scores[cid], 6)
             filtered.append(item)
 

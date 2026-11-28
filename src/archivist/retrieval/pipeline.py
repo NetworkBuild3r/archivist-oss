@@ -8,10 +8,11 @@ pipeline over any :class:`StorageRepository` (SQLite or PostgreSQL):
 2. **Stage 2:** Concurrent hybrid recall via ``asyncio.gather``:
    dense vector + FTS/BM25 + exact needle index, followed by hit-seeded
    2-hop bi-temporal graph neighborhood expansion (excluding suppressed and
-   ``T3_QUARANTINED`` rows by default).
+   ``T3_QUARANTINED`` rows by default, honoring ``kind`` and temporal windows).
 3. **Stage 3:** RRF fusion (``k=60``) with exact-needle boost + optional
    bounded cross-encoder rerank over L1 windows (top-20, ``<=256`` tokens,
-   offloaded to a worker thread so the event loop never stalls).
+   offloaded to a worker thread so the event loop never stalls, with sigmoid
+   calibration for raw unbounded logits).
 4. **Stage 4:** Adaptive tier-aware :func:`pack_context`, structural
    :func:`frame_memories` wrapping (Memory Firewall), and calibrated
    abstention gating (``abstain_recommended``).
@@ -22,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import math
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
@@ -30,11 +32,13 @@ from typing import Any
 
 from archivist.retrieval.context_packer import PackedContext, pack_context
 from archivist.retrieval.temporal_parser import ParsedTemporalQuery, parse_temporal_query
-from archivist.security.firewall import frame_memories
+from archivist.security.firewall import FirewallPolicy, MemoryFirewall, frame_memories
+from archivist.security.trust_tiers import TrustTier
 from archivist.storage.repository import (
     ChunkHit,
     GraphNeighborhood,
     StorageRepository,
+    normalize_utc_iso,
 )
 from archivist.write.tiering import extract_l1_query_window
 
@@ -98,6 +102,62 @@ async def _invoke_maybe_async(fn: Callable[..., Any], *args: Any) -> Any:
     return result
 
 
+def _in_temporal_window(
+    start_ts: str | None,
+    *,
+    end_ts: str | None = None,
+    window_start: str | None,
+    window_end: str | None,
+    interval_overlap: bool = False,
+) -> bool:
+    """Check whether a record's validity aligns with ``[window_start, window_end]`` (UTC).
+
+    - When ``interval_overlap=True`` (historical queries such as *"in March 2025"*),
+      a record active over ``[start_ts, end_ts)`` matches iff it overlaps the
+      requested window: ``start_ts <= window_end`` and ``(end_ts is None or end_ts > window_start)``.
+    - When ``interval_overlap=False`` (recency/since windows such as *"since 2025-01-01"*
+      or *"last 14 days"*), ``start_ts`` itself must lie inside ``[window_start, window_end]``.
+    """
+    if window_start is None and window_end is None:
+        return True
+    try:
+        norm_start = normalize_utc_iso(start_ts)
+    except ValueError:
+        norm_start = None
+    if norm_start is None:
+        return False
+    if interval_overlap:
+        try:
+            norm_end = normalize_utc_iso(end_ts)
+        except ValueError:
+            norm_end = None
+        if window_end is not None and norm_start > window_end:
+            return False
+        return not (window_start is not None and norm_end is not None and norm_end <= window_start)
+    if window_start is not None and norm_start < window_start:
+        return False
+    return not (window_end is not None and norm_start > window_end)
+
+
+def _calibrate_rerank_scores(raw_scores: Sequence[float]) -> list[float]:
+    """Normalize reranker outputs to ``[0.0, 1.0]``.
+
+    Cross-encoders such as MiniLM/BGE emit unbounded raw logits (which are
+    frequently negative even for relevant passages). Applying a bounded sigmoid
+    when any score falls outside ``[0, 1]`` prevents negative logits from
+    triggering false abstention while preserving ``[0, 1]`` probability scorers.
+    """
+    floats = [float(s) for s in raw_scores]
+    is_raw_logits = any(v < 0.0 or v > 1.0 for v in floats)
+    if not is_raw_logits:
+        return floats
+    calibrated: list[float] = []
+    for v in floats:
+        clamped = max(-30.0, min(30.0, v))
+        calibrated.append(1.0 / (1.0 + math.exp(-clamped)))
+    return calibrated
+
+
 class UnifiedRetrievalPipeline:
     """Zero-LLM 4-stage unified retrieval pipeline over :class:`StorageRepository`."""
 
@@ -107,6 +167,7 @@ class UnifiedRetrievalPipeline:
         *,
         embed_fn: EmbedFn | None = None,
         rerank_fn: RerankFn | None = None,
+        firewall: MemoryFirewall | None = None,
         rrf_k: float = 60.0,
         rerank_top_k: int = 20,
         rerank_max_tokens: int = 256,
@@ -116,11 +177,21 @@ class UnifiedRetrievalPipeline:
         self.repository = repository
         self.embed_fn = embed_fn
         self.rerank_fn = rerank_fn
+        self.firewall = firewall or MemoryFirewall(policy=FirewallPolicy.REDACT)
         self.rrf_k = float(rrf_k)
         self.rerank_top_k = max(2, int(rerank_top_k))
         self.rerank_max_tokens = max(64, int(rerank_max_tokens))
         self.needle_boost = float(needle_boost)
         self.graph_weight = float(graph_weight)
+
+    def _sanitize_rendered_text(self, text: str, trust_tier: str) -> str:
+        """Defense-in-depth firewall redaction on rendered graph/chunk strings."""
+        try:
+            tier = TrustTier(trust_tier)
+        except ValueError:
+            tier = TrustTier.T2_EXTERNAL
+        fw = self.firewall.scan(text, trust_tier=tier)
+        return fw.text
 
     async def retrieve(self, request: RetrievalRequest) -> RetrievalResponse:
         """Execute the full 4-stage retrieval pipeline with zero read-time LLM calls."""
@@ -136,11 +207,14 @@ class UnifiedRetrievalPipeline:
         )
         eff_as_of = request.as_of or parsed.as_of
         eff_valid_at = request.valid_at
+        win_start = normalize_utc_iso(parsed.window_start)
+        win_end = normalize_utc_iso(parsed.window_end)
+        has_window = win_start is not None or win_end is not None
         timings["stage1_parse_ms"] = round((time.perf_counter() - t1) * 1000.0, 3)
 
         # ── Stage 2: Concurrent multi-channel recall + hit-seeded 2-hop graph ──
         t2 = time.perf_counter()
-        recall_limit = max(request.limit * 3, 24)
+        recall_limit = max(request.limit * (6 if has_window else 3), 48 if has_window else 24)
 
         async def _vec_recall() -> list[ChunkHit]:
             if self.embed_fn is None:
@@ -182,6 +256,7 @@ class UnifiedRetrievalPipeline:
                 as_of=eff_as_of,
                 valid_at=eff_valid_at,
                 include_quarantined=request.include_quarantined,
+                kind=request.kind,
             )
 
         vec_hits, fts_hits, needle_hits = await asyncio.gather(
@@ -189,6 +264,43 @@ class UnifiedRetrievalPipeline:
             _fts_recall(),
             _needle_recall(),
         )
+
+        # Enforce parsed temporal window [window_start, window_end] on recalled chunks.
+        use_interval_overlap = parsed.temporal_intent == "historical"
+        if has_window:
+            vec_hits = [
+                h
+                for h in vec_hits
+                if _in_temporal_window(
+                    h.chunk.valid_from or h.chunk.event_time or h.chunk.ingested_at,
+                    end_ts=h.chunk.valid_to or h.chunk.superseded_at,
+                    window_start=win_start,
+                    window_end=win_end,
+                    interval_overlap=use_interval_overlap,
+                )
+            ]
+            fts_hits = [
+                h
+                for h in fts_hits
+                if _in_temporal_window(
+                    h.chunk.valid_from or h.chunk.event_time or h.chunk.ingested_at,
+                    end_ts=h.chunk.valid_to or h.chunk.superseded_at,
+                    window_start=win_start,
+                    window_end=win_end,
+                    interval_overlap=use_interval_overlap,
+                )
+            ]
+            needle_hits = [
+                h
+                for h in needle_hits
+                if _in_temporal_window(
+                    h.chunk.valid_from or h.chunk.event_time or h.chunk.ingested_at,
+                    end_ts=h.chunk.valid_to or h.chunk.superseded_at,
+                    window_start=win_start,
+                    window_end=win_end,
+                    interval_overlap=use_interval_overlap,
+                )
+            ]
 
         # Hit-seeded 2-hop bi-temporal graph expansion from top recalled chunks + terms.
         seed_chunk_ids: list[str] = []
@@ -223,6 +335,8 @@ class UnifiedRetrievalPipeline:
         def _accumulate(hits: list[ChunkHit], *, boost: float = 0.0) -> None:
             for rank, hit in enumerate(hits, start=1):
                 c = hit.chunk
+                if request.kind and c.kind != request.kind:
+                    continue
                 cid = c.id
                 rrf_scores[cid] = rrf_scores.get(cid, 0.0) + (1.0 / (self.rrf_k + rank)) + boost
                 channel_hits.setdefault(cid, set()).add(hit.channel)
@@ -251,21 +365,30 @@ class UnifiedRetrievalPipeline:
         _accumulate(fts_hits)
         _accumulate(needle_hits, boost=self.needle_boost)
 
-        # Inject bi-temporal graph facts & relationships as bounded synthetic hits
-        # and boost source chunks corroborated by graph edges.
+        # Inject bi-temporal graph facts & relationships (honoring temporal window & kind).
         graph_facts_out: list[dict[str, Any]] = []
         graph_rels_out: list[dict[str, Any]] = []
         synthetic_candidates: list[dict[str, Any]] = []
 
         for fact in neighborhood.facts:
+            if has_window and not _in_temporal_window(
+                fact.valid_at or fact.created_at,
+                end_ts=fact.invalid_at or fact.expired_at,
+                window_start=win_start,
+                window_end=win_end,
+                interval_overlap=use_interval_overlap,
+            ):
+                continue
+            safe_fact_text = self._sanitize_rendered_text(fact.fact_text, fact.trust_tier)
+            safe_entity_name = self._sanitize_rendered_text(fact.entity_name, fact.trust_tier)
             fact_dict = {
                 "id": fact.id,
                 "entity_id": fact.entity_id,
-                "entity_name": fact.entity_name,
-                "fact_text": fact.fact_text,
-                "subject": fact.subject,
-                "predicate": fact.predicate,
-                "object": fact.object,
+                "entity_name": safe_entity_name,
+                "fact_text": safe_fact_text,
+                "subject": self._sanitize_rendered_text(fact.subject, fact.trust_tier),
+                "predicate": self._sanitize_rendered_text(fact.predicate, fact.trust_tier),
+                "object": self._sanitize_rendered_text(fact.object, fact.trust_tier),
                 "source_chunk_id": fact.source_chunk_id,
                 "trust_tier": fact.trust_tier,
                 "confidence": fact.confidence,
@@ -277,7 +400,9 @@ class UnifiedRetrievalPipeline:
             if fact.source_chunk_id and fact.source_chunk_id in rrf_scores:
                 rrf_scores[fact.source_chunk_id] += self.graph_weight * 0.5
                 channel_hits.setdefault(fact.source_chunk_id, set()).add("graph")
-            label = f"[{fact.entity_name}] {fact.fact_text}" if fact.entity_name else fact.fact_text
+            if request.kind and request.kind != "fact":
+                continue
+            label = f"[{safe_entity_name}] {safe_fact_text}" if safe_entity_name else safe_fact_text
             synthetic_candidates.append(
                 {
                     "id": f"fact:{fact.id}",
@@ -296,15 +421,27 @@ class UnifiedRetrievalPipeline:
             )
 
         for rel in neighborhood.relationships:
-            rel_text = f"{rel.source_name} --[{rel.relation_type}]--> {rel.target_name}"
-            if rel.evidence:
-                rel_text = f"{rel_text}: {rel.evidence}"
+            if has_window and not _in_temporal_window(
+                rel.valid_at or rel.created_at,
+                end_ts=rel.invalid_at or rel.expired_at,
+                window_start=win_start,
+                window_end=win_end,
+                interval_overlap=use_interval_overlap,
+            ):
+                continue
+            safe_src = self._sanitize_rendered_text(rel.source_name, rel.trust_tier)
+            safe_tgt = self._sanitize_rendered_text(rel.target_name, rel.trust_tier)
+            safe_rtype = self._sanitize_rendered_text(rel.relation_type, rel.trust_tier)
+            safe_ev = self._sanitize_rendered_text(rel.evidence, rel.trust_tier)
+            rel_text = f"{safe_src} --[{safe_rtype}]--> {safe_tgt}"
+            if safe_ev:
+                rel_text = f"{rel_text}: {safe_ev}"
             rel_dict = {
                 "id": rel.id,
-                "source": rel.source_name,
-                "target": rel.target_name,
-                "relation_type": rel.relation_type,
-                "evidence": rel.evidence,
+                "source": safe_src,
+                "target": safe_tgt,
+                "relation_type": safe_rtype,
+                "evidence": safe_ev,
                 "source_chunk_id": rel.source_chunk_id,
                 "trust_tier": rel.trust_tier,
                 "confidence": rel.confidence,
@@ -317,6 +454,8 @@ class UnifiedRetrievalPipeline:
             if rel.source_chunk_id and rel.source_chunk_id in rrf_scores:
                 rrf_scores[rel.source_chunk_id] += self.graph_weight * 0.5
                 channel_hits.setdefault(rel.source_chunk_id, set()).add("graph")
+            if request.kind and request.kind != "relationship":
+                continue
             hop_decay = 1.0 / (1.0 + 0.5 * rel.hop)
             synthetic_candidates.append(
                 {
@@ -351,7 +490,7 @@ class UnifiedRetrievalPipeline:
 
         # Optional bounded cross-encoder rerank over L1 windows (offloaded to thread).
         reranked = False
-        if self.rerank_fn is not None and len(candidates) > 1:
+        if self.rerank_fn is not None and len(candidates) >= 1:
             to_rerank = candidates[: self.rerank_top_k]
             l1_windows = [
                 str(
@@ -364,13 +503,14 @@ class UnifiedRetrievalPipeline:
                 )
                 for item in to_rerank
             ]
-            scores = await _invoke_maybe_async(self.rerank_fn, request.query, l1_windows)
-            if len(scores) == len(to_rerank):
-                for item, r_score in zip(to_rerank, scores):
-                    item["rerank_score"] = round(float(r_score), 6)
-                    # Blend normalized RRF + rerank score so exact needles stay favored.
+            raw_scores = await _invoke_maybe_async(self.rerank_fn, request.query, l1_windows)
+            if len(raw_scores) == len(to_rerank):
+                norm_scores = _calibrate_rerank_scores(raw_scores)
+                for item, raw_s, norm_s in zip(to_rerank, raw_scores, norm_scores):
+                    item["rerank_score"] = round(float(raw_s), 6)
+                    item["rerank_prob"] = round(float(norm_s), 6)
                     item["score"] = round(
-                        0.75 * float(r_score) + 0.25 * float(item.get("score", 0.0)),
+                        0.75 * float(norm_s) + 0.25 * float(item.get("score", 0.0)),
                         6,
                     )
                 to_rerank.sort(key=lambda x: float(x.get("score", 0.0)), reverse=True)
@@ -414,7 +554,7 @@ class UnifiedRetrievalPipeline:
                 "valid_at": s.get("valid_at", ""),
                 "score": s.get("score", 0.0),
                 "channels": s.get("channels", []),
-                "tier_used": s.get("tier_used", "l2"),
+                "tier_used": s.get("_packed_tier", s.get("tier_used", "l2")),
                 "text": s.get("tier_text", s.get("text", "")),
                 "reranked": reranked,
             }

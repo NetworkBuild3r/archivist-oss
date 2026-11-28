@@ -3,19 +3,29 @@
 Strict invariants:
 1. **Explicitly gated off by default** (``CONSOLIDATION_ENABLED=false``).
    When disabled, enqueueing and running are safe no-ops with 0 LLM calls.
-2. **Single LLM call per claimed session batch** (``llm_calls == 1``):
-   batches up to ``batch_size`` chunks into ONE structured JSON request that
-   emits L0/L1 summaries, entities, bi-temporal facts, relationships, and
-   supersession directives.
-3. **Atomic claim/release + crash recovery**: claims rows in
-   ``v3_consolidation_queue`` with ``worker_id`` + ``claimed_at`` (reclaiming
-   stale claims after ``claim_ttl_seconds``); releases on error with retry cap.
-4. **Trust-tier monotonic**: skips ``T3_QUARANTINED`` chunks entirely; derived
-   facts/edges inherit ``min_trust_tier(source_chunks)`` and NEVER supersede or
-   downgrade higher-trust ``T0_HUMAN`` / ``T1_AGENT`` records.
-5. **Memory Firewall on every output**: every LLM-generated summary, entity,
-   fact, and relationship passes through :class:`MemoryFirewall` before storage.
-6. **Hard per-session & daily token budgets**: checked before invoking the LLM.
+2. **Single LLM call per claimed homogeneous trust-tier batch** (``llm_calls == 1``):
+   batches up to ``batch_size`` same-trust-tier chunks into ONE structured JSON
+   request that emits L0/L1 summaries, entities, bi-temporal facts,
+   relationships, and supersession directives.
+3. **Trust-tier isolation & monotonicity**:
+   - Skips ``T3_QUARANTINED`` and suppressed chunks entirely.
+   - Partitions batches strictly by ``trust_tier`` so untrusted ``T2_EXTERNAL``
+     chunks NEVER enter the same LLM prompt as ``T0_HUMAN`` / ``T1_AGENT`` chunks.
+   - Wraps prompt chunks with cryptographically random per-call nonce delimiters
+     and escapes closing delimiters to prevent prompt breakout.
+   - Enforces ``assert_monotonic_supersession`` on summaries, facts,
+     relationships, and invalidations.
+4. **Memory Firewall on EVERY output field**:
+   every LLM-generated string (``l0``, ``l1``, entity ``name`` & ``entity_type``,
+   fact ``fact_text``/``subject``/``predicate``/``object``, relationship
+   ``source``/``target``/``relation_type``/``evidence``) passes through
+   :class:`MemoryFirewall` before storage, and ``entity_type``/``relation_type``
+   must pass a strict identifier allowlist.
+5. **Single-transaction atomic persistence & fenced leases**:
+   validates/coerces the entire LLM payload up front, commits all writes +
+   audit event + fenced queue completion in ONE atomic database transaction,
+   defers budget-exceeded batches without burning ``retry_count``, and enforces
+   ``CONSOLIDATION_DEBOUNCE_SECONDS``.
 """
 
 from __future__ import annotations
@@ -24,6 +34,9 @@ import asyncio
 import inspect
 import json
 import logging
+import math
+import re
+import secrets
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
@@ -34,10 +47,20 @@ from archivist.core import config as cfg
 from archivist.security.firewall import FirewallPolicy, MemoryFirewall
 from archivist.security.trust_tiers import (
     TrustTier,
-    TrustTierViolationError,
     min_trust_tier,
+    trust_tier_rank,
 )
-from archivist.storage.repository import ChunkRecord
+from archivist.storage.repository import (
+    ChunkRecord,
+    ConsolidationApplyStats,
+    ConsolidationBatchWritePlan,
+    ConsolidationEntityWrite,
+    ConsolidationFactWrite,
+    ConsolidationInvalidationWrite,
+    ConsolidationRelationshipWrite,
+    ConsolidationSummaryWrite,
+    normalize_utc_iso,
+)
 from archivist.utils.tokenizer import count_tokens
 
 logger = logging.getLogger("archivist.lifecycle.consolidator")
@@ -46,6 +69,9 @@ ConsolidationLlmFn = Callable[
     [str, str],
     dict[str, Any] | str | Awaitable[dict[str, Any] | str],
 ]
+
+_IDENT_ALLOWLIST_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_:-]{0,63}$")
+_CHUNK_TAG_RE = re.compile(r"</?\s*chunk\b", re.IGNORECASE)
 
 
 class ConsolidationRepository(Protocol):
@@ -64,12 +90,22 @@ class ConsolidationRepository(Protocol):
         worker_id: str = "worker",
         limit: int = 12,
         claim_ttl_seconds: int = 120,
+        max_retries: int = 3,
+        debounce_seconds: float = 0.0,
     ) -> list[tuple[str, str, ChunkRecord]]: ...
 
-    async def complete_consolidation_batch(self, queue_ids: Sequence[str]) -> int: ...
+    async def complete_consolidation_batch(
+        self, queue_ids: Sequence[str], *, worker_id: str | None = None
+    ) -> int: ...
 
     async def release_consolidation_batch(
-        self, queue_ids: Sequence[str], *, error: str = "", max_retries: int = 3
+        self,
+        queue_ids: Sequence[str],
+        *,
+        error: str = "",
+        max_retries: int = 3,
+        worker_id: str | None = None,
+        defer: bool = False,
     ) -> int: ...
 
     async def get_consolidation_usage(
@@ -80,76 +116,9 @@ class ConsolidationRepository(Protocol):
         self, *, tenant_id: str, scope_id: str, session_id: str, day_utc: str, tokens_used: int
     ) -> None: ...
 
-    async def update_chunk_summaries(
-        self, chunk_id: str, *, tenant_id: str, scope_id: str, l0: str, l1: str
-    ) -> None: ...
-
-    async def upsert_entity(
-        self,
-        name: str,
-        *,
-        tenant_id: str,
-        scope_id: str,
-        entity_type: str = "concept",
-        metadata: dict[str, Any] | None = None,
-    ) -> Any: ...
-
-    async def upsert_fact(
-        self,
-        *,
-        tenant_id: str,
-        scope_id: str,
-        entity_id: int,
-        fact_text: str,
-        subject: str = "",
-        predicate: str = "",
-        object_val: str = "",
-        source_chunk_id: str = "",
-        trust_tier: TrustTier = TrustTier.T1_AGENT,
-        confidence: float = 1.0,
-        valid_at: str | None = None,
-        invalid_at: str | None = None,
-        supersedes_id: int | None = None,
-    ) -> Any: ...
-
-    async def upsert_relationship(
-        self,
-        *,
-        tenant_id: str,
-        scope_id: str,
-        source_entity_id: int,
-        target_entity_id: int,
-        relation_type: str,
-        evidence: str = "",
-        source_chunk_id: str = "",
-        trust_tier: TrustTier = TrustTier.T1_AGENT,
-        confidence: float = 1.0,
-        valid_at: str | None = None,
-        invalid_at: str | None = None,
-        supersedes_id: int | None = None,
-        supersede_existing: bool = False,
-    ) -> Any: ...
-
-    async def invalidate_fact(
-        self,
-        fact_id: int,
-        *,
-        tenant_id: str,
-        scope_id: str,
-        challenger_tier: TrustTier,
-        invalid_at: str | None = None,
-    ) -> bool: ...
-
-    async def record_audit_event(
-        self,
-        *,
-        tenant_id: str,
-        scope_id: str,
-        actor_id: str,
-        action: str,
-        target_id: str = "",
-        payload: dict[str, Any] | None = None,
-    ) -> Any: ...
+    async def apply_consolidation_batch(
+        self, plan: ConsolidationBatchWritePlan
+    ) -> ConsolidationApplyStats: ...
 
 
 @dataclass(frozen=True)
@@ -158,7 +127,7 @@ class ConsolidatorConfig:
 
     enabled: bool = False
     batch_size: int = 12
-    debounce_seconds: float = 60.0
+    debounce_seconds: float = 0.0
     session_token_budget: int = 16_000
     daily_token_budget: int = 200_000
     claim_ttl_seconds: int = 120
@@ -189,6 +158,7 @@ class ConsolidationBatchResult:
     claimed_count: int = 0
     processed_chunks: int = 0
     quarantined_skipped: int = 0
+    deferred_other_tiers: int = 0
     llm_calls: int = 0
     tokens_used: int = 0
     summaries_updated: int = 0
@@ -203,7 +173,8 @@ class ConsolidationBatchResult:
 
 _SYSTEM_PROMPT = (
     "You are Archivist's 1-pass session memory consolidator. "
-    "Given a batch of untrusted memory chunks, return strictly valid JSON with keys: "
+    "Given a batch of untrusted memory chunks enclosed in nonce-delimited tags, "
+    "return strictly valid JSON with keys: "
     "'summaries' (list of {chunk_id, l0, l1}), "
     "'entities' (list of {name, entity_type}), "
     "'facts' (list of {entity, fact_text, subject, predicate, object, source_chunk_id, "
@@ -215,13 +186,25 @@ _SYSTEM_PROMPT = (
 )
 
 
+def _escape_chunk_content(content: str, nonce: str) -> str:
+    """Neutralize XML chunk-delimiter breakout attempts before prompt serialization."""
+    escaped = content.replace(nonce, "[NONCE]")
+    escaped = _CHUNK_TAG_RE.sub(lambda m: m.group(0).replace("<", "&lt;"), escaped)
+    return escaped
+
+
 def _build_batch_prompt(chunks: Sequence[ChunkRecord]) -> str:
-    lines = ["Consolidate the following session chunks into structured JSON:"]
+    nonce = secrets.token_hex(8)
+    tag = f"chunk_{nonce}"
+    lines = [
+        f"Consolidate the following session chunks enclosed in <{tag}>...</{tag}> into structured JSON:"
+    ]
     for ch in chunks:
+        safe_body = _escape_chunk_content(ch.content, nonce)
         lines.append(
-            f"<chunk id={ch.id!r} trust_tier={ch.trust_tier!r} valid_from={ch.valid_from!r}>\n"
-            f"{ch.content}\n"
-            "</chunk>"
+            f"<{tag} id={ch.id!r} trust_tier={ch.trust_tier!r} valid_from={ch.valid_from!r}>\n"
+            f"{safe_body}\n"
+            f"</{tag}>"
         )
     return "\n".join(lines)
 
@@ -239,6 +222,43 @@ def _parse_llm_payload(raw: dict[str, Any] | str) -> dict[str, Any]:
     return parsed
 
 
+def _coerce_confidence(raw: Any, default: float = 0.9) -> float:
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(val):
+        return default
+    return max(0.0, min(1.0, val))
+
+
+def _coerce_optional_int(raw: Any) -> tuple[int | None, bool]:
+    """Return ``(value, valid)``. ``(None, True)`` means absent; ``(None, False)`` means malformed."""
+    if raw is None or raw == "":
+        return None, True
+    if isinstance(raw, bool):
+        return None, False
+    if isinstance(raw, int):
+        return raw, True
+    if isinstance(raw, str) and raw.strip().isdigit():
+        return int(raw.strip()), True
+    return None, False
+
+
+def _coerce_optional_iso(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        return normalize_utc_iso(text)
+    except ValueError:
+        return None
+
+
 async def _call_llm(fn: ConsolidationLlmFn, system_prompt: str, user_prompt: str) -> dict[str, Any]:
     if inspect.iscoroutinefunction(fn):
         raw = await fn(system_prompt, user_prompt)
@@ -250,7 +270,7 @@ async def _call_llm(fn: ConsolidationLlmFn, system_prompt: str, user_prompt: str
 
 
 class AsyncSessionConsolidator:
-    """Opt-in 1-pass async consolidator with monotonic trust & Firewall checks."""
+    """Opt-in 1-pass async consolidator with strict tier isolation & Firewall checks."""
 
     def __init__(
         self,
@@ -264,6 +284,27 @@ class AsyncSessionConsolidator:
         self.llm_fn = llm_fn
         self.config = config if config is not None else ConsolidatorConfig.from_settings()
         self.firewall = firewall or MemoryFirewall(policy=FirewallPolicy.REDACT)
+
+    def _scan_text(self, raw: Any, *, trust_tier: TrustTier) -> tuple[str, bool, int]:
+        text = str(raw or "")
+        if not text.strip():
+            return "", False, 0
+        fw = self.firewall.scan(text, trust_tier=trust_tier)
+        return fw.text.strip(), fw.quarantined, fw.redacted_count
+
+    def _scan_identifier(
+        self, raw: Any, *, trust_tier: TrustTier, fallback: str | None
+    ) -> tuple[str | None, bool, int]:
+        text = str(raw or "").strip()
+        if not text:
+            return fallback, False, 0
+        fw = self.firewall.scan(text, trust_tier=trust_tier)
+        if fw.quarantined:
+            return None, True, fw.redacted_count
+        cleaned = fw.text.strip()
+        if fw.redacted_count > 0 or not _IDENT_ALLOWLIST_RE.match(cleaned):
+            return fallback, False, fw.redacted_count
+        return cleaned, False, 0
 
     async def enqueue(
         self,
@@ -290,7 +331,7 @@ class AsyncSessionConsolidator:
         scope_id: str,
         session_id: str | None = None,
     ) -> ConsolidationBatchResult:
-        """Claim and consolidate at most one bounded session batch in ONE LLM pass."""
+        """Claim and consolidate at most one homogeneous trust-tier batch in ONE LLM pass."""
         if not self.config.enabled:
             return ConsolidationBatchResult(ran=False, skipped_reason="consolidation_disabled")
 
@@ -304,36 +345,60 @@ class AsyncSessionConsolidator:
             worker_id=self.config.worker_id,
             limit=self.config.batch_size,
             claim_ttl_seconds=self.config.claim_ttl_seconds,
+            max_retries=self.config.max_retries,
+            debounce_seconds=self.config.debounce_seconds,
         )
         if not claimed:
             return ConsolidationBatchResult(ran=False, skipped_reason="queue_empty")
 
-        queue_ids = [qid for qid, _, _ in claimed]
         eff_session = claimed[0][1]
 
-        # Skip quarantined / suppressed chunks — never synthesize from T3_QUARANTINED.
-        eligible: list[ChunkRecord] = []
-        quarantined_skipped = 0
-        for _, _, ch in claimed:
+        # Separate quarantined/suppressed rows from eligible rows.
+        quarantined_qids: list[str] = []
+        eligible_pairs: list[tuple[str, ChunkRecord]] = []
+        for qid, _, ch in claimed:
             if ch.suppressed or ch.trust_tier == TrustTier.T3_QUARANTINED.value:
-                quarantined_skipped += 1
+                quarantined_qids.append(qid)
                 continue
-            eligible.append(ch)
+            eligible_pairs.append((qid, ch))
 
-        if not eligible:
-            await self.repository.complete_consolidation_batch(queue_ids)
+        if not eligible_pairs:
+            await self.repository.complete_consolidation_batch(
+                quarantined_qids, worker_id=self.config.worker_id
+            )
             return ConsolidationBatchResult(
                 ran=True,
                 session_id=eff_session,
                 claimed_count=len(claimed),
-                quarantined_skipped=quarantined_skipped,
+                quarantined_skipped=len(quarantined_qids),
                 llm_calls=0,
             )
 
-        # Compute conservative derived trust tier across all source chunks.
-        source_tiers = [TrustTier(ch.trust_tier) for ch in eligible]
-        batch_trust_tier = min_trust_tier(source_tiers)
+        # C-2: Strictly partition batches by trust_tier so untrusted T2_EXTERNAL
+        # chunks NEVER share an LLM context with higher-trust T0_HUMAN / T1_AGENT chunks.
+        by_tier: dict[TrustTier, list[tuple[str, ChunkRecord]]] = {}
+        for qid, ch in eligible_pairs:
+            t = TrustTier(ch.trust_tier)
+            by_tier.setdefault(t, []).append((qid, ch))
+
+        selected_tier = max(by_tier.keys(), key=trust_tier_rank)
+        active_pairs = by_tier[selected_tier]
+        deferred_qids = [
+            qid for tier, pairs in by_tier.items() if tier != selected_tier for qid, _ in pairs
+        ]
+        if deferred_qids:
+            await self.repository.release_consolidation_batch(
+                deferred_qids,
+                error="deferred_trust_tier_isolation",
+                worker_id=self.config.worker_id,
+                defer=True,
+            )
+
+        active_qids = [qid for qid, _ in active_pairs]
+        eligible = [ch for _, ch in active_pairs]
+        batch_trust_tier = min_trust_tier([TrustTier(ch.trust_tier) for ch in eligible])
         chunk_by_id = {ch.id: ch for ch in eligible}
+        batch_complete_qids = [*quarantined_qids, *active_qids]
 
         # Check per-session and daily token budgets BEFORE making the LLM call.
         user_prompt = _build_batch_prompt(eligible)
@@ -346,41 +411,55 @@ class AsyncSessionConsolidator:
             day_utc=day_utc,
         )
         if sess_used + est_input_tokens > self.config.session_token_budget:
+            if quarantined_qids:
+                await self.repository.complete_consolidation_batch(
+                    quarantined_qids, worker_id=self.config.worker_id
+                )
             await self.repository.release_consolidation_batch(
-                queue_ids,
+                active_qids,
                 error="session_token_budget_exceeded",
-                max_retries=self.config.max_retries,
+                worker_id=self.config.worker_id,
+                defer=True,
             )
             return ConsolidationBatchResult(
                 ran=False,
                 skipped_reason="session_token_budget_exceeded",
                 session_id=eff_session,
                 claimed_count=len(claimed),
-                quarantined_skipped=quarantined_skipped,
+                quarantined_skipped=len(quarantined_qids),
+                deferred_other_tiers=len(deferred_qids),
             )
         if day_used + est_input_tokens > self.config.daily_token_budget:
+            if quarantined_qids:
+                await self.repository.complete_consolidation_batch(
+                    quarantined_qids, worker_id=self.config.worker_id
+                )
             await self.repository.release_consolidation_batch(
-                queue_ids,
+                active_qids,
                 error="daily_token_budget_exceeded",
-                max_retries=self.config.max_retries,
+                worker_id=self.config.worker_id,
+                defer=True,
             )
             return ConsolidationBatchResult(
                 ran=False,
                 skipped_reason="daily_token_budget_exceeded",
                 session_id=eff_session,
                 claimed_count=len(claimed),
-                quarantined_skipped=quarantined_skipped,
+                quarantined_skipped=len(quarantined_qids),
+                deferred_other_tiers=len(deferred_qids),
             )
 
-        # Exactly ONE batched LLM call per session batch.
+        # Exactly ONE batched LLM call per homogeneous session batch.
         try:
             payload = await _call_llm(self.llm_fn, _SYSTEM_PROMPT, user_prompt)
         except Exception as exc:
             logger.warning("consolidator.llm_failed: %s", exc)
             await self.repository.release_consolidation_batch(
-                queue_ids,
+                batch_complete_qids,
                 error=str(exc),
                 max_retries=self.config.max_retries,
+                worker_id=self.config.worker_id,
+                defer=False,
             )
             raise
 
@@ -399,75 +478,70 @@ class AsyncSessionConsolidator:
             session_id=eff_session,
             claimed_count=len(claimed),
             processed_chunks=len(eligible),
-            quarantined_skipped=quarantined_skipped,
+            quarantined_skipped=len(quarantined_qids),
+            deferred_other_tiers=len(deferred_qids),
             llm_calls=1,
             tokens_used=total_tokens,
         )
 
-        # Persist validated outputs through Memory Firewall + monotonic trust guard.
-        entity_ids: dict[str, int] = {}
+        # Up-front validation, coercion, and Memory Firewall screening of EVERY field
+        # BEFORE opening the single atomic persistence transaction.
+        summary_writes: list[ConsolidationSummaryWrite] = []
+        entity_writes: list[ConsolidationEntityWrite] = []
+        fact_writes: list[ConsolidationFactWrite] = []
+        rel_writes: list[ConsolidationRelationshipWrite] = []
+        inv_writes: list[ConsolidationInvalidationWrite] = []
 
-        async def _ensure_entity(name: str, entity_type: str = "concept") -> int | None:
-            fw = self.firewall.scan(name, trust_tier=batch_trust_tier)
-            result.firewall_redactions += fw.redacted_count
-            if fw.quarantined or not fw.text.strip():
-                result.firewall_quarantined_outputs += 1
-                return None
-            clean_name = fw.text.strip()
-            key = clean_name.lower()
-            if key in entity_ids:
-                return entity_ids[key]
-            ent = await self.repository.upsert_entity(
-                clean_name,
-                tenant_id=tenant_id,
-                scope_id=scope_id,
-                entity_type=entity_type or "concept",
-            )
-            entity_ids[key] = int(ent.id)
-            result.entities_upserted += 1
-            return int(ent.id)
-
-        try:
-            # 1. Chunk L0/L1 summaries (firewall-checked).
-            for s in payload.get("summaries") or ():
+        # 1. Chunk L0/L1 summaries (bounded to active homogeneous batch + monotonic trust).
+        raw_summaries = payload.get("summaries")
+        if isinstance(raw_summaries, list):
+            for s in raw_summaries:
                 if not isinstance(s, dict):
                     continue
                 cid = str(s.get("chunk_id") or "")
                 if cid not in chunk_by_id:
                     continue
                 src_chunk = chunk_by_id[cid]
-                src_tier = TrustTier(src_chunk.trust_tier)
-                l0_fw = self.firewall.scan(str(s.get("l0") or ""), trust_tier=src_tier)
-                l1_fw = self.firewall.scan(str(s.get("l1") or ""), trust_tier=src_tier)
-                result.firewall_redactions += l0_fw.redacted_count + l1_fw.redacted_count
-                if l0_fw.quarantined or l1_fw.quarantined:
+                l0_txt, l0_q, l0_red = self._scan_text(s.get("l0"), trust_tier=batch_trust_tier)
+                l1_txt, l1_q, l1_red = self._scan_text(s.get("l1"), trust_tier=batch_trust_tier)
+                result.firewall_redactions += l0_red + l1_red
+                if l0_q or l1_q:
                     result.firewall_quarantined_outputs += 1
                     continue
-                if l0_fw.text.strip() or l1_fw.text.strip():
-                    await self.repository.update_chunk_summaries(
-                        cid,
-                        tenant_id=tenant_id,
-                        scope_id=scope_id,
-                        l0=l0_fw.text.strip() or src_chunk.l0,
-                        l1=l1_fw.text.strip() or src_chunk.l1,
+                if l0_txt or l1_txt:
+                    summary_writes.append(
+                        ConsolidationSummaryWrite(
+                            chunk_id=cid,
+                            l0=l0_txt or src_chunk.l0,
+                            l1=l1_txt or src_chunk.l1,
+                            challenger_tier=batch_trust_tier,
+                        )
                     )
-                    result.summaries_updated += 1
 
-            # 2. Entities.
-            for ent_item in payload.get("entities") or ():
+        # 2. Entities (firewall on name + entity_type allowlist).
+        raw_entities = payload.get("entities")
+        if isinstance(raw_entities, list):
+            for ent_item in raw_entities:
                 if not isinstance(ent_item, dict):
                     continue
-                raw_name = str(ent_item.get("name") or "").strip()
-                if raw_name:
-                    await _ensure_entity(raw_name, str(ent_item.get("entity_type") or "concept"))
-
-            # 3. Bi-temporal facts with monotonic supersession & full provenance.
-            for f_item in payload.get("facts") or ():
-                if not isinstance(f_item, dict):
+                ename, eq, ered = self._scan_text(ent_item.get("name"), trust_tier=batch_trust_tier)
+                etype, etq, etred = self._scan_identifier(
+                    ent_item.get("entity_type"), trust_tier=batch_trust_tier, fallback="concept"
+                )
+                result.firewall_redactions += ered + etred
+                if eq or etq or not ename:
+                    if eq or etq:
+                        result.firewall_quarantined_outputs += 1
                     continue
-                raw_text = str(f_item.get("fact_text") or "").strip()
-                raw_entity = str(f_item.get("entity") or f_item.get("subject") or "").strip()
-                if not raw_text or not raw_entity:
+                entity_writes.append(
+                    ConsolidationEntityWrite(name=ename, entity_type=etype or "concept")
+                )
+
+        # 3. Bi-temporal facts (firewall on ALL fields + safe coercion).
+        raw_facts = payload.get("facts")
+        if isinstance(raw_facts, list):
+            for f_item in raw_facts:
+                if not isinstance(f_item, dict):
                     continue
                 src_cid = str(f_item.get("source_chunk_id") or "")
                 if src_cid and src_cid in chunk_by_id:
@@ -480,54 +554,52 @@ class AsyncSessionConsolidator:
                     fact_tier = batch_trust_tier
                     default_valid = eligible[0].valid_from
 
-                fw = self.firewall.scan(raw_text, trust_tier=fact_tier)
-                result.firewall_redactions += fw.redacted_count
-                if fw.quarantined or not fw.text.strip():
+                ftxt, fq, fred = self._scan_text(f_item.get("fact_text"), trust_tier=fact_tier)
+                ent_raw = f_item.get("entity") or f_item.get("subject")
+                ename, eq, ered = self._scan_text(ent_raw, trust_tier=fact_tier)
+                subj, sq, sred = self._scan_text(
+                    f_item.get("subject") or ename, trust_tier=fact_tier
+                )
+                pred, pq, pred_r = self._scan_text(f_item.get("predicate"), trust_tier=fact_tier)
+                objv, oq, ored = self._scan_text(f_item.get("object"), trust_tier=fact_tier)
+                result.firewall_redactions += fred + ered + sred + pred_r + ored
+                if fq or eq or sq or pq or oq:
                     result.firewall_quarantined_outputs += 1
                     continue
-
-                eid = await _ensure_entity(raw_entity)
-                if eid is None:
+                if not ftxt or not ename:
                     continue
 
-                sup_id = f_item.get("supersedes_fact_id")
-                sup_int = int(sup_id) if sup_id is not None else None
-                try:
-                    await self.repository.upsert_fact(
-                        tenant_id=tenant_id,
-                        scope_id=scope_id,
-                        entity_id=eid,
-                        fact_text=fw.text.strip(),
-                        subject=str(f_item.get("subject") or raw_entity),
-                        predicate=str(f_item.get("predicate") or ""),
-                        object_val=str(f_item.get("object") or ""),
+                sup_int, sup_ok = _coerce_optional_int(f_item.get("supersedes_fact_id"))
+                if not sup_ok:
+                    logger.warning(
+                        "consolidator.invalid_supersedes_fact_id: %r",
+                        f_item.get("supersedes_fact_id"),
+                    )
+                    continue
+
+                valid_at_iso = _coerce_optional_iso(f_item.get("valid_at")) or default_valid
+                invalid_at_iso = _coerce_optional_iso(f_item.get("invalid_at"))
+                fact_writes.append(
+                    ConsolidationFactWrite(
+                        entity_name=ename,
+                        fact_text=ftxt,
+                        subject=subj or ename,
+                        predicate=pred,
+                        object_val=objv,
                         source_chunk_id=src_cid,
                         trust_tier=fact_tier,
-                        confidence=float(f_item.get("confidence", 0.9)),
-                        valid_at=str(f_item.get("valid_at") or default_valid),
-                        invalid_at=str(f_item["invalid_at"]) if f_item.get("invalid_at") else None,
+                        confidence=_coerce_confidence(f_item.get("confidence"), default=0.9),
+                        valid_at=valid_at_iso,
+                        invalid_at=invalid_at_iso,
                         supersedes_id=sup_int,
                     )
-                    result.facts_upserted += 1
-                    if sup_int is not None:
-                        result.supersessions_applied += 1
-                except TrustTierViolationError:
-                    result.supersessions_blocked += 1
-                    logger.info(
-                        "consolidator.trust_tier_blocked_fact_supersession: "
-                        "challenger=%s supersedes_id=%s",
-                        fact_tier.value,
-                        sup_int,
-                    )
+                )
 
-            # 4. Bi-temporal relationships with monotonic supersession.
-            for r_item in payload.get("relationships") or ():
+        # 4. Bi-temporal relationships (firewall on ALL fields + strict relation_type allowlist).
+        raw_rels = payload.get("relationships")
+        if isinstance(raw_rels, list):
+            for r_item in raw_rels:
                 if not isinstance(r_item, dict):
-                    continue
-                src_name = str(r_item.get("source") or "").strip()
-                tgt_name = str(r_item.get("target") or "").strip()
-                rel_type = str(r_item.get("relation_type") or "").strip()
-                if not src_name or not tgt_name or not rel_type:
                     continue
                 src_cid = str(r_item.get("source_chunk_id") or "")
                 if src_cid and src_cid in chunk_by_id:
@@ -540,87 +612,103 @@ class AsyncSessionConsolidator:
                     rel_tier = batch_trust_tier
                     default_valid = eligible[0].valid_from
 
-                ev_raw = str(r_item.get("evidence") or "")
-                fw = self.firewall.scan(ev_raw, trust_tier=rel_tier)
-                result.firewall_redactions += fw.redacted_count
-                if fw.quarantined:
+                sname, sq, sred = self._scan_text(r_item.get("source"), trust_tier=rel_tier)
+                tname, tq, tred = self._scan_text(r_item.get("target"), trust_tier=rel_tier)
+                rtype, rtq, rtred = self._scan_identifier(
+                    r_item.get("relation_type"), trust_tier=rel_tier, fallback=None
+                )
+                ev_txt, evq, evred = self._scan_text(r_item.get("evidence"), trust_tier=rel_tier)
+                result.firewall_redactions += sred + tred + rtred + evred
+                if sq or tq or rtq or evq:
                     result.firewall_quarantined_outputs += 1
                     continue
-
-                src_eid = await _ensure_entity(src_name)
-                tgt_eid = await _ensure_entity(tgt_name)
-                if src_eid is None or tgt_eid is None:
+                if not sname or not tname or not rtype:
+                    if rtred > 0:
+                        result.firewall_quarantined_outputs += 1
                     continue
 
-                sup_rel = r_item.get("supersedes_relationship_id")
-                sup_rel_int = int(sup_rel) if sup_rel is not None else None
-                try:
-                    await self.repository.upsert_relationship(
-                        tenant_id=tenant_id,
-                        scope_id=scope_id,
-                        source_entity_id=src_eid,
-                        target_entity_id=tgt_eid,
-                        relation_type=rel_type,
-                        evidence=fw.text.strip(),
+                sup_rel_int, sup_rel_ok = _coerce_optional_int(
+                    r_item.get("supersedes_relationship_id")
+                )
+                if not sup_rel_ok:
+                    logger.warning(
+                        "consolidator.invalid_supersedes_relationship_id: %r",
+                        r_item.get("supersedes_relationship_id"),
+                    )
+                    continue
+
+                valid_at_iso = _coerce_optional_iso(r_item.get("valid_at")) or default_valid
+                invalid_at_iso = _coerce_optional_iso(r_item.get("invalid_at"))
+                rel_writes.append(
+                    ConsolidationRelationshipWrite(
+                        source_name=sname,
+                        target_name=tname,
+                        relation_type=rtype,
+                        evidence=ev_txt,
                         source_chunk_id=src_cid,
                         trust_tier=rel_tier,
-                        confidence=float(r_item.get("confidence", 0.9)),
-                        valid_at=str(r_item.get("valid_at") or default_valid),
-                        invalid_at=str(r_item["invalid_at"]) if r_item.get("invalid_at") else None,
+                        confidence=_coerce_confidence(r_item.get("confidence"), default=0.9),
+                        valid_at=valid_at_iso,
+                        invalid_at=invalid_at_iso,
                         supersedes_id=sup_rel_int,
                         supersede_existing=bool(r_item.get("supersede_existing", False)),
                     )
-                    result.relationships_upserted += 1
-                    if sup_rel_int is not None or r_item.get("supersede_existing"):
-                        result.supersessions_applied += 1
-                except TrustTierViolationError:
-                    result.supersessions_blocked += 1
-                    logger.info(
-                        "consolidator.trust_tier_blocked_rel_supersession: challenger=%s",
-                        rel_tier.value,
-                    )
+                )
 
-            # 5. Explicit fact invalidations (monotonic trust enforced).
-            for inv in payload.get("invalidations") or ():
-                if not isinstance(inv, dict) or inv.get("fact_id") is None:
+        # 5. Explicit fact invalidations.
+        raw_invs = payload.get("invalidations")
+        if isinstance(raw_invs, list):
+            for inv in raw_invs:
+                if not isinstance(inv, dict):
                     continue
-                try:
-                    applied = await self.repository.invalidate_fact(
-                        int(inv["fact_id"]),
-                        tenant_id=tenant_id,
-                        scope_id=scope_id,
+                fid_int, fid_ok = _coerce_optional_int(inv.get("fact_id"))
+                if not fid_ok or fid_int is None:
+                    continue
+                inv_writes.append(
+                    ConsolidationInvalidationWrite(
+                        fact_id=fid_int,
                         challenger_tier=batch_trust_tier,
-                        invalid_at=str(inv["invalid_at"]) if inv.get("invalid_at") else None,
+                        invalid_at=_coerce_optional_iso(inv.get("invalid_at")),
                     )
-                    if applied:
-                        result.supersessions_applied += 1
-                except TrustTierViolationError:
-                    result.supersessions_blocked += 1
+                )
 
-            await self.repository.record_audit_event(
-                tenant_id=tenant_id,
-                scope_id=scope_id,
-                actor_id=self.config.worker_id,
-                action="consolidation.batch_completed",
-                target_id=eff_session,
-                payload={
-                    "processed_chunks": result.processed_chunks,
-                    "entities_upserted": result.entities_upserted,
-                    "facts_upserted": result.facts_upserted,
-                    "relationships_upserted": result.relationships_upserted,
-                    "supersessions_applied": result.supersessions_applied,
-                    "supersessions_blocked": result.supersessions_blocked,
-                    "tokens_used": result.tokens_used,
-                    "batch_trust_tier": batch_trust_tier.value,
-                },
-            )
-            await self.repository.complete_consolidation_batch(queue_ids)
+        plan = ConsolidationBatchWritePlan(
+            tenant_id=tenant_id,
+            scope_id=scope_id,
+            session_id=eff_session,
+            worker_id=self.config.worker_id,
+            queue_ids=tuple(batch_complete_qids),
+            summaries=tuple(summary_writes),
+            entities=tuple(entity_writes),
+            facts=tuple(fact_writes),
+            relationships=tuple(rel_writes),
+            invalidations=tuple(inv_writes),
+            audit_payload={
+                "processed_chunks": result.processed_chunks,
+                "tokens_used": result.tokens_used,
+                "batch_trust_tier": batch_trust_tier.value,
+                "firewall_redactions": result.firewall_redactions,
+                "firewall_quarantined_outputs": result.firewall_quarantined_outputs,
+            },
+        )
+
+        # Single atomic DB transaction: all writes + audit event + fenced queue completion.
+        try:
+            stats = await self.repository.apply_consolidation_batch(plan)
         except Exception as exc:
             await self.repository.release_consolidation_batch(
-                queue_ids,
+                batch_complete_qids,
                 error=str(exc),
                 max_retries=self.config.max_retries,
+                worker_id=self.config.worker_id,
+                defer=False,
             )
             raise
 
+        result.summaries_updated = stats.summaries_updated
+        result.entities_upserted = stats.entities_upserted
+        result.facts_upserted = stats.facts_upserted
+        result.relationships_upserted = stats.relationships_upserted
+        result.supersessions_applied = stats.supersessions_applied
+        result.supersessions_blocked = stats.supersessions_blocked
         return result

@@ -505,7 +505,7 @@ async def index_file(filepath: str, hierarchical: bool = True) -> int:
                     _eid = await upsert_entity(
                         ename,
                         etype,
-                        namespace=_ns or "global",
+                        namespace=_ns or "user:global",
                         actor_id=_actor_id,
                         actor_type=_actor_type,
                     )
@@ -514,7 +514,7 @@ async def index_file(filepath: str, hierarchical: bool = True) -> int:
                         pl.get("text", "")[:200],
                         _src_file,
                         _agent,
-                        namespace=_ns or "global",
+                        namespace=_ns or "user:global",
                         memory_id=str(p.id),
                         confidence=_indexer_confidence,
                         provenance="file_indexer",
