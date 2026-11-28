@@ -120,6 +120,8 @@ def run_stdio_bridge(
     db_path: Path | None = None,
     embed_url: str = "",
     offline_embed: bool = False,
+    stdin_stream: BinaryIO | None = None,
+    stdout_stream: BinaryIO | None = None,
 ) -> int:
     """Bridge ``sys.stdin.buffer`` <-> ``archivistd`` Unix socket <-> ``sys.stdout.buffer``."""
     sock = ensure_daemon_connected(
@@ -128,8 +130,8 @@ def run_stdio_bridge(
         embed_url=embed_url,
         offline_embed=offline_embed,
     )
-    stdin_buf = sys.stdin.buffer
-    stdout_buf = sys.stdout.buffer
+    stdin_buf = sys.stdin.buffer if stdin_stream is None else stdin_stream
+    stdout_buf = sys.stdout.buffer if stdout_stream is None else stdout_stream
     done = threading.Event()
     frame_error: list[BaseException] = []
 
@@ -180,9 +182,27 @@ def run_stdio_bridge(
     return 1 if frame_error else 0
 
 
+_SHIM_USAGE = (
+    "usage: archivist-mcp [-h] [--version] [--socket PATH] [--db PATH] "
+    "[--embed-url URL] [--offline-embed]\n\n"
+    "Ultra-lightweight stdio MCP JSON-RPC shim bridging stdin/stdout to archivistd.\n"
+)
+
+
 def main(argv: list[str] | None = None) -> int:
-    """Minimal CLI entrypoint for ``python -m archivist.app.stdio_shim``."""
+    """Minimal CLI entrypoint for ``archivist-mcp`` / ``python -m archivist.app.stdio_shim``."""
     args = list(sys.argv[1:] if argv is None else argv)
+    if "-h" in args or "--help" in args:
+        sys.stdout.write(_SHIM_USAGE)
+        sys.stdout.flush()
+        return 0
+    if "--version" in args or "-V" in args:
+        from archivist import __version__
+
+        sys.stdout.write(f"archivist-mcp {__version__}\n")
+        sys.stdout.flush()
+        return 0
+
     sock_path: Path | None = None
     db_path: Path | None = None
     embed_url = os.environ.get("ARCHIVIST_EMBED_URL", "")
