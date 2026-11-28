@@ -2,6 +2,55 @@
 
 This directory holds the **in-repo pipeline** harness and thin reference scripts (LongMemEval, BEIR). Canonical result tables and competitive discussion live in **[`docs/BENCHMARKS.md`](../docs/BENCHMARKS.md)**. For pytest and `tests/qa/`, see **[`docs/QA.md`](../docs/QA.md)**.
 
+## DGX Spark — 500-Q `LongMemEval_S` Dual-Pareto Run (`$0` Cloud Spend)
+
+Archivist's `LongMemEval_S` Dual-Pareto runner (`benchmarks.academic.longmemeval.dual_pareto`) and single-pass adapter (`benchmarks.academic.longmemeval.adapter`) support any local OpenAI-compatible server (**DGX Spark** running **vLLM**, **SGLang**, **Ollama**, or **llama.cpp**) out of the box — no `OPENAI_API_KEY` required (`--api-key` defaults to `"local"`), `$0.00` cloud spend tracking with tok/s throughput, bounded `--concurrency`, resumable JSONL checkpoints, and cache keys strictly isolated on `(model, judge_model, backend_id, prompt_hash)` so local and cloud runs never cross-contaminate.
+
+### 1. Download the sealed 500-Q `LongMemEval_S` dataset (once)
+
+```bash
+mkdir -p data/longmemeval .benchmarks
+curl -fsSL -o data/longmemeval/longmemeval_s_cleaned.json \
+  https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/resolve/main/longmemeval_s_cleaned.json
+```
+
+### 2. Run the full 500-Q Dual-Pareto sweep against your local DGX Spark
+
+```bash
+# Same DGX Spark endpoint for both generation and LLM-judge (vLLM / SGLang on :8000):
+python -m benchmarks.academic.longmemeval.dual_pareto \
+  --data-file data/longmemeval/longmemeval_s_cleaned.json \
+  --base-url http://127.0.0.1:8000/v1 \
+  --model Qwen/Qwen2.5-72B-Instruct \
+  --judge-model Qwen/Qwen2.5-72B-Instruct \
+  --max-tokens-sweep 2000,4000,8000 \
+  --concurrency 8 \
+  --cache-dir .benchmarks/cache \
+  --checkpoint-dir .benchmarks/checkpoints_dgx \
+  --output .benchmarks/v3_longmemeval_s_500q_dgx.json \
+  --markdown-output .benchmarks/v3_longmemeval_s_500q_dgx.md
+```
+
+**Optional variations:**
+- **Remote DGX Spark over LAN / Tailscale:** replace `http://127.0.0.1:8000/v1` with `http://<dgx-spark-host>:8000/v1` (or export `ARCHIVIST_EVAL_BASE_URL`).
+- **Separate judge endpoint (e.g. Ollama on `:11434`, or official cloud GPT-4o judge):** pass `--judge-base-url http://127.0.0.1:11434/v1 --judge-model qwen2.5:72b` (or `--judge-base-url https://api.openai.com/v1 --judge-model gpt-4o-2024-08-06 --judge-api-key "$OPENAI_API_KEY"`).
+- **Offline dry-run verification (`$0`, zero network):**
+  ```bash
+  python -m benchmarks.academic.longmemeval.dual_pareto --dry-run --limit 50 --max-tokens-sweep 2000,4000
+  ```
+
+## CodeMemBench (180-Task Coding-Agent Benchmark, `SPEC-015`)
+
+```bash
+# Evaluate the sealed 60-task heldout split (0 LLM calls, deterministic offline):
+python -m benchmarks.codemembench.runner --split heldout
+
+# Materialize disjoint 120 evolve / 60 heldout splits outside git for CRSI hillclimbing:
+python -m benchmarks.codemembench.runner \
+  --split evolve \
+  --materialize-private-dir ~/.crsi/archivist-codemembench/private
+```
+
 ## Using your local setup
 
 Work from **your repo clone** (example: `cd /opt/appdata/archivist-oss`). Do **not** copy the placeholder path from older docs.

@@ -44,6 +44,12 @@ from typing import Any
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
+from benchmarks.academic.longmemeval.endpoints import (
+    DEFAULT_CONCURRENCY,
+    EvalEndpointConfig,
+    OpenAICompatEvalClient,
+    build_eval_cache_payload,
+)
 from benchmarks.cache import BudgetExceededError, DiskCache, SpendTracker
 from benchmarks.env_loader import load_repo_env
 from benchmarks.stats import (
@@ -441,15 +447,33 @@ async def _generate_answer(
     context_text: str,
     question_date: str = "",
     model: str = "",
+    judge_model: str = DEFAULT_JUDGE_MODEL,
     cache: DiskCache | None = None,
     spend_tracker: SpendTracker | None = None,
+    endpoint_config: EvalEndpointConfig | None = None,
+    eval_client: OpenAICompatEvalClient | None = None,
 ) -> str:
     """Generate a final QA hypothesis from packed context using a pinned Answer LLM (B1, B4)."""
     import archivist.core.config as cfg
     from archivist.features.llm import llm_query
     from archivist.utils.tokenizer import count_tokens
 
-    answer_model = model or cfg.LLM_MODEL or DEFAULT_ANSWER_MODEL
+    answer_model = (
+        (endpoint_config.model if endpoint_config is not None else "")
+        or model
+        or cfg.LLM_MODEL
+        or DEFAULT_ANSWER_MODEL
+    )
+    eff_judge = (
+        endpoint_config.judge_model if endpoint_config is not None else judge_model
+    ) or DEFAULT_JUDGE_MODEL
+    backend_id = (
+        endpoint_config.backend_id
+        if endpoint_config is not None
+        else "cloud-openai:https://api.openai.com"
+    )
+    backend_kind = endpoint_config.backend_kind if endpoint_config is not None else "cloud-openai"
+
     date_header = f"Current date: {question_date}\n\n" if question_date else ""
     user_prompt = (
         f"{date_header}"
@@ -457,25 +481,45 @@ async def _generate_answer(
         f"Question: {question}\n\nAnswer concisely:"
     )
 
-    cache_payload = {
-        "model": answer_model,
-        "system": _ANSWER_SYSTEM_PROMPT,
-        "prompt": user_prompt,
-        "temperature": 0.0,
-    }
+    if (
+        eval_client is not None
+        and endpoint_config is not None
+        and endpoint_config.is_custom_endpoint
+    ):
+        return await eval_client.chat_completion(
+            role="answer",
+            prompt=user_prompt,
+            system=_ANSWER_SYSTEM_PROMPT,
+            max_tokens=256,
+            temperature=0.0,
+            use_judge_endpoint=False,
+        )
+
+    cache_payload = build_eval_cache_payload(
+        role="answer",
+        model=answer_model,
+        judge_model=eff_judge,
+        backend_id=backend_id,
+        prompt_text=user_prompt,
+        system_text=_ANSWER_SYSTEM_PROMPT,
+        temperature=0.0,
+    )
     if cache is not None:
         found, cached = cache.get("longmemeval_answer", cache_payload)
         if found:
             return str(cached)
 
+    est_in = count_tokens(_ANSWER_SYSTEM_PROMPT) + count_tokens(user_prompt)
     if spend_tracker is not None:
         spend_tracker.check_and_reserve(
             stage="answer",
             model=answer_model,
-            input_tokens=count_tokens(_ANSWER_SYSTEM_PROMPT) + count_tokens(user_prompt),
+            input_tokens=est_in,
             output_tokens=256,
+            backend_kind=backend_kind,
         )
 
+    t0 = time.perf_counter()
     response = await llm_query(
         user_prompt,
         system=_ANSWER_SYSTEM_PROMPT,
@@ -484,7 +528,14 @@ async def _generate_answer(
         stage="longmemeval_answer",
         temperature=0.0,
     )
+    elapsed_s = time.perf_counter() - t0
     ans = (response or "").strip()
+    if spend_tracker is not None:
+        spend_tracker.record_usage(
+            prompt_tokens=est_in,
+            completion_tokens=count_tokens(ans),
+            elapsed_seconds=elapsed_s,
+        )
     if cache is not None:
         cache.set("longmemeval_answer", cache_payload, ans)
     return ans
@@ -498,10 +549,13 @@ async def _llm_judge(
     is_abstention: bool,
     *,
     judge_model: str = DEFAULT_JUDGE_MODEL,
+    answer_model: str = "",
     cache: DiskCache | None = None,
     spend_tracker: SpendTracker | None = None,
     max_retries: int = 3,
     retry_base_delay_s: float = 1.0,
+    endpoint_config: EvalEndpointConfig | None = None,
+    eval_client: OpenAICompatEvalClient | None = None,
 ) -> bool:
     """Call the pinned LLM judge (``gpt-4o-2024-08-06``, ``temperature=0``).
 
@@ -520,35 +574,83 @@ async def _llm_judge(
         abstention=is_abstention,
     )
 
+    if (
+        eval_client is not None
+        and endpoint_config is not None
+        and endpoint_config.is_custom_endpoint
+    ):
+        try:
+            response = await eval_client.chat_completion(
+                role="judge",
+                prompt=prompt,
+                max_tokens=10,
+                temperature=0.0,
+                use_judge_endpoint=True,
+            )
+            return "yes" in (response or "").strip().lower()
+        except BudgetExceededError:
+            raise
+        except Exception as exc:
+            raise JudgeEvaluationError(
+                f"LLM judge failed on {endpoint_config.judge_base_url_sanitized} "
+                f"(no silent fallback permitted): {exc}"
+            ) from exc
+
     judge_url = (cfg.BENCHMARK_JUDGE_LLM_URL or "").strip()
     if judge_url:
         j_model = cfg.BENCHMARK_JUDGE_LLM_MODEL or judge_model or DEFAULT_JUDGE_MODEL
         j_key = cfg.BENCHMARK_JUDGE_LLM_API_KEY
     else:
-        j_model = judge_model or cfg.BENCHMARK_JUDGE_LLM_MODEL or DEFAULT_JUDGE_MODEL
+        j_model = (
+            (endpoint_config.judge_model if endpoint_config is not None else "")
+            or judge_model
+            or cfg.BENCHMARK_JUDGE_LLM_MODEL
+            or DEFAULT_JUDGE_MODEL
+        )
         j_key = None
         judge_url = ""
 
-    cache_payload = {
-        "model": j_model,
-        "prompt": prompt,
-        "temperature": 0.0,
-    }
+    eff_answer = (
+        (endpoint_config.model if endpoint_config is not None else "")
+        or answer_model
+        or cfg.LLM_MODEL
+        or DEFAULT_ANSWER_MODEL
+    )
+    j_backend_id = (
+        endpoint_config.judge_backend_id
+        if endpoint_config is not None
+        else "cloud-openai:https://api.openai.com"
+    )
+    j_backend_kind = (
+        endpoint_config.judge_backend_kind if endpoint_config is not None else "cloud-openai"
+    )
+
+    cache_payload = build_eval_cache_payload(
+        role="judge",
+        model=eff_answer,
+        judge_model=j_model,
+        backend_id=j_backend_id,
+        prompt_text=prompt,
+        temperature=0.0,
+    )
     if cache is not None:
         found, cached = cache.get("longmemeval_judge", cache_payload)
         if found:
             return bool(cached)
 
     last_err: Exception | None = None
+    est_in = count_tokens(prompt)
     for attempt in range(1, max(1, max_retries) + 1):
         try:
             if spend_tracker is not None:
                 spend_tracker.check_and_reserve(
                     stage="judge",
                     model=j_model,
-                    input_tokens=count_tokens(prompt),
+                    input_tokens=est_in,
                     output_tokens=10,
+                    backend_kind=j_backend_kind,
                 )
+            t0 = time.perf_counter()
             response = await llm_query(
                 prompt,
                 max_tokens=10,
@@ -558,7 +660,14 @@ async def _llm_judge(
                 stage="longmemeval_judge",
                 temperature=0.0,
             )
+            elapsed_s = time.perf_counter() - t0
             verdict = "yes" in (response or "").strip().lower()
+            if spend_tracker is not None:
+                spend_tracker.record_usage(
+                    prompt_tokens=est_in,
+                    completion_tokens=count_tokens(response or ""),
+                    elapsed_seconds=elapsed_s,
+                )
             if cache is not None:
                 cache.set("longmemeval_judge", cache_payload, verdict)
             return verdict
@@ -635,6 +744,12 @@ async def run_longmemeval_benchmark(
     max_tokens: int = DEFAULT_MAX_TOKENS,
     judge_model: str = DEFAULT_JUDGE_MODEL,
     answer_model: str = "",
+    base_url: str | None = None,
+    judge_base_url: str | None = None,
+    api_key: str | None = None,
+    judge_api_key: str | None = None,
+    concurrency: int = DEFAULT_CONCURRENCY,
+    endpoint_config: EvalEndpointConfig | None = None,
     cache_dir: str | Path | None = DEFAULT_CACHE_DIR,
     checkpoint_path: str | Path | None = None,
     max_budget_usd: float | None = None,
@@ -678,6 +793,28 @@ async def run_longmemeval_benchmark(
     active_cache = cache if cache is not None else (DiskCache(cache_dir) if cache_dir else None)
     active_spend = (
         spend_tracker if spend_tracker is not None else SpendTracker(max_budget_usd=max_budget_usd)
+    )
+    resolved_endpoint = (
+        endpoint_config
+        if endpoint_config is not None
+        else EvalEndpointConfig.resolve(
+            base_url=base_url,
+            judge_base_url=judge_base_url,
+            model=answer_model or None,
+            judge_model=judge_model or None,
+            api_key=api_key,
+            judge_api_key=judge_api_key,
+            concurrency=concurrency,
+        )
+    )
+    eval_client = (
+        OpenAICompatEvalClient(
+            resolved_endpoint,
+            cache=active_cache,
+            spend_tracker=active_spend,
+        )
+        if resolved_endpoint.is_custom_endpoint
+        else None
     )
     ckpt_path = Path(checkpoint_path) if checkpoint_path else None
     completed_by_qid = _load_checkpoint_jsonl(ckpt_path)
@@ -853,9 +990,12 @@ async def run_longmemeval_benchmark(
                             question=question,
                             context_text=context_text,
                             question_date=question_date,
-                            model=answer_model,
+                            model=resolved_endpoint.model,
+                            judge_model=resolved_endpoint.judge_model,
                             cache=active_cache,
                             spend_tracker=active_spend,
+                            endpoint_config=resolved_endpoint,
+                            eval_client=eval_client,
                         )
 
                     if judge_fn is not None:
@@ -865,7 +1005,7 @@ async def run_longmemeval_benchmark(
                             hypothesis=hypothesis,
                             question_type=question_type,
                             is_abstention=is_abstention,
-                            judge_model=judge_model,
+                            judge_model=resolved_endpoint.judge_model,
                             cache=active_cache,
                             spend_tracker=active_spend,
                         )
@@ -876,9 +1016,12 @@ async def run_longmemeval_benchmark(
                             hypothesis=hypothesis,
                             question_type=question_type,
                             is_abstention=is_abstention,
-                            judge_model=judge_model,
+                            judge_model=resolved_endpoint.judge_model,
+                            answer_model=resolved_endpoint.model,
                             cache=active_cache,
                             spend_tracker=active_spend,
+                            endpoint_config=resolved_endpoint,
+                            eval_client=eval_client,
                         )
 
                 entry: dict[str, Any] = {
@@ -985,9 +1128,21 @@ async def run_longmemeval_benchmark(
         ingest_times = [float(r["ingest_time_ms"]) for r in all_results]
 
         effective_judge = (
-            getattr(config, "BENCHMARK_JUDGE_LLM_MODEL", "") or judge_model or DEFAULT_JUDGE_MODEL
+            resolved_endpoint.judge_model
+            if resolved_endpoint.is_custom_endpoint
+            else (
+                getattr(config, "BENCHMARK_JUDGE_LLM_MODEL", "")
+                or judge_model
+                or DEFAULT_JUDGE_MODEL
+            )
         )
-        effective_answer = answer_model or config.LLM_MODEL or DEFAULT_ANSWER_MODEL
+        effective_answer = (
+            resolved_endpoint.model
+            if resolved_endpoint.is_custom_endpoint or answer_model
+            else (config.LLM_MODEL or DEFAULT_ANSWER_MODEL)
+        )
+        provenance = resolved_endpoint.to_provenance_dict()
+        spend_summary = active_spend.summary()
 
         summary: dict[str, Any] = {
             "benchmark": "LongMemEval",
@@ -999,6 +1154,9 @@ async def run_longmemeval_benchmark(
                 if effective_mode == "retrieval-only"
                 else "llm-as-judge (official, per-task prompts, temperature=0)"
             ),
+            "backend_kind": provenance["backend_kind"],
+            "judge_backend_kind": provenance["judge_backend_kind"],
+            "provenance": provenance,
             "judge_model": effective_judge if effective_mode == "full" else None,
             "answer_model": effective_answer if effective_mode == "full" else None,
             "data_file": os.path.basename(data_file),
@@ -1029,7 +1187,14 @@ async def run_longmemeval_benchmark(
             "ingest_llm_calls": total_ingest_llm_calls,
             "judge_fallbacks": 0,
             "estimated_usd": round(active_spend.spent_usd, 6),
-            "spend": active_spend.summary(),
+            "spend": spend_summary,
+            "throughput": {
+                "prompt_tokens": spend_summary.get("prompt_tokens", 0),
+                "completion_tokens": spend_summary.get("completion_tokens", 0),
+                "total_tokens": spend_summary.get("total_tokens", 0),
+                "llm_wall_seconds": spend_summary.get("llm_wall_seconds", 0.0),
+                "tokens_per_sec": spend_summary.get("tokens_per_sec", 0.0),
+            },
             "cache": active_cache.stats() if active_cache is not None else None,
         }
 
@@ -1056,10 +1221,13 @@ async def run_longmemeval_benchmark(
                 "context_tokens": summary["context_tokens"],
             },
         )
+        manifest["provenance"] = provenance
 
         return {"manifest": manifest, "summary": summary, "results": all_results}
 
     finally:
+        if eval_client is not None:
+            await eval_client.aclose()
         # Close last per-question pool and restore original global state.
         cur_pool = getattr(pool_mod, "pool", None)
         if cur_pool is not None and cur_pool is not original_pool and hasattr(cur_pool, "close"):
@@ -1209,10 +1377,48 @@ async def main() -> None:
         help=f"Pinned LLM judge model (default: {DEFAULT_JUDGE_MODEL})",
     )
     parser.add_argument(
+        "--model",
         "--answer-model",
+        dest="answer_model",
         type=str,
         default="",
-        help="Optional Answer LLM model override (default: config.LLM_MODEL)",
+        help="Generator / Answer LLM model ID (default: ARCHIVIST_EVAL_MODEL or config.LLM_MODEL)",
+    )
+    parser.add_argument(
+        "--base-url",
+        type=str,
+        default="",
+        help=(
+            "OpenAI-compatible base URL for local servers (DGX Spark / vLLM / SGLang / "
+            "Ollama / llama.cpp). Env fallback: ARCHIVIST_EVAL_BASE_URL or OPENAI_BASE_URL."
+        ),
+    )
+    parser.add_argument(
+        "--judge-base-url",
+        type=str,
+        default="",
+        help=(
+            "Optional separate OpenAI-compatible base URL for the judge model "
+            "(defaults to --base-url). Env fallback: ARCHIVIST_EVAL_JUDGE_BASE_URL."
+        ),
+    )
+    parser.add_argument(
+        "--api-key",
+        type=str,
+        default="",
+        help="Optional API key (defaults to 'local' when targeting a local --base-url).",
+    )
+    parser.add_argument(
+        "--judge-api-key",
+        type=str,
+        default="",
+        help="Optional separate judge API key (defaults to --api-key).",
+    )
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=DEFAULT_CONCURRENCY,
+        help=f"Bounded concurrent LLM requests (1..64, default: {DEFAULT_CONCURRENCY}).",
     )
     parser.add_argument(
         "--cache-dir",
@@ -1266,6 +1472,16 @@ async def main() -> None:
         else [args.max_tokens]
     )
 
+    endpoint_kwargs = {
+        "judge_model": args.judge_model,
+        "answer_model": args.answer_model,
+        "base_url": args.base_url or None,
+        "judge_base_url": args.judge_base_url or None,
+        "api_key": args.api_key or None,
+        "judge_api_key": args.judge_api_key or None,
+        "concurrency": args.concurrency,
+    }
+
     if args.ablation:
         variant_names = (
             [v.strip() for v in args.variants.split(",") if v.strip()]
@@ -1290,11 +1506,10 @@ async def main() -> None:
                 profile=args.profile,
                 mode=effective_mode,
                 max_tokens=budgets[0],
-                judge_model=args.judge_model,
-                answer_model=args.answer_model,
                 cache_dir=args.cache_dir or None,
                 checkpoint_path=ckpt,
                 max_budget_usd=args.max_budget_usd,
+                **endpoint_kwargs,
             )
             ablation_results["variants"][vname] = data
             if "summary" in data:
@@ -1324,11 +1539,10 @@ async def main() -> None:
                 profile=args.profile,
                 mode=effective_mode,
                 max_tokens=tok_budget,
-                judge_model=args.judge_model,
-                answer_model=args.answer_model,
                 cache_dir=args.cache_dir or None,
                 checkpoint_path=ckpt,
                 max_budget_usd=args.max_budget_usd,
+                **endpoint_kwargs,
             )
             sweep_results["budgets"][str(tok_budget)] = data
             if "summary" in data:
@@ -1349,11 +1563,10 @@ async def main() -> None:
             profile=args.profile,
             mode=effective_mode,
             max_tokens=budgets[0],
-            judge_model=args.judge_model,
-            answer_model=args.answer_model,
             cache_dir=args.cache_dir or None,
             checkpoint_path=ckpt,
             max_budget_usd=args.max_budget_usd,
+            **endpoint_kwargs,
         )
 
         with open(args.output, "w", encoding="utf-8") as f:

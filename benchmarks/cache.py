@@ -17,6 +17,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeVar
+from urllib.parse import urlparse
 
 T = TypeVar("T")
 
@@ -47,10 +48,70 @@ MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
     "gpt-4o-mini-2024-07-18": (0.15, 0.60),
 }
 _DEFAULT_PRICING_PER_1M: tuple[float, float] = (2.50, 10.00)
+_CLOUD_OPENAI_HOSTS: frozenset[str] = frozenset({"api.openai.com"})
 
 
-def estimate_call_usd(model: str, input_tokens: int, output_tokens: int = 0) -> float:
+def normalize_endpoint_url(url: str | None) -> str:
+    """Validate and normalize an OpenAI-compatible base URL without credentials.
+
+    - Requires ``http`` or ``https`` scheme and a non-empty hostname.
+    - Strips embedded ``user:pass@`` credentials, query strings, and fragments so
+      secrets never leak into cache keys, logs, or manifests.
+    - Lowercases scheme/host and strips trailing ``/`` and trailing ``/v1``.
+    """
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    parsed = urlparse(raw)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(
+            f"Unsupported endpoint URL scheme {scheme!r}; only http:// and https:// are allowed"
+        )
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise ValueError(f"Invalid endpoint URL (missing host): {raw!r}")
+    port = parsed.port
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None and not (
+        (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
+    ):
+        netloc = f"{netloc}:{port}"
+    path = (parsed.path or "").rstrip("/")
+    if path.endswith("/v1"):
+        path = path[: -len("/v1")]
+    return f"{scheme}://{netloc}{path}"
+
+
+def classify_backend(base_url: str | None) -> tuple[str, str, str]:
+    """Classify an evaluation endpoint into ``(backend_kind, backend_id, sanitized_url)``.
+
+    Returns:
+      - ``("cloud-openai", "cloud-openai:https://api.openai.com", "https://api.openai.com")``
+        when *base_url* is empty or points at official ``api.openai.com``.
+      - ``("local-openai-compatible", "local-openai-compatible:<normalized>", "<normalized>")``
+        for custom / local OpenAI-compatible servers (DGX Spark, vLLM, SGLang,
+        Ollama, llama.cpp).
+    """
+    norm = normalize_endpoint_url(base_url)
+    if not norm:
+        return ("cloud-openai", "cloud-openai:https://api.openai.com", "https://api.openai.com")
+    host = (urlparse(norm).hostname or "").lower()
+    if host in _CLOUD_OPENAI_HOSTS:
+        return ("cloud-openai", f"cloud-openai:{norm}", norm)
+    return ("local-openai-compatible", f"local-openai-compatible:{norm}", norm)
+
+
+def estimate_call_usd(
+    model: str,
+    input_tokens: int,
+    output_tokens: int = 0,
+    *,
+    backend_kind: str = "cloud-openai",
+) -> float:
     """Estimate USD cost for a single embedding or chat-completion call."""
+    if backend_kind == "local-openai-compatible":
+        return 0.0
     key = (model or "").strip().lower()
     if (
         key.startswith(("local:", "onnx:"))
@@ -68,10 +129,11 @@ def estimate_call_usd(model: str, input_tokens: int, output_tokens: int = 0) -> 
 
 @dataclass
 class SpendTracker:
-    """Tracks cumulative benchmark API spend and enforces a hard USD cap.
+    """Tracks cumulative benchmark API spend, token throughput, and enforces a hard USD cap.
 
     Pass ``max_budget_usd=None`` for uncapped runs; ``max_budget_usd=0.0``
-    enforces a strict ``$0.00`` ceiling (rejecting any positive-cost call).
+    enforces a strict ``$0.00`` ceiling (rejecting any positive-cost cloud call
+    while permitting ``$0.00`` local OpenAI-compatible / DGX Spark calls).
     Thread-safe via an internal :class:`threading.Lock`.
     """
 
@@ -79,6 +141,9 @@ class SpendTracker:
     spent_usd: float = 0.0
     calls_by_stage: dict[str, int] = field(default_factory=dict)
     usd_by_stage: dict[str, float] = field(default_factory=dict)
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    wall_seconds: float = 0.0
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     def check_and_reserve(
@@ -88,13 +153,19 @@ class SpendTracker:
         model: str,
         input_tokens: int,
         output_tokens: int = 0,
+        backend_kind: str = "cloud-openai",
     ) -> float:
         """Raise :class:`BudgetExceededError` if this call would breach the cap.
 
         Records the estimated cost immediately when allowed so concurrent or
         sequential callers cannot overshoot ``max_budget_usd``.
         """
-        cost = estimate_call_usd(model, input_tokens, output_tokens)
+        cost = estimate_call_usd(
+            model,
+            input_tokens,
+            output_tokens,
+            backend_kind=backend_kind,
+        )
         with self._lock:
             projected = self.spent_usd + cost
             if self.max_budget_usd is not None and projected > self.max_budget_usd + 1e-9:
@@ -104,8 +175,31 @@ class SpendTracker:
             self.usd_by_stage[stage] = round(self.usd_by_stage.get(stage, 0.0) + cost, 6)
             return cost
 
+    def record_usage(
+        self,
+        *,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        elapsed_seconds: float = 0.0,
+    ) -> None:
+        """Record actual token counts and wall time for tok/s throughput reporting."""
+        with self._lock:
+            self.prompt_tokens += max(0, int(prompt_tokens))
+            self.completion_tokens += max(0, int(completion_tokens))
+            self.wall_seconds += max(0.0, float(elapsed_seconds))
+
     def summary(self) -> dict[str, Any]:
         with self._lock:
+            total_tok = self.prompt_tokens + self.completion_tokens
+            tok_per_sec = (
+                round(self.completion_tokens / self.wall_seconds, 2)
+                if self.wall_seconds > 0 and self.completion_tokens > 0
+                else (
+                    round(total_tok / self.wall_seconds, 2)
+                    if self.wall_seconds > 0 and total_tok > 0
+                    else 0.0
+                )
+            )
             return {
                 "max_budget_usd": (
                     round(self.max_budget_usd, 4) if self.max_budget_usd is not None else None
@@ -113,6 +207,11 @@ class SpendTracker:
                 "estimated_usd": round(self.spent_usd, 6),
                 "calls_by_stage": dict(self.calls_by_stage),
                 "usd_by_stage": {k: round(v, 6) for k, v in self.usd_by_stage.items()},
+                "prompt_tokens": self.prompt_tokens,
+                "completion_tokens": self.completion_tokens,
+                "total_tokens": total_tok,
+                "llm_wall_seconds": round(self.wall_seconds, 3),
+                "tokens_per_sec": tok_per_sec,
             }
 
 

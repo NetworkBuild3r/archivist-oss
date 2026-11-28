@@ -7,6 +7,7 @@ that statistical methods are consistent and independently testable.
 from __future__ import annotations
 
 import hashlib
+import math
 import random
 import shutil
 import statistics
@@ -133,6 +134,130 @@ def percentile(values: Sequence[float], pct: float) -> float:
 def prompt_sha256(text: str) -> str:
     """Return a SHA-256 hex digest identifying a judge/answer prompt template."""
     return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
+
+
+def mcnemar_exact_test(
+    a_correct: Sequence[bool],
+    b_correct: Sequence[bool],
+) -> dict[str, Any]:
+    """Compute exact two-sided McNemar paired test between two binary outcome series.
+
+    Compares system ``A`` against system ``B`` on identical paired items:
+      - ``n_11``: both A and B correct
+      - ``n_10``: A correct, B wrong
+      - ``n_01``: A wrong, B correct
+      - ``n_00``: both A and B wrong
+
+    Uses the exact binomial distribution over ``n_disc = n_10 + n_01`` discordant
+    pairs (zero external scipy dependency), plus Edwards continuity-corrected chi2.
+    """
+    if len(a_correct) != len(b_correct):
+        raise ValueError(
+            f"mcnemar_exact_test requires equal-length sequences "
+            f"(got {len(a_correct)} vs {len(b_correct)})"
+        )
+    n = len(a_correct)
+    n_11 = n_10 = n_01 = n_00 = 0
+    for a, b in zip(a_correct, b_correct):
+        ai, bi = bool(a), bool(b)
+        if ai and bi:
+            n_11 += 1
+        elif ai and not bi:
+            n_10 += 1
+        elif not ai and bi:
+            n_01 += 1
+        else:
+            n_00 += 1
+
+    n_disc = n_10 + n_01
+    if n_disc == 0:
+        p_value = 1.0
+        chi2_cc = 0.0
+    else:
+        k = min(n_10, n_01)
+        # Exact two-sided binomial probability: 2 * sum_{i=0..k} C(n_disc, i) * 0.5^n_disc
+        # Compute in log-space for numerical safety when n_disc is large.
+        log_half = math.log(0.5) * n_disc
+        tail = sum(
+            math.exp(
+                math.lgamma(n_disc + 1)
+                - math.lgamma(i + 1)
+                - math.lgamma(n_disc - i + 1)
+                + log_half
+            )
+            for i in range(k + 1)
+        )
+        p_value = min(1.0, max(0.0, 2.0 * tail))
+        chi2_cc = (max(0.0, abs(n_10 - n_01) - 1.0) ** 2) / n_disc
+
+    acc_a = (n_11 + n_10) / n if n else 0.0
+    acc_b = (n_11 + n_01) / n if n else 0.0
+    return {
+        "n_paired": n,
+        "n_11": n_11,
+        "n_10": n_10,
+        "n_01": n_01,
+        "n_00": n_00,
+        "discordant": n_disc,
+        "acc_a": round(acc_a, 4),
+        "acc_b": round(acc_b, 4),
+        "delta_pp": round((acc_a - acc_b) * 100.0, 3),
+        "chi2_corrected": round(chi2_cc, 4),
+        "p_value": round(p_value, 6),
+        "significant_005": p_value < 0.05,
+    }
+
+
+def compute_pareto_frontier(
+    points: Sequence[dict[str, Any]],
+    *,
+    accuracy_key: str = "overall_accuracy",
+    latency_key: str = "latency_p50_ms",
+    tokens_key: str = "median_context_tokens",
+) -> list[dict[str, Any]]:
+    """Annotate points with ``is_pareto_optimal`` (maximize accuracy, minimize latency & tokens).
+
+    Returns a new list of point copies sorted by descending accuracy then ascending
+    tokens and latency, with ``is_pareto_optimal: bool`` added to each entry.
+    """
+    annotated: list[dict[str, Any]] = []
+    valid_coords: list[tuple[float, float, float] | None] = []
+    for p in points:
+        acc = p.get(accuracy_key)
+        lat = p.get(latency_key)
+        tok = p.get(tokens_key)
+        if acc is None or lat is None or tok is None:
+            valid_coords.append(None)
+        else:
+            valid_coords.append((float(acc), float(lat), float(tok)))
+
+    for i, p in enumerate(points):
+        copy = dict(p)
+        ci = valid_coords[i]
+        if ci is None:
+            copy["is_pareto_optimal"] = False
+            annotated.append(copy)
+            continue
+        dominated = False
+        for j, cj in enumerate(valid_coords):
+            if i == j or cj is None:
+                continue
+            no_worse = cj[0] >= ci[0] and cj[1] <= ci[1] and cj[2] <= ci[2]
+            strictly_better = cj[0] > ci[0] or cj[1] < ci[1] or cj[2] < ci[2]
+            if no_worse and strictly_better:
+                dominated = True
+                break
+        copy["is_pareto_optimal"] = not dominated
+        annotated.append(copy)
+
+    annotated.sort(
+        key=lambda x: (
+            -(float(x[accuracy_key]) if x.get(accuracy_key) is not None else -1.0),
+            float(x[tokens_key]) if x.get(tokens_key) is not None else float("inf"),
+            float(x[latency_key]) if x.get(latency_key) is not None else float("inf"),
+        )
+    )
+    return annotated
 
 
 def _detect_git_sha() -> str:

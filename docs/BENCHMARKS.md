@@ -1,9 +1,41 @@
 # Archivist benchmark results
 
-> Latest pipeline snapshot: **v2.3.0** — 2026-04-25
-> Stack (pipeline run): Qdrant + embedding + LLM per your `.env` (see reproduction below)
+> Latest harness update: **v3.0 Stage 1A (Wave 3C / `INIT-027`)** — 2026-11-28
+> Historical pipeline snapshot: **v2.3.0** — 2026-04-25
 
-For **CI-style test commands** (unit suite, `tests/qa/`, lint, mypy), see [`QA.md`](QA.md).
+For **CI-style test commands** (unit suite, `tests/qa/`, black-box conformance, lint, mypy), see [`QA.md`](QA.md).
+
+---
+
+## Archivist `v3.0` Stage 1A — CodeMemBench (`SPEC-015`) & LongMemEval_S Dual-Pareto (`SPEC-016`)
+
+### CodeMemBench (`180` Tasks: `120 evolve / 60 heldout`, Deterministic Offline)
+
+Evaluated against Archivist `v3.0` Wave 3B (`SqliteRepository` + `UnifiedRetrievalPipeline` + `LocalOnnxRuntime` offline deterministic mode, `0` LLM calls, `$0.00` spend, `LongMemEval` strictly excluded per `SPEC-015` / `ADR-006`):
+
+| Category | Evolve (`n=120`) | Heldout (`n=60`) | SPEC-015 Target | Heldout p50 (ms) | Status |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `superseded_decision` | `100.0%` (`24/24`) | `100.0%` (`12/12`) | `>= 80%` | `3.14` | PASS |
+| `exact_needle` | `100.0%` (`24/24`) | `100.0%` (`12/12`) | `>= 85%` | `4.40` | PASS |
+| `multi_hop_dependency` | `100.0%` (`24/24`) | `100.0%` (`12/12`) | `>= 80%` | `4.30` | PASS |
+| `cite_or_refuse` | `100.0%` (`24/24`) | `100.0%` (`12/12`) | `>= 80%` | `3.22` | PASS |
+| `procedural_tip_transfer` | `100.0%` (`24/24`) | `100.0%` (`12/12`) | `>= 80%` | `3.30` | PASS |
+| **Overall** | **`100.0%` (`120/120`)** | **`100.0%` (`60/60`)** | **`p50 < 200ms`** | **`3.63`** | **PASS** |
+
+Reproduce:
+
+```bash
+python -m benchmarks.codemembench.runner --split heldout
+```
+
+### Sealed 500-Q `LongMemEval_S` Dual-Pareto Harness (DGX Spark Ready)
+
+The sealed 500-Q `LongMemEval_S` Dual-Pareto harness (`benchmarks/academic/longmemeval/dual_pareto.py`) evaluates:
+1. **`zero_llm_local_default`** — `$0` ingest, single-file SQLite WAL + FTS5 + `sqlite-vec` + ONNX, Memory Firewall ON.
+2. **`one_pass_async_consolidated`** — 1-pass batched `AsyncSessionConsolidator` + bi-temporal graph expansion, Memory Firewall ON.
+3. **`firewall_off_control`** — paired McNemar control verifying `< 0.5%` Memory Firewall recall/accuracy delta.
+
+Offline `--dry-run` verification confirms end-to-end 3D Pareto frontier computation, 95% bootstrap CIs, exact two-sided McNemar paired tests, `$0` local cost + tok/s telemetry, and strict `(model, judge_model, backend_id, prompt_hash)` cache isolation. Live 500-Q results are pending execution on local **DGX Spark** (see [`benchmarks/README.md`](../benchmarks/README.md) for the copy-pasteable command; no fabricated or estimated rows are published).
 
 ---
 

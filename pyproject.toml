@@ -110,6 +110,8 @@ markers = [
     "agentic_memory: multi-session Memory→Action CI evals (omit-store / poisoned-memory; ADR-006)",
     # Continual Recursive Self-Improvement + Self-Improvement Memory (INIT-001/SPEC-001)
     "crsi: CRSI harness loop & SIM tests (deterministic, no paid APIs)",
+    # Language-agnostic black-box protocol conformance suite (INIT-027/SPEC-017)
+    "conformance: language-agnostic black-box protocol conformance tests (zero archivist imports)",
     # Asyncio >50ms event-loop stall watchdog opt-out (INIT-025/SPEC-012)
     "allow_event_loop_stall: opt out of the >50ms asyncio event-loop stall watchdog for tests that intentionally block",
 ]
