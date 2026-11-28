@@ -1114,6 +1114,7 @@ async def test_dual_repo_consolidation_queue_and_hard_delete_parity(dual_repo):
 async def test_dual_repo_audit_security_and_atomicity_parity(dual_repo):
     """Dual-backend parity for C-1, H-2, H-3, H-4, H-5, H-6, M-2, M-5 (SQLite + pgvector:pg17)."""
     import math
+    import uuid
 
     from archivist.security.trust_tiers import TrustTier, TrustTierViolationError
     from archivist.storage.repository import (
@@ -1124,16 +1125,17 @@ async def test_dual_repo_audit_security_and_atomicity_parity(dual_repo):
     )
 
     repo, backend_name = dual_repo
-    tenant_a = "dual_sec_a"
-    tenant_b = "dual_sec_b"
-    scope = "project:audit_parity"
+    run_id = uuid.uuid4().hex[:8]
+    tenant_a = f"dual_sec_a_{run_id}"
+    tenant_b = f"dual_sec_b_{run_id}"
+    scope = f"project:audit_parity_{run_id}"
 
     # C-1: Cross-tenant chunk hijack & suppressed resurrection blocked on both backends.
     orig = await repo.upsert_chunk(
-        chunk_id=f"dual_c1_{backend_name}",
+        chunk_id=f"dual_c1_{backend_name}_{run_id}",
         tenant_id=tenant_a,
         scope_id=scope,
-        content="Tenant A secret /etc/archivist/dual.yaml",
+        content=f"Tenant A secret /etc/archivist/dual_{run_id}.yaml",
         trust_tier=TrustTier.T0_HUMAN,
     )
     with pytest.raises(PermissionError):
@@ -1147,27 +1149,23 @@ async def test_dual_repo_audit_security_and_atomicity_parity(dual_repo):
 
     # M-2: POSIX filepath needle match on both backends.
     ndl_hits = await repo.search_needles(
-        ["/etc/archivist/dual.yaml"], tenant_id=tenant_a, scopes=[scope]
+        [f"/etc/archivist/dual_{run_id}.yaml"], tenant_id=tenant_a, scopes=[scope]
     )
     assert [h.chunk.id for h in ndl_hits] == [orig.id], f"[{backend_name}] filepath needle failed"
 
     # H-3: Expired valid_to excluded on default query & UTC Z/+00:00 exact boundary parity.
+    exp_token = f"DualExpiredToken_{backend_name}_{run_id}"
     c_exp = await repo.upsert_chunk(
         tenant_id=tenant_a,
         scope_id=scope,
-        content=f"DualExpiredToken_{backend_name}",
+        content=exp_token,
         valid_from="2020-01-01T00:00:00Z",
         valid_to="2021-01-01T00:00:00Z",
         trust_tier=TrustTier.T0_HUMAN,
     )
-    assert (
-        await repo.search_fts(
-            f"DualExpiredToken_{backend_name}", tenant_id=tenant_a, scopes=[scope]
-        )
-        == []
-    )
+    assert await repo.search_fts(exp_token, tenant_id=tenant_a, scopes=[scope]) == []
     hist = await repo.search_fts(
-        f"DualExpiredToken_{backend_name}",
+        exp_token,
         tenant_id=tenant_a,
         scopes=[scope],
         as_of="2020-06-01T00:00:00+00:00",
@@ -1178,19 +1176,20 @@ async def test_dual_repo_audit_security_and_atomicity_parity(dual_repo):
     raw = [math.sin(0.5 + i * 0.3) for i in range(8)]
     norm = math.sqrt(sum(v * v for v in raw)) or 1.0
     vec = [v / norm for v in raw]
-    scope_h2 = "project:h2_parity"
+    scope_h2 = f"project:h2_parity_{run_id}"
+    h2_marker = f"dual_h2_marker_{run_id}"
     for i in range(36):
         await repo.upsert_chunk(
             tenant_id=tenant_a,
             scope_id=scope_h2,
-            content=f"Quarantined flood {i} dual_h2_marker 10.77.66.55",
+            content=f"Quarantined flood {i} {h2_marker} 10.77.66.55",
             embedding=vec,
             trust_tier=TrustTier.T3_QUARANTINED,
         )
     t0_h2 = await repo.upsert_chunk(
         tenant_id=tenant_a,
         scope_id=scope_h2,
-        content="Active T0 truth dual_h2_marker 10.77.66.55",
+        content=f"Active T0 truth {h2_marker} 10.77.66.55",
         embedding=vec,
         trust_tier=TrustTier.T0_HUMAN,
     )
@@ -1200,14 +1199,12 @@ async def test_dual_repo_audit_security_and_atomicity_parity(dual_repo):
     ] == [t0_h2.id]
     assert [
         h.chunk.id
-        for h in await repo.search_fts(
-            "dual_h2_marker", tenant_id=tenant_a, scopes=[scope_h2], limit=3
-        )
+        for h in await repo.search_fts(h2_marker, tenant_id=tenant_a, scopes=[scope_h2], limit=3)
     ] == [t0_h2.id]
 
     # H-6: Suppressed relationship can be recreated cleanly by lower tier without zombie conflict.
-    e1 = await repo.upsert_entity("DualSvcA", tenant_id=tenant_a, scope_id=scope)
-    e2 = await repo.upsert_entity("DualSvcB", tenant_id=tenant_a, scope_id=scope)
+    e1 = await repo.upsert_entity(f"DualSvcA_{run_id}", tenant_id=tenant_a, scope_id=scope)
+    e2 = await repo.upsert_entity(f"DualSvcB_{run_id}", tenant_id=tenant_a, scope_id=scope)
     c_rel = await repo.upsert_chunk(
         tenant_id=tenant_a,
         scope_id=scope,
@@ -1238,7 +1235,7 @@ async def test_dual_repo_audit_security_and_atomicity_parity(dual_repo):
 
     # H-4 + H-5: Atomic apply_consolidation_batch rollback + lease fencing on both backends.
     qid = await repo.enqueue_consolidation(
-        tenant_id=tenant_a, scope_id=scope, session_id="s-atom", chunk_id=orig.id
+        tenant_id=tenant_a, scope_id=scope, session_id=f"s-atom-{run_id}", chunk_id=orig.id
     )
     claimed = await repo.claim_consolidation_batch(
         tenant_id=tenant_a, scope_id=scope, worker_id="w-owner", limit=5
@@ -1246,16 +1243,17 @@ async def test_dual_repo_audit_security_and_atomicity_parity(dual_repo):
     assert [row[0] for row in claimed] == [qid]
     assert await repo.complete_consolidation_batch([qid], worker_id="w-wrong") == 0
 
+    rb_ent = f"DualRollbackEnt_{run_id}"
     bad_plan = ConsolidationBatchWritePlan(
         tenant_id=tenant_a,
         scope_id=scope,
-        session_id="s-atom",
+        session_id=f"s-atom-{run_id}",
         worker_id="w-wrong",
         queue_ids=(qid,),
-        entities=(ConsolidationEntityWrite(name="DualRollbackEnt", entity_type="service"),),
+        entities=(ConsolidationEntityWrite(name=rb_ent, entity_type="service"),),
         facts=(
             ConsolidationFactWrite(
-                entity_name="DualRollbackEnt",
+                entity_name=rb_ent,
                 fact_text="Must rollback",
                 trust_tier=TrustTier.T2_EXTERNAL,
             ),
@@ -1273,7 +1271,7 @@ async def test_dual_repo_audit_security_and_atomicity_parity(dual_repo):
         await repo.apply_consolidation_batch(bad_plan)
 
     nb_rb = await repo.query_graph_neighborhood(
-        tenant_id=tenant_a, scopes=[scope], seed_terms=["DualRollbackEnt"]
+        tenant_id=tenant_a, scopes=[scope], seed_terms=[rb_ent]
     )
     assert nb_rb.entities == [] and nb_rb.facts == []
 
