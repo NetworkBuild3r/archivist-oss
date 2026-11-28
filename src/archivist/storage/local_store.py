@@ -414,6 +414,10 @@ class LocalMemoryStore:
         trust_tier: TrustTier | None = None,
         memory_id: str | None = None,
         valid_at: str | None = None,
+        valid_from: str | None = None,
+        valid_to: str | None = None,
+        event_time: str | None = None,
+        supersedes_id: str | None = None,
         deduplicate: bool = True,
         pre_commit_hook: Any | None = None,
     ) -> SavedMemory:
@@ -487,10 +491,23 @@ class LocalMemoryStore:
                         TrustTier(str(existing_row["trust_tier"])),
                     )
 
-            if deduplicate and memory_id is None:
+            if supersedes_id:
+                prev_row = wconn.execute(
+                    "SELECT trust_tier FROM memory_chunks WHERE id = ?",
+                    (supersedes_id,),
+                ).fetchone()
+                if prev_row is not None:
+                    assert_monotonic_supersession(
+                        effective_tier,
+                        TrustTier(str(prev_row["trust_tier"])),
+                    )
+
+            eff_valid_from = valid_from or valid_at or event_time or now_iso
+
+            if deduplicate and memory_id is None and not supersedes_id:
                 dup = wconn.execute(
                     "SELECT id, trust_tier FROM memory_chunks "
-                    "WHERE scope_id = ? AND content_hash = ? AND suppressed = 0 "
+                    "WHERE scope_id = ? AND content_hash = ? AND suppressed = 0 AND expired_at IS NULL "
                     "LIMIT 1",
                     (scope, content_hash),
                 ).fetchone()
@@ -509,14 +526,41 @@ class LocalMemoryStore:
 
             try:
                 with wconn:
+                    if supersedes_id:
+                        wconn.execute(
+                            "UPDATE memory_chunks "
+                            "SET expired_at = COALESCE(expired_at, ?), "
+                            "    invalid_at = COALESCE(NULLIF(invalid_at, ''), ?), "
+                            "    updated_at = ? "
+                            "WHERE id = ? AND expired_at IS NULL",
+                            (now_iso, eff_valid_from, now_iso, supersedes_id),
+                        )
                     wconn.execute(
                         """
-                        INSERT OR REPLACE INTO memory_chunks (
+                        INSERT INTO memory_chunks (
                             id, scope_id, content, l0, l1, kind, tags_json,
                             trust_tier, actor_id, source_client, created_at, updated_at,
-                            valid_at, suppressed, suppress_reason, quarantine_reasons_json,
-                            content_hash, token_count
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', ?, ?, ?)
+                            valid_at, invalid_at, expired_at, suppressed, suppress_reason,
+                            quarantine_reasons_json, content_hash, token_count
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, '', ?, ?, ?)
+                        ON CONFLICT (id) DO UPDATE SET
+                            scope_id = excluded.scope_id,
+                            content = excluded.content,
+                            l0 = excluded.l0,
+                            l1 = excluded.l1,
+                            kind = excluded.kind,
+                            tags_json = excluded.tags_json,
+                            trust_tier = excluded.trust_tier,
+                            actor_id = excluded.actor_id,
+                            source_client = excluded.source_client,
+                            updated_at = excluded.updated_at,
+                            valid_at = excluded.valid_at,
+                            invalid_at = excluded.invalid_at,
+                            suppressed = 0,
+                            suppress_reason = '',
+                            quarantine_reasons_json = excluded.quarantine_reasons_json,
+                            content_hash = excluded.content_hash,
+                            token_count = excluded.token_count
                         """,
                         (
                             mid,
@@ -531,7 +575,8 @@ class LocalMemoryStore:
                             source_client,
                             now_iso,
                             now_iso,
-                            valid_at or now_iso,
+                            eff_valid_from,
+                            valid_to,
                             json.dumps(quarantine_reasons),
                             content_hash,
                             tok_count,
@@ -652,7 +697,11 @@ class LocalMemoryStore:
             "created_at": str(row["created_at"]),
             "updated_at": str(row["updated_at"]),
             "valid_at": row["valid_at"],
+            "valid_from": row["valid_at"],
+            "invalid_at": row["invalid_at"],
+            "valid_to": row["invalid_at"],
             "expired_at": row["expired_at"],
+            "superseded_at": row["expired_at"],
             "suppressed": bool(row["suppressed"]),
             "suppress_reason": str(row["suppress_reason"] or ""),
             "quarantine_reasons": json.loads(row["quarantine_reasons_json"] or "[]"),
@@ -742,12 +791,22 @@ class LocalMemoryStore:
             if kind and item["kind"] != kind:
                 continue
             if as_of:
-                created = str(item.get("created_at") or "")
-                expired = item.get("expired_at")
-                if created and created > as_of:
-                    continue
-                if expired and str(expired) <= as_of:
-                    continue
+                v_from = str(item.get("valid_at") or "")
+                v_to = item.get("invalid_at")
+                if v_from:
+                    if v_from > as_of:
+                        continue
+                    if v_to and str(v_to) <= as_of:
+                        continue
+                else:
+                    created = str(item.get("created_at") or "")
+                    expired = item.get("expired_at")
+                    if created and created > as_of:
+                        continue
+                    if expired and str(expired) <= as_of:
+                        continue
+            elif item.get("expired_at"):
+                continue
             item["score"] = round(rrf_scores[cid], 6)
             filtered.append(item)
 

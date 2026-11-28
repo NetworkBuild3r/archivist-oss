@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 import re
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     import aiosqlite
@@ -26,7 +26,7 @@ async def upsert_entity(
     entity_type: str = "unknown",
     agent_id: str = "",
     retention_class: str = "standard",
-    namespace: str = "global",
+    namespace: str = "",
     actor_id: str = "",
     actor_type: str = "",
     conn: aiosqlite.Connection | None = None,
@@ -42,7 +42,7 @@ async def upsert_entity(
 
     now = datetime.now(UTC).isoformat()
 
-    async def _run(c: aiosqlite.Connection) -> int:
+    async def _run(c: Any) -> int:
         if _is_postgres():
             # Atomic upsert keyed by (name, namespace).  A plain INSERT after a
             # SELECT races under concurrency and still fails on the old global
@@ -68,7 +68,7 @@ async def upsert_entity(
                 """,
                 (name, entity_type, now, now, retention_class, namespace, actor_id, actor_type),
             )
-            return new_id
+            return int(new_id)
 
         cur = await c.execute(
             "SELECT id, mention_count, retention_class FROM entities WHERE name = ? AND namespace = ?",
@@ -86,13 +86,13 @@ async def upsert_entity(
                 "UPDATE entities SET last_seen=?, mention_count=mention_count+1, retention_class=? WHERE id=?",
                 (now, new_rc, row["id"]),
             )
-            return row["id"]
+            return int(row["id"])
         cur2 = await c.execute(
             "INSERT INTO entities (name, entity_type, first_seen, last_seen, retention_class, namespace, actor_id, actor_type) "
             "VALUES (?,?,?,?,?,?,?,?)",
             (name, entity_type, now, now, retention_class, namespace, actor_id, actor_type),
         )
-        return cur2.lastrowid
+        return int(cur2.lastrowid or 0)
 
     if conn is not None:
         return await _run(conn)
@@ -107,7 +107,7 @@ async def add_relationship(
     evidence: str,
     agent_id: str = "",
     provenance: str = "unknown",
-    namespace: str = "global",
+    namespace: str = "",
 ):
     """Insert or update a relationship between two entities."""
     from archivist.storage.sqlite_pool import pool
@@ -121,7 +121,7 @@ async def add_relationship(
             f"""INSERT INTO relationships (source_entity_id, target_entity_id, relation_type,
                evidence, agent_id, created_at, updated_at, provenance, namespace)
                VALUES (?,?,?,?,?,?,?,?,?)
-               ON CONFLICT(source_entity_id, target_entity_id, relation_type)
+               ON CONFLICT(source_entity_id, target_entity_id, relation_type) WHERE expired_at IS NULL
                DO UPDATE SET evidence=excluded.evidence, updated_at=excluded.updated_at,
                confidence={clamp_fn}(relationships.confidence+0.1, 1.0), provenance=excluded.provenance""",
             (source_id, target_id, rel_type, evidence, agent_id, now, now, provenance, namespace),
@@ -144,7 +144,7 @@ async def add_fact(
     retention_class: str = "standard",
     valid_from: str = "",
     valid_until: str = "",
-    namespace: str = "global",
+    namespace: str = "",
     memory_id: str = "",
     confidence: float = 1.0,
     provenance: str = "unknown",
@@ -168,7 +168,7 @@ async def add_fact(
         if _m:
             valid_from = _m.group(1)
 
-    async def _run(c: aiosqlite.Connection) -> int:
+    async def _run(c: Any) -> int:
         if _is_postgres():
             fid = await c.fetchval(
                 "INSERT INTO facts (entity_id, fact_text, source_file, agent_id, created_at, "

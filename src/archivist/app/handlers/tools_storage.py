@@ -495,9 +495,10 @@ async def _persist_background_points(
     if OUTBOX_ENABLED:
         async with MemoryTransaction() as txn:
             await txn.executemany(
-                """INSERT OR IGNORE INTO memory_points
+                """INSERT INTO memory_points
                        (memory_id, qdrant_id, point_type, created_at)
-                   VALUES (?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?)
+                   ON CONFLICT (memory_id, qdrant_id) DO NOTHING""",
                 [
                     (
                         r["memory_id"],
@@ -1229,15 +1230,17 @@ async def _handle_store_inner(
                 actor_type=actor_type,
             )
         await txn.execute(
-            """INSERT OR IGNORE INTO memory_points (memory_id, qdrant_id, point_type, created_at)
-               VALUES (?, ?, 'primary', ?)""",
+            """INSERT INTO memory_points (memory_id, qdrant_id, point_type, created_at)
+               VALUES (?, ?, 'primary', ?)
+               ON CONFLICT (memory_id, qdrant_id) DO NOTHING""",
             (pid, pid, _now_iso),
         )
         if _micro_points:
             await txn.executemany(
-                """INSERT OR IGNORE INTO memory_points
+                """INSERT INTO memory_points
                        (memory_id, qdrant_id, point_type, created_at)
-                   VALUES (?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?)
+                   ON CONFLICT (memory_id, qdrant_id) DO NOTHING""",
                 [
                     (
                         pid,

@@ -240,7 +240,7 @@ async def graph_context_for_entities(
     visited: set[int] = set()
     frontier = list(entity_ids)
     context_items: list[dict] = []
-    allowed_ns = {namespace, "global"} if namespace else None
+    allowed_ns = {namespace} if namespace else None
 
     for hop in range(depth):
         unvisited = [eid for eid in frontier if eid not in visited]

@@ -69,9 +69,10 @@ async def register_memory_points_batch(
             for i in range(0, len(points), _BATCH_CHUNK):
                 chunk = points[i : i + _BATCH_CHUNK]
                 await conn.executemany(
-                    "INSERT OR IGNORE INTO memory_points "
+                    "INSERT INTO memory_points "
                     "(memory_id, qdrant_id, point_type, created_at) "
-                    "VALUES (?, ?, ?, ?)",
+                    "VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT (memory_id, qdrant_id) DO NOTHING",
                     [
                         (p["memory_id"], p["qdrant_id"], p.get("point_type", "primary"), now)
                         for p in chunk

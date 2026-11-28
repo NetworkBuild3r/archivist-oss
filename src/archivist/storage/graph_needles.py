@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     import aiosqlite
@@ -52,8 +52,6 @@ async def register_needle_tokens(
             instead of acquiring a new ``pool.write()`` lock.  When ``None``
             (default), a fresh write-lock is acquired from the pool.
     """
-    import aiosqlite as _aiosqlite
-
     from archivist.storage.sqlite_pool import pool
 
     _ensure_needle_registry()
@@ -68,12 +66,16 @@ async def register_needle_tokens(
     now = datetime.now(UTC).isoformat()
     snippet = text[:500]
 
-    async def _run(c: _aiosqlite.Connection) -> None:
+    async def _run(c: Any) -> None:
         for tok in tokens:
             await c.execute(
-                "INSERT OR REPLACE INTO needle_registry "
+                "INSERT INTO needle_registry "
                 "(token, memory_id, namespace, agent_id, actor_id, actor_type, chunk_text, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT (token, memory_id) DO UPDATE SET "
+                "namespace = EXCLUDED.namespace, agent_id = EXCLUDED.agent_id, "
+                "actor_id = EXCLUDED.actor_id, actor_type = EXCLUDED.actor_type, "
+                "chunk_text = EXCLUDED.chunk_text, created_at = EXCLUDED.created_at",
                 (tok, memory_id, namespace, agent_id, actor_id, actor_type, snippet, now),
             )
 
@@ -158,7 +160,7 @@ async def delete_needle_tokens_batch(
 
     _ensure_needle_registry()
 
-    async def _run(c: aiosqlite.Connection) -> int:
+    async def _run(c: Any) -> int:
         total = 0
         for i in range(0, len(memory_ids), _BATCH_CHUNK):
             chunk = memory_ids[i : i + _BATCH_CHUNK]

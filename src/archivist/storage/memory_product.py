@@ -679,9 +679,10 @@ async def fork_from_snapshot(
                     }
                     forked_vectors.append(point)
                     await txn.execute(
-                        "INSERT OR IGNORE INTO memory_points "
+                        "INSERT INTO memory_points "
                         "(memory_id, qdrant_id, point_type, created_at) "
-                        "VALUES (?, ?, 'primary', ?)",
+                        "VALUES (?, ?, 'primary', ?) "
+                        "ON CONFLICT (memory_id, qdrant_id) DO NOTHING",
                         (new_id, new_id, created_at),
                     )
 
@@ -1031,9 +1032,10 @@ async def import_scope(
                     }
                     imported_vectors.append(point)
                     await txn.execute(
-                        "INSERT OR IGNORE INTO memory_points "
+                        "INSERT INTO memory_points "
                         "(memory_id, qdrant_id, point_type, created_at) "
-                        "VALUES (?, ?, 'primary', ?)",
+                        "VALUES (?, ?, 'primary', ?) "
+                        "ON CONFLICT (memory_id, qdrant_id) DO NOTHING",
                         (new_id, new_id, created_at),
                     )
 

@@ -19,198 +19,59 @@ pytestmark = [pytest.mark.unit, pytest.mark.storage]
 
 
 # ---------------------------------------------------------------------------
-# SQL placeholder translation
+# Positional parameter binding (? -> $N) & removal of _translate_sql (SPEC-013)
 # ---------------------------------------------------------------------------
 
 
-class TestTranslateSql:
-    """Tests for _translate_sql() in asyncpg_backend."""
+class TestBindPositionalParams:
+    """Tests for _bind_positional_params() and SPEC-013 SQL dialect cleanup."""
 
-    def _translate(self, sql: str) -> str:
-        from archivist.storage.asyncpg_backend import _translate_sql
+    def _bind(self, sql: str) -> str:
+        from archivist.storage.asyncpg_backend import _bind_positional_params
 
-        return _translate_sql(sql)
+        return _bind_positional_params(sql)
+
+    def test_translate_sql_removed(self):
+        """SPEC-013: runtime regex dialect rewriter must no longer exist."""
+        import archivist.storage.asyncpg_backend as mod
+
+        assert not hasattr(mod, "_translate_sql")
+        assert not hasattr(mod, "_rewrite_scalar_min_max")
 
     def test_no_placeholders(self):
-        assert self._translate("SELECT 1") == "SELECT 1"
+        assert self._bind("SELECT 1") == "SELECT 1"
 
     def test_single_placeholder(self):
-        assert self._translate("SELECT * FROM t WHERE id = ?") == "SELECT * FROM t WHERE id = $1"
+        assert self._bind("SELECT * FROM t WHERE id = ?") == "SELECT * FROM t WHERE id = $1"
 
     def test_multiple_placeholders(self):
-        result = self._translate("INSERT INTO t (a, b, c) VALUES (?, ?, ?)")
+        result = self._bind("INSERT INTO t (a, b, c) VALUES (?, ?, ?)")
         assert result == "INSERT INTO t (a, b, c) VALUES ($1, $2, $3)"
 
-    def test_two_placeholders(self):
-        result = self._translate("SELECT * FROM t WHERE a = ? AND b = ?")
-        assert result == "SELECT * FROM t WHERE a = $1 AND b = $2"
-
-    def test_placeholder_in_string_unchanged(self):
-        """? inside a string literal should still be replaced (safe to translate)."""
-        result = self._translate("SELECT ? as val")
-        assert result == "SELECT $1 as val"
+    def test_question_mark_inside_string_literal_preserved(self):
+        sql = "SELECT 'what?' AS q, 'it''s ?' AS q2 FROM t WHERE a = ? AND b = ?"
+        result = self._bind(sql)
+        assert "'what?'" in result
+        assert "'it''s ?'" in result
+        assert result.endswith("WHERE a = $1 AND b = $2")
 
     def test_six_placeholders(self):
         sql = "INSERT INTO t VALUES (?, ?, ?, ?, ?, ?)"
-        result = self._translate(sql)
+        result = self._bind(sql)
         assert result == "INSERT INTO t VALUES ($1, $2, $3, $4, $5, $6)"
 
+    def test_no_dialect_rewriting_performed(self):
+        """Standard SQL passes through untouched except positional markers."""
+        sql = "INSERT INTO t (a) VALUES (?) ON CONFLICT (a) DO NOTHING"
+        assert self._bind(sql) == "INSERT INTO t (a) VALUES ($1) ON CONFLICT (a) DO NOTHING"
 
-# ---------------------------------------------------------------------------
-# SQL dialect translation (Phase 2 additions)
-# ---------------------------------------------------------------------------
+    def test_storage_repository_protocol_conformance(self, tmp_path):
+        from archivist.storage.postgres_repo import PostgresRepository
+        from archivist.storage.repository import StorageRepository
+        from archivist.storage.sqlite_repo import SqliteRepository
 
-
-class TestTranslateSqlDialects:
-    """Tests for Phase 2 additions to _translate_sql(): INSERT OR IGNORE/REPLACE,
-    COLLATE NOCASE stripping, and fetchval interface."""
-
-    def _t(self, sql: str) -> str:
-        from archivist.storage.asyncpg_backend import _translate_sql
-
-        return _translate_sql(sql)
-
-    # --- INSERT OR IGNORE ---
-
-    def test_insert_or_ignore_basic(self):
-        result = self._t("INSERT OR IGNORE INTO t (a) VALUES (?)")
-        assert "INSERT OR IGNORE" not in result
-        assert "INSERT INTO" in result
-        assert "ON CONFLICT DO NOTHING" in result
-        assert "$1" in result
-
-    def test_insert_or_ignore_multi_col(self):
-        result = self._t(
-            "INSERT OR IGNORE INTO memory_points "
-            "(memory_id, qdrant_id, point_type, created_at) VALUES (?, ?, ?, ?)"
-        )
-        assert "ON CONFLICT DO NOTHING" in result
-        assert "$4" in result
-        assert "$5" not in result
-
-    def test_insert_or_ignore_case_insensitive(self):
-        result = self._t("insert or ignore into t (x) values (?)")
-        assert "ON CONFLICT DO NOTHING" in result
-
-    # --- INSERT OR REPLACE ---
-
-    def test_insert_or_replace_needle_registry(self):
-        result = self._t(
-            "INSERT OR REPLACE INTO needle_registry "
-            "(token, memory_id, namespace, agent_id, actor_id, actor_type, chunk_text, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
-        )
-        assert "INSERT OR REPLACE" not in result
-        assert "INSERT INTO needle_registry" in result
-        assert "ON CONFLICT (token, memory_id) DO UPDATE SET" in result
-        # Conflict-target columns must NOT appear in SET clause
-        assert "token=EXCLUDED" not in result
-        assert "memory_id=EXCLUDED" not in result
-        # Non-PK columns must appear
-        assert "namespace=EXCLUDED.namespace" in result
-        assert "chunk_text=EXCLUDED.chunk_text" in result
-
-    def test_insert_or_replace_memory_hotness(self):
-        result = self._t(
-            "INSERT OR REPLACE INTO memory_hotness "
-            "(memory_id, score, retrieval_count, last_accessed, updated_at) "
-            "VALUES (?, ?, ?, ?, ?)"
-        )
-        assert "ON CONFLICT (memory_id) DO UPDATE SET" in result
-        assert "memory_id=EXCLUDED" not in result
-        assert "score=EXCLUDED.score" in result
-        assert "updated_at=EXCLUDED.updated_at" in result
-
-    def test_insert_or_replace_no_columns_falls_back_to_nothing(self):
-        """When no column list is parseable, fall back to DO NOTHING."""
-        result = self._t("INSERT OR REPLACE INTO t VALUES (?, ?)")
-        assert "ON CONFLICT" in result
-
-    # --- COLLATE NOCASE ---
-
-    def test_collate_nocase_stripped_from_where(self):
-        result = self._t("SELECT * FROM t WHERE name = ? COLLATE NOCASE")
-        assert "COLLATE NOCASE" not in result
-        assert "$1" in result
-
-    def test_collate_nocase_stripped_from_like(self):
-        result = self._t(
-            "SELECT * FROM entities "
-            "WHERE name LIKE ? COLLATE NOCASE OR aliases LIKE ? COLLATE NOCASE "
-            "ORDER BY mention_count DESC LIMIT ?"
-        )
-        assert "COLLATE NOCASE" not in result
-        assert "$1" in result
-        assert "$2" in result
-        assert "$3" in result
-
-    def test_collate_nocase_case_insensitive(self):
-        result = self._t("WHERE x = ? collate nocase")
-        assert "collate nocase" not in result.lower()
-
-    # --- CRIT-3: scalar MIN/MAX vs aggregate MIN/MAX & conflict targets ---
-
-    def test_aggregate_min_max_preserved(self):
-        sql = "SELECT MIN(created_at), MAX(updated_at) FROM outbox WHERE status = ?"
-        result = self._t(sql)
-        assert "MIN(created_at)" in result
-        assert "MAX(updated_at)" in result
-        assert "LEAST(" not in result
-        assert "GREATEST(" not in result
-
-    def test_scalar_two_arg_min_max_rewritten_with_nested_parens(self):
-        sql = "UPDATE t SET x = MIN(1.0, COALESCE(x, 0.0) + 0.1), y = MAX(0.0, y - 0.1)"
-        result = self._t(sql)
-        assert "LEAST(1.0, COALESCE(x, 0.0) + 0.1)" in result
-        assert "GREATEST(0.0, y - 0.1)" in result
-
-    def test_min_max_inside_string_literals_untouched(self):
-        sql = (
-            "SELECT 'MIN(a, b)', 'it''s MAX(1, 2)', MIN(x, y), MAX(z) "
-            "FROM t WHERE note = 'MAX(a, b)'"
-        )
-        result = self._t(sql)
-        assert "'MIN(a, b)'" in result
-        assert "'it''s MAX(1, 2)'" in result
-        assert "'MAX(a, b)'" in result
-        assert "LEAST(x, y)" in result
-        assert "MAX(z)" in result
-
-    def test_conflict_targets_match_postgres_schema(self):
-        mp_sql = (
-            "INSERT OR REPLACE INTO memory_points "
-            "(memory_id, qdrant_id, point_type, created_at) VALUES (?, ?, ?, ?)"
-        )
-        assert "ON CONFLICT (memory_id, qdrant_id) DO UPDATE SET" in self._t(mp_sql)
-        df_sql = (
-            "INSERT OR REPLACE INTO delete_failures "
-            "(id, memory_id, error_msg, created_at) VALUES (?, ?, ?, ?)"
-        )
-        assert "ON CONFLICT (id) DO UPDATE SET" in self._t(df_sql)
-
-    def test_collate_nocase_in_create_table_not_stripped(self):
-        """COLLATE NOCASE in DDL strings inside schema_guard is SQLite-only;
-        the translator is not applied to DDL (only to runtime queries via conn methods),
-        but we verify it strips correctly if it were applied."""
-        result = self._t("CREATE TABLE t (name TEXT COLLATE NOCASE)")
-        assert "COLLATE NOCASE" not in result
-
-    # --- Combined transformations ---
-
-    def test_insert_or_ignore_with_collate_nocase(self):
-        """Both transforms apply in the same statement."""
-        result = self._t(
-            "INSERT OR IGNORE INTO t (name) SELECT name COLLATE NOCASE FROM src WHERE active = ?"
-        )
-        assert "INSERT OR IGNORE" not in result
-        assert "COLLATE NOCASE" not in result
-        assert "ON CONFLICT DO NOTHING" in result
-
-    def test_plain_insert_unchanged(self):
-        """Normal INSERT is not modified."""
-        result = self._t("INSERT INTO t (a, b) VALUES (?, ?)")
-        assert "ON CONFLICT" not in result
-        assert result == "INSERT INTO t (a, b) VALUES ($1, $2)"
+        assert isinstance(SqliteRepository(tmp_path / "proto.db"), StorageRepository)
+        assert isinstance(PostgresRepository(), StorageRepository)
 
     # --- fetchval interface ---
 
