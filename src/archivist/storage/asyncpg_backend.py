@@ -47,38 +47,29 @@ if TYPE_CHECKING:
 logger = logging.getLogger("archivist.asyncpg_backend")
 
 # ---------------------------------------------------------------------------
-# SQL placeholder translation
+# Positional parameter binding (? -> $N) for legacy DB-API callers
 # ---------------------------------------------------------------------------
-
-_PLACEHOLDER_RE = re.compile(r"\?")
-
-# SQLite-ism patterns translated to standard SQL before $N substitution.
-# Order matters: more specific patterns first.
-_INSERT_OR_IGNORE_RE = re.compile(r"\bINSERT\s+OR\s+IGNORE\s+INTO\b", re.IGNORECASE)
-_INSERT_OR_REPLACE_RE = re.compile(r"\bINSERT\s+OR\s+REPLACE\s+INTO\b", re.IGNORECASE)
-_COLLATE_NOCASE_RE = re.compile(r"\s+COLLATE\s+NOCASE\b", re.IGNORECASE)
-# SQLite's two-argument MIN(a, b) / MAX(a, b) are scalar functions; Postgres uses LEAST/GREATEST.
-# The single-argument aggregate form MIN(col) / MAX(col) is valid on both engines and must be
-# left alone, so the rewrite only fires when the call has a top-level comma.
-_MIN_MAX_CALL_RE = re.compile(r"\b(MIN|MAX)\s*\(", re.IGNORECASE)
+# Runtime SQL dialect rewriting was removed in INIT-026/SPEC-013.
+# Callers targeting Postgres MUST emit standard SQL (e.g. ON CONFLICT (...) DO NOTHING /
+# DO UPDATE, LEAST/GREATEST, or native PostgresRepository with $1..$N placeholders).
 
 
-def _rewrite_scalar_min_max(sql: str) -> str:
-    """Rewrite 2+-argument scalar ``MIN(a, b)`` / ``MAX(a, b)`` to ``LEAST`` / ``GREATEST``.
+def _bind_positional_params(sql: str) -> str:
+    """Convert DB-API ``?`` bind markers outside string literals to ``$1, $2, …``.
 
-    Single-argument aggregate calls (``MIN(col)`` / ``MAX(col)``) are left
-    untouched, and any ``MIN(`` / ``MAX(`` tokens inside SQL single-quoted
-    string literals are skipped completely. A call is scalar only when its
-    argument list contains a comma at parenthesis depth 1 (not inside nested
-    function calls or SQL string literals).
+    Unlike the removed dialect rewriter, this performs zero SQL rewriting —
+    only positional parameter marker numbering for legacy ``AsyncpgConnection``
+    callers. ``PostgresRepository`` uses native ``$1, $2`` SQL directly.
     """
+    if "?" not in sql:
+        return sql
     out: list[str] = []
+    counter = 0
     n = len(sql)
     pos = 0
     while pos < n:
         ch = sql[pos]
         if ch == "'":
-            # Consume entire SQL string literal (handling '' escapes) verbatim.
             start = pos
             pos += 1
             while pos < n:
@@ -91,147 +82,14 @@ def _rewrite_scalar_min_max(sql: str) -> str:
                 pos += 1
             out.append(sql[start:pos])
             continue
-
-        # Check for word-boundary MIN( / MAX( outside string literals.
-        if (ch in ("m", "M")) and (pos == 0 or not (sql[pos - 1].isalnum() or sql[pos - 1] == "_")):
-            m = _MIN_MAX_CALL_RE.match(sql, pos)
-            if m is not None:
-                depth = 0
-                in_str = False
-                has_top_level_comma = False
-                i = m.end() - 1
-                while i < n:
-                    c = sql[i]
-                    if in_str:
-                        if c == "'":
-                            if i + 1 < n and sql[i + 1] == "'":
-                                i += 2
-                                continue
-                            in_str = False
-                    elif c == "'":
-                        in_str = True
-                    elif c == "(":
-                        depth += 1
-                    elif c == ")":
-                        depth -= 1
-                        if depth == 0:
-                            break
-                    elif c == "," and depth == 1:
-                        has_top_level_comma = True
-                    i += 1
-                if has_top_level_comma:
-                    out.append("LEAST(" if m.group(1).upper() == "MIN" else "GREATEST(")
-                else:
-                    out.append(m.group(0))
-                pos = m.end()
-                continue
-
+        if ch == "?":
+            counter += 1
+            out.append(f"${counter}")
+            pos += 1
+            continue
         out.append(ch)
         pos += 1
     return "".join(out)
-
-
-def _translate_sql(sql: str) -> str:
-    """Convert SQLite SQL idioms to Postgres-compatible SQL.
-
-    Transformations applied (in order):
-
-    1. ``INSERT OR IGNORE INTO`` → ``INSERT INTO … ON CONFLICT DO NOTHING``
-    2. ``INSERT OR REPLACE INTO`` → ``INSERT INTO … ON CONFLICT DO UPDATE SET …``
-    3. ``COLLATE NOCASE`` → stripped (citext handles case-insensitivity natively).
-    4. Two-argument ``MIN(a, b)`` / ``MAX(a, b)`` → ``LEAST(a, b)`` / ``GREATEST(a, b)``.
-       These are scalar comparison functions in SQLite but do not exist in PostgreSQL,
-       which uses ``LEAST``/``GREATEST`` instead.  The aggregate ``MIN(col)`` form is
-       unaffected because both databases accept it as-is.
-    5. ``?`` placeholders → ``$1``, ``$2``, … (asyncpg style).
-
-    Examples::
-
-        >>> _translate_sql("SELECT * FROM t WHERE a = ? AND b = ?")
-        'SELECT * FROM t WHERE a = $1 AND b = $2'
-        >>> _translate_sql("INSERT OR IGNORE INTO t (a) VALUES (?)")
-        'INSERT INTO t (a) VALUES ($1) ON CONFLICT DO NOTHING'
-        >>> _translate_sql("SELECT * FROM t WHERE name = ? COLLATE NOCASE")
-        'SELECT * FROM t WHERE name = $1'
-        >>> _translate_sql("UPDATE r SET confidence=MIN(confidence+0.01, 1.0) WHERE id=?")
-        'UPDATE r SET confidence=LEAST(confidence+0.01, 1.0) WHERE id=$1'
-    """
-    # Track which ORx substitution fired so we can append the right ON CONFLICT clause.
-    _mode: list[str | None] = [None]  # "ignore" | "replace" | None
-
-    def _replace_insert(m: re.Match[str]) -> str:
-        keyword = m.group(0).upper()
-        if "IGNORE" in keyword:
-            _mode[0] = "ignore"
-        else:
-            _mode[0] = "replace"
-        return "INSERT INTO"
-
-    # Step 1 & 2: normalise INSERT OR x → INSERT INTO
-    sql2 = _INSERT_OR_IGNORE_RE.sub(_replace_insert, sql)
-    sql2 = _INSERT_OR_REPLACE_RE.sub(_replace_insert, sql2)
-
-    # Step 3: strip COLLATE NOCASE (citext handles it at the column level)
-    sql2 = _COLLATE_NOCASE_RE.sub("", sql2)
-
-    # Step 4: MIN(a, b) / MAX(a, b) → LEAST(a, b) / GREATEST(a, b)
-    # SQLite exposes these as two-argument scalar comparison functions; PostgreSQL
-    # does not have MIN/MAX as scalar functions — it uses LEAST/GREATEST instead.
-    # The SQL aggregate forms (SELECT MIN(col) FROM …) are left untouched because
-    # both databases accept the aggregate MIN(col) / MAX(col) syntax natively.
-    sql2 = _rewrite_scalar_min_max(sql2)
-
-    # Step 5: ? → $N
-    counter = 0
-
-    def _replace_placeholder(_m: re.Match[str]) -> str:
-        nonlocal counter
-        counter += 1
-        return f"${counter}"
-
-    sql2 = _PLACEHOLDER_RE.sub(_replace_placeholder, sql2)
-
-    # Step 5: append ON CONFLICT clause if INSERT OR x was detected
-    if _mode[0] == "ignore":
-        sql2 = sql2.rstrip().rstrip(";") + " ON CONFLICT DO NOTHING"
-    elif _mode[0] == "replace":
-        # ON CONFLICT (target) DO UPDATE SET requires knowing both the conflict
-        # target columns (PK / UNIQUE) and the non-PK columns to update.
-        # We parse the table name and column list from the INSERT and look up a
-        # static per-table conflict-target map derived from schema_postgres.sql.
-        _tbl_match = re.search(r"INSERT\s+INTO\s+(\w+)\s*\(([^)]+)\)", sql2, re.IGNORECASE)
-        if _tbl_match:
-            table_name = _tbl_match.group(1).lower()
-            cols = [c.strip() for c in _tbl_match.group(2).split(",")]
-            # Per-table conflict targets (match PRIMARY KEY / UNIQUE in schema_postgres.sql)
-            _conflict_targets: dict[str, list[str]] = {
-                "needle_registry": ["token", "memory_id"],
-                "memory_hotness": ["memory_id"],
-                "memory_points": ["memory_id", "qdrant_id"],
-                "delete_failures": ["id"],
-                "outbox": ["id"],
-            }
-            conflict_cols = _conflict_targets.get(table_name)
-            pk_set = set(conflict_cols) if conflict_cols else {"id", "rowid"}
-            update_cols = [c for c in cols if c.lower() not in pk_set]
-            if conflict_cols and update_cols:
-                target = ", ".join(conflict_cols)
-                set_clause = ", ".join(f"{c}=EXCLUDED.{c}" for c in update_cols)
-                sql2 = (
-                    sql2.rstrip().rstrip(";")
-                    + f" ON CONFLICT ({target}) DO UPDATE SET {set_clause}"
-                )
-            elif conflict_cols:
-                target = ", ".join(conflict_cols)
-                sql2 = sql2.rstrip().rstrip(";") + f" ON CONFLICT ({target}) DO NOTHING"
-            else:
-                # Unknown table — safe fallback
-                sql2 = sql2.rstrip().rstrip(";") + " ON CONFLICT DO NOTHING"
-        else:
-            # No parseable column list — safe fallback
-            sql2 = sql2.rstrip().rstrip(";") + " ON CONFLICT DO NOTHING"
-
-    return sql2
 
 
 # ---------------------------------------------------------------------------
@@ -330,7 +188,7 @@ class AsyncpgConnection:
             A ``_PgCursorProxy`` whose ``.fetchone()`` / ``.fetchall()``
             execute the query against asyncpg.
         """
-        translated = _translate_sql(sql)
+        translated = _bind_positional_params(sql)
         _t0 = time.monotonic()
         try:
             stripped = translated.lstrip().upper()
@@ -357,7 +215,7 @@ class AsyncpgConnection:
             sql: SQL statement (``?`` placeholders allowed).
             params: Sequence of parameter rows.
         """
-        translated = _translate_sql(sql)
+        translated = _bind_positional_params(sql)
         _t0 = time.monotonic()
         try:
             await self._conn.executemany(translated, params)
@@ -376,7 +234,7 @@ class AsyncpgConnection:
         Returns:
             List of ``asyncpg.Record`` objects (empty list if no rows).
         """
-        translated = _translate_sql(sql)
+        translated = _bind_positional_params(sql)
         _t0 = time.monotonic()
         try:
             result = await self._conn.fetch(translated, *params)
@@ -396,7 +254,7 @@ class AsyncpgConnection:
         Returns:
             First ``asyncpg.Record``, or ``None`` if no rows match.
         """
-        translated = _translate_sql(sql)
+        translated = _bind_positional_params(sql)
         _t0 = time.monotonic()
         try:
             result = await self._conn.fetchrow(translated, *params)
@@ -418,7 +276,7 @@ class AsyncpgConnection:
         Returns:
             The scalar value from column 0 of the first row, or ``None``.
         """
-        translated = _translate_sql(sql)
+        translated = _bind_positional_params(sql)
         _t0 = time.monotonic()
         try:
             result = await self._conn.fetchval(translated, *params)

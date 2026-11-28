@@ -333,8 +333,11 @@ async def _entity_edges(entity_id: str, limit: int, namespace: str = "") -> list
                     (int(entity_id), namespace) if namespace else (int(entity_id),),
                 )
             else:
+                from archivist.storage.graph_schema import _is_postgres
+
+                _collate = "" if _is_postgres() else " COLLATE NOCASE"
                 ent = await conn.fetchone(
-                    "SELECT id, name FROM entities WHERE name = ? COLLATE NOCASE"
+                    f"SELECT id, name FROM entities WHERE name = ?{_collate}"
                     + (" AND namespace = ?" if namespace else "")
                     + " LIMIT 1",
                     (entity_id, namespace) if namespace else (entity_id,),

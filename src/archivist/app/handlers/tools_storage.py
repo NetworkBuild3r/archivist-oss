@@ -495,9 +495,10 @@ async def _persist_background_points(
     if OUTBOX_ENABLED:
         async with MemoryTransaction() as txn:
             await txn.executemany(
-                """INSERT OR IGNORE INTO memory_points
+                """INSERT INTO memory_points
                        (memory_id, qdrant_id, point_type, created_at)
-                   VALUES (?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?)
+                   ON CONFLICT (memory_id, qdrant_id) DO NOTHING""",
                 [
                     (
                         r["memory_id"],
@@ -550,7 +551,7 @@ async def _extract_and_store_entities(
                 ename,
                 etype,
                 retention_class=retention,
-                namespace=namespace or "global",
+                namespace=namespace or "user:global",
                 actor_id=actor_id,
                 actor_type=actor_type,
             )
@@ -729,12 +730,12 @@ def _should_hard_skip_optional_gates(ack_budget) -> bool:
 
 def _emit_ack_hard_skip(gate: str, *, namespace: str, ack_budget) -> None:
     """Observable hard-skip (log + counter); never includes fact text (SM-002)."""
-    m.inc(_STORE_ACK_HARD_SKIP_TOTAL, {"gate": gate, "namespace": namespace or "global"})
+    m.inc(_STORE_ACK_HARD_SKIP_TOTAL, {"gate": gate, "namespace": namespace or "user:global"})
     logger.info(
         "store_pipeline.hard_skip",
         extra={
             "gate": gate,
-            "namespace": namespace or "global",
+            "namespace": namespace or "user:global",
             "budget": ack_budget.summary(),
             "min_remaining_ms": _ACK_OPTIONAL_GATE_MIN_REMAINING_MS,
         },
@@ -947,7 +948,7 @@ async def _handle_store_inner(
 
     _fact_kw: dict[str, Any] = dict(
         retention_class=retention,
-        namespace=namespace or "global",
+        namespace=namespace or "user:global",
         memory_id=pid,
         confidence=confidence,
         provenance=source_trace.tool or "explicit",
@@ -958,7 +959,7 @@ async def _handle_store_inner(
         eid = await upsert_entity(
             ename.strip(),
             retention_class=retention,
-            namespace=namespace or "global",
+            namespace=namespace or "user:global",
             actor_id=actor_id,
             actor_type=actor_type,
         )
@@ -969,7 +970,7 @@ async def _handle_store_inner(
             agent_id,
             "agent",
             retention_class=retention,
-            namespace=namespace or "global",
+            namespace=namespace or "user:global",
             actor_id=actor_id,
             actor_type=actor_type,
         )
@@ -1229,15 +1230,17 @@ async def _handle_store_inner(
                 actor_type=actor_type,
             )
         await txn.execute(
-            """INSERT OR IGNORE INTO memory_points (memory_id, qdrant_id, point_type, created_at)
-               VALUES (?, ?, 'primary', ?)""",
+            """INSERT INTO memory_points (memory_id, qdrant_id, point_type, created_at)
+               VALUES (?, ?, 'primary', ?)
+               ON CONFLICT (memory_id, qdrant_id) DO NOTHING""",
             (pid, pid, _now_iso),
         )
         if _micro_points:
             await txn.executemany(
-                """INSERT OR IGNORE INTO memory_points
+                """INSERT INTO memory_points
                        (memory_id, qdrant_id, point_type, created_at)
-                   VALUES (?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?)
+                   ON CONFLICT (memory_id, qdrant_id) DO NOTHING""",
                 [
                     (
                         pid,
@@ -1775,7 +1778,7 @@ async def _handle_pin(arguments: dict) -> list[TextContent]:
             _collate = "" if _is_postgres() else " COLLATE NOCASE"
             cur = await conn.execute(
                 f"SELECT id FROM entities WHERE name = ?{_collate} AND namespace = ?",
-                (entity_name, namespace or "global"),
+                (entity_name, namespace or "user:global"),
             )
             row = await cur.fetchone()
             if row:
@@ -1791,7 +1794,7 @@ async def _handle_pin(arguments: dict) -> list[TextContent]:
                 eid = await upsert_entity(
                     entity_name,
                     retention_class="permanent",
-                    namespace=namespace or "global",
+                    namespace=namespace or "user:global",
                     conn=cast(Any, conn),
                 )
                 pinned.append({"type": "entity", "name": entity_name, "id": eid, "created": True})
@@ -1874,7 +1877,7 @@ async def _handle_unpin(arguments: dict) -> list[TextContent]:
             _collate = "" if _is_postgres() else " COLLATE NOCASE"
             cur = await conn.execute(
                 f"SELECT id FROM entities WHERE name = ?{_collate} AND namespace = ?",
-                (entity_name, namespace or "global"),
+                (entity_name, namespace or "user:global"),
             )
             row = await cur.fetchone()
             if row:

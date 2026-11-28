@@ -88,7 +88,7 @@ async def _fetch_top_entities(conn, namespace: str, limit: int = 10) -> list[str
             ORDER BY mention_count DESC
             LIMIT ?
             """,
-            (namespace or "global", limit),
+            (namespace, limit),
         )
         return [r["name"] for r in rows]
     except Exception as e:

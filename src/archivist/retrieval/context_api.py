@@ -607,9 +607,9 @@ async def create_handoff_packet(
     try:
         entity_rows = await pool.fetchall(
             "SELECT name, entity_type, mention_count FROM entities "
-            "WHERE namespace=? OR namespace='global' "
+            "WHERE namespace=? OR namespace='user:global' "
             "ORDER BY mention_count DESC LIMIT 15",
-            (namespace,),
+            (namespace or "user:global",),
         )
         knowledge_snapshot["entities"] = [
             {"name": r["name"], "type": r["entity_type"], "mentions": r["mention_count"]}
@@ -622,8 +622,8 @@ async def create_handoff_packet(
                 "JOIN entities e ON e.id = f.entity_id "
                 "WHERE f.is_active = 1 AND COALESCE(f.is_suppressed, 0) = 0 "
                 "AND f.confidence >= 0.7 "
-                "AND (e.namespace = ? OR e.namespace = 'global') "
-                "AND (f.namespace = ? OR f.namespace = 'global' OR f.namespace = '') "
+                "AND (e.namespace = ? OR e.namespace = 'user:global' OR e.namespace = 'global') "
+                "AND f.namespace = ? "
                 "ORDER BY f.created_at DESC LIMIT 20",
                 (namespace, namespace),
             )

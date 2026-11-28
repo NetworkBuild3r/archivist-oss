@@ -172,7 +172,7 @@ async def log_trajectory(
 
     from archivist.core.rbac import get_namespace_for_agent
 
-    _ns = get_namespace_for_agent(agent_id) if agent_id else "global"
+    _ns = get_namespace_for_agent(agent_id) if agent_id else "user:global"
     eid = await upsert_entity(agent_id, "agent", namespace=_ns)
     await add_fact(
         eid,

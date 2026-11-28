@@ -565,12 +565,12 @@ async def test_lookup_needle_tokens(pg_graph):
 
 
 # ---------------------------------------------------------------------------
-# INSERT OR IGNORE path via pool
+# Standard SQL ON CONFLICT DO NOTHING path via pool (SPEC-013)
 # ---------------------------------------------------------------------------
 
 
-async def test_insert_or_ignore_via_pool(pg_graph):
-    """INSERT OR IGNORE is correctly translated to ON CONFLICT DO NOTHING on Postgres."""
+async def test_insert_on_conflict_do_nothing_via_pool(pg_graph):
+    """Standard ON CONFLICT (name, namespace) DO NOTHING works natively on Postgres."""
     async with pg_graph.write() as conn:
         await conn.execute(
             "INSERT INTO entities "
@@ -585,12 +585,13 @@ async def test_insert_or_ignore_via_pool(pg_graph):
             ),
         )
 
-    # Second insert via OR IGNORE — must not raise
+    # Second insert via standard ON CONFLICT DO NOTHING — must not raise
     async with pg_graph.write() as conn:
         await conn.execute(
-            "INSERT OR IGNORE INTO entities "
+            "INSERT INTO entities "
             "(name, entity_type, first_seen, last_seen, namespace) "
-            "VALUES (?, ?, ?, ?, ?)",
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT (name, namespace) DO NOTHING",
             (
                 "IgnoreTestEnt",
                 "tool",

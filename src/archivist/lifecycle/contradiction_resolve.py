@@ -151,13 +151,13 @@ def detect_conflict_pairs(
     """
     scoped = facts
     if namespace:
-        scoped = [f for f in facts if (f.get("namespace") or "global") == namespace]
+        scoped = [f for f in facts if (f.get("namespace") or "user:global") == namespace]
 
     pairs: list[ConflictPair] = []
     for i, a in enumerate(scoped):
         for b in scoped[i + 1 :]:
-            ns_a = a.get("namespace") or "global"
-            ns_b = b.get("namespace") or "global"
+            ns_a = a.get("namespace") or "user:global"
+            ns_b = b.get("namespace") or "user:global"
             if ns_a != ns_b:
                 continue
             if a.get("agent_id") == b.get("agent_id"):

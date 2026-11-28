@@ -37,12 +37,105 @@ MAX_INSPECT_LIMIT = 200
 logger = logging.getLogger("archivist.mcp.coding")
 
 _LOCAL_STORE: LocalMemoryStore | None = None
+_STORAGE_REPO: Any | None = None
+_UNIFIED_PIPELINE: Any | None = None
+_SESSION_CONSOLIDATOR: Any | None = None
 
 
 def set_local_store(store: LocalMemoryStore | None) -> None:
     """Inject or clear the process-wide :class:`LocalMemoryStore`."""
     global _LOCAL_STORE
     _LOCAL_STORE = store
+
+
+def set_storage_repository(
+    repo: Any | None,
+    *,
+    pipeline: Any | None = None,
+    consolidator: Any | None = None,
+) -> None:
+    """Inject or clear the Wave 3B :class:`StorageRepository` runtime wiring.
+
+    When set (or when ``ARCHIVIST_V3_REPOSITORY_ENABLED=1`` /
+    ``ARCHIVIST_STORAGE_BACKEND=postgres``), the 5-tool ``coding`` MCP handlers
+    route through :class:`UnifiedRetrievalPipeline`, :class:`StorageRepository`,
+    and opt-in :class:`AsyncSessionConsolidator`.
+    """
+    global _STORAGE_REPO, _UNIFIED_PIPELINE, _SESSION_CONSOLIDATOR
+    _STORAGE_REPO = repo
+    _UNIFIED_PIPELINE = pipeline
+    _SESSION_CONSOLIDATOR = consolidator
+
+
+def _v3_repository_enabled() -> bool:
+    if _STORAGE_REPO is not None:
+        return True
+    flag = os.environ.get("ARCHIVIST_V3_REPOSITORY_ENABLED", "").strip().lower()
+    if flag in ("1", "true", "yes"):
+        return True
+    backend = os.environ.get("ARCHIVIST_STORAGE_BACKEND", "").strip().lower()
+    return backend in ("postgres", "postgresql")
+
+
+async def get_storage_repository() -> Any | None:
+    """Return active Wave 3B :class:`StorageRepository` when enabled, else ``None``."""
+    global _STORAGE_REPO
+    if not _v3_repository_enabled():
+        return None
+    if _STORAGE_REPO is None:
+        from archivist.storage.repository import create_storage_repository
+
+        db_override = os.environ.get("ARCHIVIST_LOCAL_DB", "").strip() or None
+        repo = create_storage_repository(db_path=db_override)
+        await repo.initialize()
+        _STORAGE_REPO = repo
+    return _STORAGE_REPO
+
+
+async def get_unified_pipeline() -> Any | None:
+    """Return active :class:`UnifiedRetrievalPipeline` bound to the Wave 3B repository."""
+    global _UNIFIED_PIPELINE
+    repo = await get_storage_repository()
+    if repo is None:
+        return None
+    if _UNIFIED_PIPELINE is None:
+        from archivist.retrieval.pipeline import UnifiedRetrievalPipeline
+
+        embed_fn = None
+        rerank_fn = None
+        if _LOCAL_STORE is not None:
+            embed_fn = _LOCAL_STORE.onnx.embed_one
+            if _LOCAL_STORE.onnx.config.rerank_enabled:
+                rerank_fn = _LOCAL_STORE.onnx.rerank
+        _UNIFIED_PIPELINE = UnifiedRetrievalPipeline(
+            repo,
+            embed_fn=embed_fn,
+            rerank_fn=rerank_fn,
+        )
+    return _UNIFIED_PIPELINE
+
+
+async def get_session_consolidator() -> Any | None:
+    """Return opt-in :class:`AsyncSessionConsolidator` when consolidation is enabled."""
+    global _SESSION_CONSOLIDATOR
+    repo = await get_storage_repository()
+    if repo is None:
+        return None
+    if _SESSION_CONSOLIDATOR is None:
+        from archivist.lifecycle.consolidator import AsyncSessionConsolidator, ConsolidatorConfig
+
+        cfg = ConsolidatorConfig.from_settings()
+        if not cfg.enabled:
+            return None
+        _SESSION_CONSOLIDATOR = AsyncSessionConsolidator(repo, config=cfg)
+    return _SESSION_CONSOLIDATOR
+
+
+def _resolve_tenant_id() -> str:
+    ctx = get_request_context()
+    if ctx is not None and getattr(ctx, "tenant_id", None):
+        return str(ctx.tenant_id)
+    return os.environ.get("ARCHIVIST_TENANT_ID", "local").strip() or "local"
 
 
 def get_local_store() -> LocalMemoryStore:
@@ -179,6 +272,36 @@ async def _handle_memory_context(arguments: dict[str, Any]) -> list[TextContent]
     explicit_scope = arguments.get("scope")
     as_of = arguments.get("as_of")
     scopes = await resolve_read_scopes_async(str(explicit_scope) if explicit_scope else None)
+
+    pipeline = await get_unified_pipeline()
+    if pipeline is not None:
+        from archivist.retrieval.pipeline import RetrievalRequest
+
+        tenant_id = _resolve_tenant_id()
+        resp = await pipeline.retrieve(
+            RetrievalRequest(
+                query=query,
+                tenant_id=tenant_id,
+                scopes=list(scopes),
+                max_tokens=max_tokens,
+                as_of=str(as_of) if as_of else None,
+            )
+        )
+        return _json_text(
+            {
+                "query": resp.query,
+                "scopes": list(resp.scopes),
+                "context": resp.context,
+                "token_count": resp.total_tokens,
+                "abstained": resp.abstain_recommended,
+                "abstain_reason": resp.abstention_reason,
+                "sources": list(resp.sources),
+                "graph_facts": list(resp.graph_facts),
+                "graph_relationships": list(resp.graph_relationships),
+                "timing_ms": dict(resp.stage_timings_ms),
+            }
+        )
+
     store = await asyncio.to_thread(get_local_store)
     result = await asyncio.to_thread(
         store.build_context,
@@ -201,6 +324,102 @@ async def _handle_memory_save(arguments: dict[str, Any]) -> list[TextContent]:
 
     scope = await resolve_write_scope_async(str(explicit_scope) if explicit_scope else None)
     ctx = get_request_context()
+
+    repo = await get_storage_repository()
+    if repo is not None:
+        import uuid
+
+        from archivist.security.firewall import MemoryFirewall
+        from archivist.security.trust_tiers import TrustTier
+        from archivist.storage.repository import now_utc_iso
+        from archivist.write.tiering import (
+            extract_l0_deterministic,
+            extract_l1_query_window,
+        )
+
+        fw = MemoryFirewall()
+        base_tier = ctx.trust_tier if ctx is not None else TrustTier.T1_AGENT
+        fw_res = fw.scan(content, trust_tier=base_tier)
+        kind_res = fw.scan(kind, trust_tier=base_tier)
+        eff_tier = fw_res.trust_tier
+        q_reasons = list(fw_res.quarantine_reasons)
+        redacted_count = fw_res.redacted_count + kind_res.redacted_count
+        if kind_res.quarantined:
+            eff_tier = TrustTier.T3_QUARANTINED
+            for r in kind_res.quarantine_reasons:
+                if r not in q_reasons:
+                    q_reasons.append(r)
+        safe_tags: list[str] = []
+        for raw_t in tags:
+            t_res = fw.scan(raw_t, trust_tier=base_tier)
+            redacted_count += t_res.redacted_count
+            if t_res.quarantined:
+                eff_tier = TrustTier.T3_QUARANTINED
+                for r in t_res.quarantine_reasons:
+                    if r not in q_reasons:
+                        q_reasons.append(r)
+            cleaned_t = t_res.text.strip()
+            if cleaned_t:
+                safe_tags.append(cleaned_t)
+
+        sanitized = fw_res.text
+        safe_kind = kind_res.text.strip() or "fact"
+        embedding: list[float] | None = None
+        if _LOCAL_STORE is not None:
+            try:
+                embedding = await asyncio.to_thread(_LOCAL_STORE.onnx.embed_one, sanitized)
+            except Exception as exc:
+                logger.debug("v3_coding: embedding fallback to FTS/needles only: %s", exc)
+
+        tenant_id = _resolve_tenant_id()
+        mid = f"mem_{uuid.uuid4().hex[:12]}"
+        now_iso = now_utc_iso()
+        saved_chunk = await repo.upsert_chunk(
+            chunk_id=mid,
+            tenant_id=tenant_id,
+            scope_id=scope,
+            content=sanitized,
+            l0=extract_l0_deterministic(sanitized, max_tokens=100),
+            l1=extract_l1_query_window(sanitized, "", max_tokens=300),
+            kind=safe_kind,
+            tags=tuple(safe_tags),
+            trust_tier=eff_tier,
+            actor_id=ctx.principal_id if ctx is not None else "local",
+            source_client=ctx.source_client if ctx is not None else "mcp",
+            valid_from=now_iso,
+            quarantine_reasons=tuple(q_reasons),
+            embedding=embedding,
+        )
+
+        enrichment_status = "synced"
+        consolidator = await get_session_consolidator()
+        if consolidator is not None and eff_tier != TrustTier.T3_QUARANTINED:
+            try:
+                await consolidator.enqueue(
+                    tenant_id=tenant_id,
+                    scope_id=scope,
+                    session_id=str(getattr(ctx, "session_id", None) or scope),
+                    chunk_id=saved_chunk.id,
+                )
+                enrichment_status = "queued_consolidation"
+            except Exception as exc:
+                logger.warning("v3_coding: consolidator enqueue failed: %s", exc)
+
+        return _json_text(
+            {
+                "memory_id": saved_chunk.id,
+                "uri": f"archivist://{saved_chunk.scope_id}/memory/{saved_chunk.id}",
+                "scope": saved_chunk.scope_id,
+                "kind": saved_chunk.kind,
+                "trust_tier": saved_chunk.trust_tier,
+                "quarantined": saved_chunk.trust_tier == TrustTier.T3_QUARANTINED.value,
+                "redacted_count": redacted_count,
+                "enrichment_status": enrichment_status,
+                "deduplicated": False,
+                "quarantine_reasons": list(saved_chunk.quarantine_reasons),
+            }
+        )
+
     store = await asyncio.to_thread(get_local_store)
     saved = await asyncio.to_thread(
         store.save_memory,
@@ -234,6 +453,46 @@ async def _handle_memory_search(arguments: dict[str, Any]) -> list[TextContent]:
     explicit_scope = arguments.get("scope")
     kind = arguments.get("kind")
     scopes = await resolve_read_scopes_async(str(explicit_scope) if explicit_scope else None)
+
+    pipeline = await get_unified_pipeline()
+    if pipeline is not None:
+        from archivist.retrieval.pipeline import RetrievalRequest
+
+        tenant_id = _resolve_tenant_id()
+        resp = await pipeline.retrieve(
+            RetrievalRequest(
+                query=query,
+                tenant_id=tenant_id,
+                scopes=list(scopes),
+                limit=limit,
+                kind=str(kind) if kind else None,
+                include_quarantined=False,
+            )
+        )
+        results = [
+            {
+                "id": s["id"],
+                "uri": f"archivist://{s['scope']}/memory/{s['id']}",
+                "scope": s["scope"],
+                "kind": s["kind"],
+                "trust_tier": s["trust_tier"],
+                "score": s.get("score", 0.0),
+                "text": s.get("text", ""),
+                "summary": s.get("summary") or str(s.get("text", ""))[:160],
+                "created_at": s.get("created_at") or s.get("valid_at", ""),
+                "valid_at": s.get("valid_at", ""),
+            }
+            for s in resp.sources[:limit]
+        ]
+        return _json_text(
+            {
+                "query": query,
+                "scopes": list(resp.scopes),
+                "count": len(results),
+                "results": results,
+            }
+        )
+
     store = await asyncio.to_thread(get_local_store)
     hits = await asyncio.to_thread(
         store.search_memories,
@@ -271,6 +530,34 @@ async def _handle_memory_forget(arguments: dict[str, Any]) -> list[TextContent]:
         return _json_text({"error": "memory_id is required"})
     mode = str(arguments.get("mode") or "suppress").strip().lower()
     reason = arguments.get("reason")
+
+    repo = await get_storage_repository()
+    if repo is not None:
+        tenant_id = _resolve_tenant_id()
+        existing = await repo.get_chunk(memory_id, tenant_id=tenant_id, include_suppressed=True)
+        if existing is None:
+            return _json_text(
+                {
+                    "memory_id": memory_id,
+                    "mode": mode,
+                    "found": False,
+                }
+            )
+        found = await repo.delete_or_suppress_chunk(
+            memory_id,
+            tenant_id=tenant_id,
+            scope_id=existing.scope_id,
+            mode=mode,
+            reason=str(reason) if reason else "",
+        )
+        return _json_text(
+            {
+                "memory_id": memory_id,
+                "mode": mode,
+                "found": bool(found),
+            }
+        )
+
     store = await asyncio.to_thread(get_local_store)
     result = await asyncio.to_thread(
         store.forget_memory,
@@ -285,13 +572,64 @@ async def _handle_memory_inspect(arguments: dict[str, Any]) -> list[TextContent]
     explicit_scope = arguments.get("scope")
     memory_id = arguments.get("memory_id")
     limit = max(1, min(int(arguments.get("limit") or 20), MAX_INSPECT_LIMIT))
+
+    repo = await get_storage_repository()
+    if repo is not None:
+        tenant_id = _resolve_tenant_id()
+        if memory_id:
+            chunk = await repo.get_chunk(str(memory_id).strip(), tenant_id=tenant_id)
+            return _json_text(
+                {
+                    "memory": (
+                        {
+                            "id": chunk.id,
+                            "scope": chunk.scope_id,
+                            "kind": chunk.kind,
+                            "trust_tier": chunk.trust_tier,
+                            "text": chunk.content,
+                            "l0": chunk.l0,
+                            "l1": chunk.l1,
+                            "suppressed": chunk.suppressed,
+                            "created_at": chunk.ingested_at,
+                        }
+                        if chunk is not None
+                        else None
+                    )
+                }
+            )
+        scope_filter = str(explicit_scope).strip() if explicit_scope else None
+        if scope_filter is None:
+            scope_filter = await resolve_write_scope_async(None)
+        inv = await repo.list_scope_inventory(
+            tenant_id=tenant_id,
+            scope_id=scope_filter,
+            limit=limit,
+        )
+        return _json_text(
+            {
+                "scope": scope_filter,
+                "count": inv.total_chunks,
+                "memories": [
+                    {
+                        "id": c.id,
+                        "scope": c.scope_id,
+                        "kind": c.kind,
+                        "trust_tier": c.trust_tier,
+                        "summary": c.l0 or c.content[:160],
+                        "created_at": c.ingested_at,
+                    }
+                    for c in inv.sample_chunks
+                ],
+            }
+        )
+
     store = await asyncio.to_thread(get_local_store)
-    scope_filter: str | None = str(explicit_scope).strip() if explicit_scope else None
-    if scope_filter is None and not memory_id:
-        scope_filter = await resolve_write_scope_async(None)
+    scope_filter_local: str | None = str(explicit_scope).strip() if explicit_scope else None
+    if scope_filter_local is None and not memory_id:
+        scope_filter_local = await resolve_write_scope_async(None)
     result = await asyncio.to_thread(
         store.inspect_memories,
-        scope=scope_filter,
+        scope=scope_filter_local,
         memory_id=str(memory_id).strip() if memory_id else None,
         limit=limit,
     )

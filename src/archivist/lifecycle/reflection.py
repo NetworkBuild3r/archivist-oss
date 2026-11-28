@@ -47,7 +47,7 @@ def build_reflection_from_outcome(
     task_description: str,
     outcome: str,
     outcome_score: float | None,
-    namespace: str = "global",
+    namespace: str = "user:global",
     actions: list | str | None = None,
 ) -> ReflectionArtifact:
     """Deterministic tip/memory text from a trajectory outcome (no LLM)."""
@@ -92,7 +92,7 @@ def build_reflection_from_outcome(
     return ReflectionArtifact(
         trajectory_id=trajectory_id,
         agent_id=agent_id or "unknown",
-        namespace=namespace or "global",
+        namespace=namespace or "user:global",
         category=category,
         tip_text=tip_text,
         context=context,
@@ -211,7 +211,7 @@ async def write_reflection(
 async def reflect_from_trajectory(
     trajectory_id: str,
     *,
-    namespace: str = "global",
+    namespace: str = "user:global",
     dry_run: bool | None = None,
 ) -> ReflectionArtifact | None:
     """Load a trajectory and write a structured reflection artifact."""
@@ -231,7 +231,7 @@ async def reflect_from_trajectory(
         meta = json.loads(traj.get("metadata") or "{}")
     except json.JSONDecodeError:
         meta = {}
-    ns = namespace or meta.get("namespace") or "global"
+    ns = namespace or meta.get("namespace") or "user:global"
 
     artifact = build_reflection_from_outcome(
         trajectory_id=trajectory_id,
@@ -279,7 +279,7 @@ async def reflection_cycle(
         tid = str(row["id"] if isinstance(row, dict) else row[0])
         art = await reflect_from_trajectory(
             tid,
-            namespace=namespace or "global",
+            namespace=namespace or "user:global",
             dry_run=dry_run,
         )
         if art is not None:

@@ -193,9 +193,10 @@ async def _persist_points(
             # memory_points and the outbox event join the same transaction —
             # all commit atomically or none do.
             await txn.executemany(
-                """INSERT OR IGNORE INTO memory_points
+                """INSERT INTO memory_points
                        (memory_id, qdrant_id, point_type, created_at)
-                   VALUES (?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?)
+                   ON CONFLICT (memory_id, qdrant_id) DO NOTHING""",
                 mp_rows,
             )
             txn.enqueue_qdrant_upsert(coll, points, memory_id=memory_id)
@@ -391,7 +392,7 @@ async def index_file(filepath: str, hierarchical: bool = True) -> int:
         vectors = await embed_batch(embed_texts)
 
         points = []
-        _hints_by_id: dict[str, dict] = {}
+        _hints_by_id = {}
         for i, (chunk, vec) in enumerate(zip(chunks, vectors)):
             pid = _point_id(filepath, i)
             checksum = compute_memory_checksum(chunk, meta["agent_id"], meta["namespace"])
@@ -431,7 +432,8 @@ async def index_file(filepath: str, hierarchical: bool = True) -> int:
         _mp_records = []
         for p in points:
             pid_str = str(p.id)
-            parent = p.payload.get("parent_id")
+            pl = p.payload or {}
+            parent = pl.get("parent_id")
             if parent:
                 _mp_records.append(
                     {"memory_id": parent, "qdrant_id": pid_str, "point_type": "micro_chunk"}
@@ -445,24 +447,26 @@ async def index_file(filepath: str, hierarchical: bool = True) -> int:
             """Register FTS5 chunks (if enabled) and needle tokens for all points."""
             if BM25_ENABLED:
                 for p in points:
+                    pl = p.payload or {}
                     await txn.upsert_fts_chunk(
                         qdrant_id=str(p.id),
-                        text=p.payload.get("text", ""),
-                        file_path=p.payload.get("file_path", ""),
-                        chunk_index=p.payload.get("chunk_index", 0),
-                        agent_id=p.payload.get("agent_id", ""),
-                        namespace=p.payload.get("namespace", ""),
-                        date=p.payload.get("date", ""),
-                        memory_type=p.payload.get("memory_type", "general"),
-                        actor_id=p.payload.get("actor_id", ""),
-                        actor_type=p.payload.get("actor_type", ""),
-                        importance=float(p.payload.get("importance_score", 0.5)),
-                        tier_label=_tier_label_for(p.payload),
+                        text=pl.get("text", ""),
+                        file_path=pl.get("file_path", ""),
+                        chunk_index=pl.get("chunk_index", 0),
+                        agent_id=pl.get("agent_id", ""),
+                        namespace=pl.get("namespace", ""),
+                        date=pl.get("date", ""),
+                        memory_type=pl.get("memory_type", "general"),
+                        actor_id=pl.get("actor_id", ""),
+                        actor_type=pl.get("actor_type", ""),
+                        importance=float(pl.get("importance_score", 0.5)),
+                        tier_label=_tier_label_for(pl),
                     )
             for p in points:
+                pl = p.payload or {}
                 await txn.register_needle_tokens(
                     str(p.id),
-                    p.payload.get("text", ""),
+                    pl.get("text", ""),
                     namespace=meta.get("namespace", ""),
                     agent_id=meta.get("agent_id", ""),
                     actor_id=meta.get("actor_id", ""),
@@ -488,10 +492,11 @@ async def index_file(filepath: str, hierarchical: bool = True) -> int:
 
         _seen_entity_names: set[str] = set()
         for p in points:
-            if not p.payload.get("is_parent", False):
+            pl = p.payload or {}
+            if not pl.get("is_parent", False):
                 continue
             _hints = _hints_by_id.get(str(p.id), {})
-            _needle_ents = extract_needle_entities(p.payload.get("text", ""))
+            _needle_ents = extract_needle_entities(pl.get("text", ""))
             for ent in _hints.get("entities", []) + _needle_ents:
                 ename = ent["name"].strip()
                 if ename and ename not in _seen_entity_names:
@@ -500,16 +505,16 @@ async def index_file(filepath: str, hierarchical: bool = True) -> int:
                     _eid = await upsert_entity(
                         ename,
                         etype,
-                        namespace=_ns or "global",
+                        namespace=_ns or "user:global",
                         actor_id=_actor_id,
                         actor_type=_actor_type,
                     )
                     await add_fact(
                         _eid,
-                        p.payload.get("text", "")[:200],
+                        pl.get("text", "")[:200],
                         _src_file,
                         _agent,
-                        namespace=_ns or "global",
+                        namespace=_ns or "user:global",
                         memory_id=str(p.id),
                         confidence=_indexer_confidence,
                         provenance="file_indexer",
@@ -523,7 +528,7 @@ async def index_file(filepath: str, hierarchical: bool = True) -> int:
             from archivist.write.hyde import generate_reverse_hyde_questions
 
             _rh_semaphore = asyncio.Semaphore(3)
-            _parent_points = [p for p in points if p.payload.get("is_parent", False)]
+            _parent_points = [p for p in points if (p.payload or {}).get("is_parent", False)]
 
             async def _gen_rh_for_point(p):
                 async with _rh_semaphore:
@@ -589,7 +594,7 @@ async def index_file(filepath: str, hierarchical: bool = True) -> int:
             from archivist.write.synthetic_questions import generate_and_embed_synthetic_points
 
             _sq_semaphore = asyncio.Semaphore(3)
-            _parent_points_sq = [p for p in points if p.payload.get("is_parent", False)]
+            _parent_points_sq = [p for p in points if (p.payload or {}).get("is_parent", False)]
 
             async def _gen_sq_for_point(p):
                 async with _sq_semaphore:
@@ -621,7 +626,7 @@ async def index_file(filepath: str, hierarchical: bool = True) -> int:
             if _sq_points:
                 _sq_mp_records = [
                     {
-                        "memory_id": sp.payload.get("source_memory_id", str(sp.id)),
+                        "memory_id": (sp.payload or {}).get("source_memory_id", str(sp.id)),
                         "qdrant_id": str(sp.id),
                         "point_type": "synthetic_question",
                     }

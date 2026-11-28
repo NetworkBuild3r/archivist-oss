@@ -152,7 +152,7 @@ async def process_extraction(data: dict, agent_id: str, source_file: str):
     """Store extracted knowledge in the graph."""
     from archivist.core.rbac import get_namespace_for_agent
 
-    _ns = get_namespace_for_agent(agent_id) if agent_id else "global"
+    _ns = get_namespace_for_agent(agent_id) if agent_id else "user:global"
 
     entity_retention: dict[str, str] = {}
     for ent in data.get("entities", []):
@@ -371,9 +371,11 @@ async def reinforce_durable_entities():
     Also boosts confidence on relationships involving these entities.
     This runs every curator cycle and is cheap (pure SQL, no LLM).
     """
+    from archivist.storage.graph_schema import _is_postgres
     from archivist.storage.sqlite_pool import pool
 
     now = datetime.now(UTC).isoformat()
+    clamp_fn = "LEAST" if _is_postgres() else "MIN"
     async with pool.write() as conn:
         cur = await conn.execute(
             "UPDATE entities SET last_seen=? WHERE retention_class IN ('durable', 'permanent')",
@@ -382,7 +384,7 @@ async def reinforce_durable_entities():
         reinforced = cur.rowcount
 
         cur2 = await conn.execute(
-            "UPDATE relationships SET updated_at=?, confidence=MIN(confidence+0.01, 1.0) "
+            f"UPDATE relationships SET updated_at=?, confidence={clamp_fn}(confidence+0.01, 1.0) "
             "WHERE source_entity_id IN (SELECT id FROM entities WHERE retention_class IN ('durable','permanent')) "
             "OR target_entity_id IN (SELECT id FROM entities WHERE retention_class IN ('durable','permanent'))",
             (now,),

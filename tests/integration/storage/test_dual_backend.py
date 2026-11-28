@@ -741,3 +741,548 @@ async def test_dual_delete_memory_cascade_parity(dual_pool, monkeypatch):
         assert any(r["action"] == "delete" for r in audit_rows), (
             f"[{backend_name}] expected delete audit_log entry"
         )
+
+
+# ---------------------------------------------------------------------------
+# INIT-026 / SPEC-013: StorageRepository dual-backend parity (SQLite + Postgres)
+# ---------------------------------------------------------------------------
+
+
+def _unit_vec(seed: int, dim: int = 8) -> list[float]:
+    import math
+
+    raw = [math.sin((seed + 1) * (i + 1) * 1.37) for i in range(dim)]
+    norm = math.sqrt(sum(x * x for x in raw)) or 1.0
+    return [x / norm for x in raw]
+
+
+@pytest.fixture(
+    params=[
+        "sqlite",
+        pytest.param(
+            "postgres",
+            marks=pytest.mark.skipif(
+                not POSTGRES_DSN,
+                reason="POSTGRES_TEST_DSN not set — skipping Postgres StorageRepository tests",
+            ),
+        ),
+    ]
+)
+async def dual_repo(request, tmp_path):
+    """Yield a StorageRepository (SqliteRepository or PostgresRepository)."""
+    if request.param == "sqlite":
+        from archivist.storage.sqlite_repo import SqliteRepository
+
+        repo = SqliteRepository(tmp_path / "v3_repo.db", vector_dim=8)
+        await repo.initialize()
+        try:
+            yield repo, "sqlite"
+        finally:
+            await repo.close()
+    else:
+        pytest.importorskip("asyncpg")
+        from archivist.storage.postgres_repo import PostgresRepository
+
+        repo = PostgresRepository()
+        await repo.initialize(POSTGRES_DSN, min_size=1, max_size=4)
+        try:
+            yield repo, "postgres"
+        finally:
+            pool = repo._require_pool()
+            async with pool.acquire() as conn:
+                await conn.execute(
+                    "DELETE FROM v3_consolidation_queue WHERE tenant_id = $1", "dual_repo_tenant"
+                )
+                await conn.execute(
+                    "DELETE FROM v3_consolidation_usage WHERE tenant_id = $1", "dual_repo_tenant"
+                )
+                await conn.execute(
+                    "DELETE FROM v3_audit_events WHERE tenant_id = $1", "dual_repo_tenant"
+                )
+                await conn.execute(
+                    "DELETE FROM v3_relationships WHERE tenant_id = $1", "dual_repo_tenant"
+                )
+                await conn.execute("DELETE FROM v3_facts WHERE tenant_id = $1", "dual_repo_tenant")
+                await conn.execute(
+                    "DELETE FROM v3_entities WHERE tenant_id = $1", "dual_repo_tenant"
+                )
+                await conn.execute(
+                    "DELETE FROM v3_needles WHERE tenant_id = $1", "dual_repo_tenant"
+                )
+                await conn.execute(
+                    "DELETE FROM v3_chunk_vectors WHERE tenant_id = $1", "dual_repo_tenant"
+                )
+                await conn.execute("DELETE FROM v3_chunks WHERE tenant_id = $1", "dual_repo_tenant")
+            await repo.close()
+
+
+async def test_dual_repo_rejects_global_sentinel_and_empty_scope(dual_repo):
+    """SPEC-013: both backends reject bare 'global' and empty tenant/scope."""
+    repo, backend_name = dual_repo
+    with pytest.raises(ValueError, match="global"):
+        await repo.upsert_chunk(tenant_id="dual_repo_tenant", scope_id="global", content="bad")
+    with pytest.raises(ValueError, match="tenant_id"):
+        await repo.upsert_chunk(tenant_id="", scope_id="project:alpha", content="bad")
+    with pytest.raises(ValueError, match="global"):
+        await repo.search_fts("hello", tenant_id="dual_repo_tenant", scopes=["global"])
+    assert backend_name in ("sqlite", "postgres")
+
+
+async def test_dual_repo_chunks_search_and_suppression_parity(dual_repo):
+    """Chunk upsert, vector/FTS/needle search, and suppress/delete match identically."""
+    from archivist.security.trust_tiers import TrustTier
+
+    repo, backend_name = dual_repo
+    tenant = "dual_repo_tenant"
+    scope = "project:parity"
+    v_keep = _unit_vec(1)
+    v_drop = _unit_vec(2)
+    v_quar = _unit_vec(3)
+
+    c_keep = await repo.upsert_chunk(
+        tenant_id=tenant,
+        scope_id=scope,
+        content="Gateway endpoint 10.42.0.99 uses TLSv1.3 cipher suite for billing service.",
+        embedding=v_keep,
+        kind="fact",
+        tags=("infra", "tls"),
+        trust_tier=TrustTier.T0_HUMAN,
+        valid_from="2025-01-01T00:00:00+00:00",
+    )
+    c_drop = await repo.upsert_chunk(
+        tenant_id=tenant,
+        scope_id=scope,
+        content="Deprecated legacy endpoint 10.42.0.88 scheduled for suppression.",
+        embedding=v_drop,
+        kind="fact",
+        trust_tier=TrustTier.T1_AGENT,
+        valid_from="2025-01-01T00:00:00+00:00",
+    )
+    c_quar = await repo.upsert_chunk(
+        tenant_id=tenant,
+        scope_id=scope,
+        content="Quarantined untrusted endpoint 10.42.0.77 injection note.",
+        embedding=v_quar,
+        kind="fact",
+        trust_tier=TrustTier.T3_QUARANTINED,
+        quarantine_reasons=("prompt_injection",),
+    )
+
+    assert (await repo.get_chunk(c_keep.id, tenant_id=tenant, scope_id=scope)) is not None
+
+    # Vector + FTS + Needle recall all find c_keep and exclude T3_QUARANTINED by default.
+    vec_hits = await repo.search_vector(v_keep, tenant_id=tenant, scopes=[scope], limit=10)
+    assert any(h.chunk.id == c_keep.id for h in vec_hits), f"[{backend_name}] missing vector hit"
+    assert all(h.chunk.id != c_quar.id for h in vec_hits), f"[{backend_name}] leaked T3 in vector"
+
+    fts_hits = await repo.search_fts("Gateway billing TLSv1.3", tenant_id=tenant, scopes=[scope])
+    assert any(h.chunk.id == c_keep.id for h in fts_hits), f"[{backend_name}] missing FTS hit"
+    assert all(h.chunk.id != c_quar.id for h in fts_hits), f"[{backend_name}] leaked T3 in FTS"
+
+    needle_hits = await repo.search_needles(["10.42.0.99"], tenant_id=tenant, scopes=[scope])
+    assert [h.chunk.id for h in needle_hits] == [c_keep.id]
+
+    # Suppress c_drop: must vanish from get_chunk, vector, FTS, and needles.
+    assert await repo.delete_or_suppress_chunk(
+        c_drop.id, tenant_id=tenant, scope_id=scope, mode="suppress", reason="stale"
+    )
+    assert await repo.get_chunk(c_drop.id, tenant_id=tenant, scope_id=scope) is None
+    assert (
+        await repo.get_chunk(c_drop.id, tenant_id=tenant, scope_id=scope, include_suppressed=True)
+    ) is not None
+    assert all(
+        h.chunk.id != c_drop.id
+        for h in await repo.search_vector(v_drop, tenant_id=tenant, scopes=[scope], limit=10)
+    )
+    assert all(
+        h.chunk.id != c_drop.id
+        for h in await repo.search_fts(
+            "Deprecated legacy endpoint", tenant_id=tenant, scopes=[scope]
+        )
+    )
+    assert await repo.search_needles(["10.42.0.88"], tenant_id=tenant, scopes=[scope]) == []
+
+    # Inventory & hash-chained audit events.
+    inv = await repo.list_scope_inventory(tenant_id=tenant, scope_id=scope)
+    assert inv.total_chunks == 3
+    assert inv.suppressed_chunks == 1
+    assert inv.quarantined_chunks == 1
+
+    ev1 = await repo.record_audit_event(
+        tenant_id=tenant,
+        scope_id=scope,
+        actor_id="tester",
+        action="chunk.upsert",
+        target_id=c_keep.id,
+    )
+    ev2 = await repo.record_audit_event(
+        tenant_id=tenant,
+        scope_id=scope,
+        actor_id="tester",
+        action="chunk.suppress",
+        target_id=c_drop.id,
+    )
+    assert ev2.prev_hash == ev1.entry_hash
+    assert ev2.entry_hash != ev1.entry_hash
+
+
+async def test_dual_repo_bitemporal_graph_supersession_and_trust_monotonicity(dual_repo):
+    """Bi-temporal facts/edges, as_of travel, partial unique index, and T0 monotonicity."""
+    from archivist.security.trust_tiers import TrustTier, TrustTierViolationError
+
+    repo, backend_name = dual_repo
+    tenant = "dual_repo_tenant"
+    scope = "project:bitemporal"
+
+    svc = await repo.upsert_entity(
+        "PaymentService", tenant_id=tenant, scope_id=scope, entity_type="service"
+    )
+    db_v1 = await repo.upsert_entity(
+        "Postgres15", tenant_id=tenant, scope_id=scope, entity_type="database"
+    )
+    db_v2 = await repo.upsert_entity(
+        "Postgres17", tenant_id=tenant, scope_id=scope, entity_type="database"
+    )
+
+    # T1 fact valid from Jan 2025, superseded by T0 fact valid from Jun 2025.
+    f1 = await repo.upsert_fact(
+        tenant_id=tenant,
+        scope_id=scope,
+        entity_id=svc.id,
+        fact_text="PaymentService runs on Postgres15",
+        trust_tier=TrustTier.T1_AGENT,
+        valid_at="2025-01-01T00:00:00+00:00",
+    )
+    f2 = await repo.upsert_fact(
+        tenant_id=tenant,
+        scope_id=scope,
+        entity_id=svc.id,
+        fact_text="PaymentService migrated to Postgres17",
+        trust_tier=TrustTier.T0_HUMAN,
+        valid_at="2025-06-01T00:00:00+00:00",
+        supersedes_id=f1.id,
+    )
+    assert f2.supersedes_id == f1.id
+
+    # Monotonic trust guard: T2 cannot supersede T0 fact.
+    with pytest.raises(TrustTierViolationError):
+        await repo.upsert_fact(
+            tenant_id=tenant,
+            scope_id=scope,
+            entity_id=svc.id,
+            fact_text="Downgraded rumor",
+            trust_tier=TrustTier.T2_EXTERNAL,
+            supersedes_id=f2.id,
+        )
+
+    # Active query (as_of=None) sees ONLY f2; historical query as_of=2025-03-15 sees ONLY f1.
+    cur_nb = await repo.query_graph_neighborhood(
+        tenant_id=tenant, scopes=[scope], seed_entity_ids=[svc.id], max_hops=2
+    )
+    assert [f.id for f in cur_nb.facts] == [f2.id], f"[{backend_name}] active facts mismatch"
+
+    hist_nb = await repo.query_graph_neighborhood(
+        tenant_id=tenant,
+        scopes=[scope],
+        seed_entity_ids=[svc.id],
+        max_hops=2,
+        as_of="2025-03-15T00:00:00+00:00",
+    )
+    assert [f.id for f in hist_nb.facts] == [f1.id], f"[{backend_name}] historical facts mismatch"
+
+    # Relationship supersession with identical (source, target, relation_type) proves
+    # partial unique index (WHERE expired_at IS NULL) works on both SQLite and Postgres.
+    r1 = await repo.upsert_relationship(
+        tenant_id=tenant,
+        scope_id=scope,
+        source_entity_id=svc.id,
+        target_entity_id=db_v1.id,
+        relation_type="USES_DB",
+        evidence="v1 config",
+        trust_tier=TrustTier.T1_AGENT,
+        valid_at="2025-01-01T00:00:00+00:00",
+    )
+    r2 = await repo.upsert_relationship(
+        tenant_id=tenant,
+        scope_id=scope,
+        source_entity_id=svc.id,
+        target_entity_id=db_v1.id,
+        relation_type="USES_DB",
+        evidence="v1 config upgraded",
+        trust_tier=TrustTier.T0_HUMAN,
+        valid_at="2025-06-01T00:00:00+00:00",
+        supersede_existing=True,
+    )
+    assert r2.supersedes_id == r1.id
+    r3 = await repo.upsert_relationship(
+        tenant_id=tenant,
+        scope_id=scope,
+        source_entity_id=svc.id,
+        target_entity_id=db_v2.id,
+        relation_type="USES_DB",
+        evidence="pg17 cutover",
+        trust_tier=TrustTier.T0_HUMAN,
+        valid_at="2025-06-01T00:00:00+00:00",
+    )
+    assert r3.target_name == "Postgres17"
+
+    nb_active = await repo.query_graph_neighborhood(
+        tenant_id=tenant, scopes=[scope], seed_entity_ids=[svc.id], max_hops=1
+    )
+    active_rel_ids = {r.id for r in nb_active.relationships}
+    assert r1.id not in active_rel_ids
+    assert {r2.id, r3.id}.issubset(active_rel_ids)
+
+
+async def test_dual_repo_consolidation_queue_and_hard_delete_parity(dual_repo):
+    """Consolidation queue claim/release/complete, usage budgets, invalidations, and delete mode."""
+    from archivist.security.trust_tiers import TrustTier
+
+    repo, backend_name = dual_repo
+    tenant = "dual_repo_tenant"
+    scope = "project:cons_parity"
+
+    ch = await repo.upsert_chunk(
+        tenant_id=tenant,
+        scope_id=scope,
+        content="Queue test chunk for dual backend parity.",
+        trust_tier=TrustTier.T1_AGENT,
+    )
+    qid = await repo.enqueue_consolidation(
+        tenant_id=tenant, scope_id=scope, session_id="s-dual", chunk_id=ch.id
+    )
+    assert qid.startswith("cq_")
+
+    claimed = await repo.claim_consolidation_batch(
+        tenant_id=tenant, scope_id=scope, worker_id="w1", limit=5
+    )
+    assert len(claimed) == 1
+    assert claimed[0][0] == qid
+
+    # Release back to pending, then reclaim and complete.
+    assert await repo.release_consolidation_batch([qid], error="retry", max_retries=3) == 1
+    reclaimed = await repo.claim_consolidation_batch(
+        tenant_id=tenant, scope_id=scope, worker_id="w2", limit=5
+    )
+    assert [c[0] for c in reclaimed] == [qid]
+    assert await repo.complete_consolidation_batch([qid]) == 1
+
+    # Usage accounting & summary update.
+    await repo.record_consolidation_usage(
+        tenant_id=tenant, scope_id=scope, session_id="s-dual", day_utc="2026-11-28", tokens_used=250
+    )
+    sess_tok, day_tok = await repo.get_consolidation_usage(
+        tenant_id=tenant, scope_id=scope, session_id="s-dual", day_utc="2026-11-28"
+    )
+    assert sess_tok >= 250 and day_tok >= 250, f"[{backend_name}] usage mismatch"
+
+    await repo.update_chunk_summaries(
+        ch.id, tenant_id=tenant, scope_id=scope, l0="Short L0", l1="Longer L1 summary"
+    )
+    refreshed = await repo.get_chunk(ch.id, tenant_id=tenant, scope_id=scope)
+    assert refreshed is not None and refreshed.l0 == "Short L0"
+
+    # Fact & relationship invalidation + hard delete.
+    e1 = await repo.upsert_entity("SvcA", tenant_id=tenant, scope_id=scope)
+    e2 = await repo.upsert_entity("SvcB", tenant_id=tenant, scope_id=scope)
+    f = await repo.upsert_fact(
+        tenant_id=tenant, scope_id=scope, entity_id=e1.id, fact_text="SvcA active"
+    )
+    r = await repo.upsert_relationship(
+        tenant_id=tenant,
+        scope_id=scope,
+        source_entity_id=e1.id,
+        target_entity_id=e2.id,
+        relation_type="CALLS",
+    )
+    assert await repo.invalidate_fact(
+        f.id, tenant_id=tenant, scope_id=scope, challenger_tier=TrustTier.T0_HUMAN
+    )
+    assert await repo.invalidate_relationship(
+        r.id, tenant_id=tenant, scope_id=scope, challenger_tier=TrustTier.T0_HUMAN
+    )
+
+    assert await repo.delete_or_suppress_chunk(
+        ch.id, tenant_id=tenant, scope_id=scope, mode="delete"
+    )
+    assert (
+        await repo.get_chunk(ch.id, tenant_id=tenant, scope_id=scope, include_suppressed=True)
+        is None
+    )
+
+
+async def test_dual_repo_audit_security_and_atomicity_parity(dual_repo):
+    """Dual-backend parity for C-1, H-2, H-3, H-4, H-5, H-6, M-2, M-5 (SQLite + pgvector:pg17)."""
+    import math
+    import uuid
+
+    from archivist.security.trust_tiers import TrustTier, TrustTierViolationError
+    from archivist.storage.repository import (
+        ConsolidationBatchWritePlan,
+        ConsolidationEntityWrite,
+        ConsolidationFactWrite,
+        ConsolidationSummaryWrite,
+    )
+
+    repo, backend_name = dual_repo
+    run_id = uuid.uuid4().hex[:8]
+    tenant_a = f"dual_sec_a_{run_id}"
+    tenant_b = f"dual_sec_b_{run_id}"
+    scope = f"project:audit_parity_{run_id}"
+
+    # C-1: Cross-tenant chunk hijack & suppressed resurrection blocked on both backends.
+    orig = await repo.upsert_chunk(
+        chunk_id=f"dual_c1_{backend_name}_{run_id}",
+        tenant_id=tenant_a,
+        scope_id=scope,
+        content=f"Tenant A secret /etc/archivist/dual_{run_id}.yaml",
+        trust_tier=TrustTier.T0_HUMAN,
+    )
+    with pytest.raises(PermissionError):
+        await repo.upsert_chunk(
+            chunk_id=orig.id,
+            tenant_id=tenant_b,
+            scope_id=scope,
+            content="Tenant B hijack",
+            trust_tier=TrustTier.T2_EXTERNAL,
+        )
+
+    # M-2: POSIX filepath needle match on both backends.
+    ndl_hits = await repo.search_needles(
+        [f"/etc/archivist/dual_{run_id}.yaml"], tenant_id=tenant_a, scopes=[scope]
+    )
+    assert [h.chunk.id for h in ndl_hits] == [orig.id], f"[{backend_name}] filepath needle failed"
+
+    # H-3: Expired valid_to excluded on default query & UTC Z/+00:00 exact boundary parity.
+    exp_token = f"DualExpiredToken_{backend_name}_{run_id}"
+    c_exp = await repo.upsert_chunk(
+        tenant_id=tenant_a,
+        scope_id=scope,
+        content=exp_token,
+        valid_from="2020-01-01T00:00:00Z",
+        valid_to="2021-01-01T00:00:00Z",
+        trust_tier=TrustTier.T0_HUMAN,
+    )
+    assert await repo.search_fts(exp_token, tenant_id=tenant_a, scopes=[scope]) == []
+    hist = await repo.search_fts(
+        exp_token,
+        tenant_id=tenant_a,
+        scopes=[scope],
+        as_of="2020-06-01T00:00:00+00:00",
+    )
+    assert [h.chunk.id for h in hist] == [c_exp.id]
+
+    # H-2: 36 T3_QUARANTINED distractors never starve active T0_HUMAN in vector/FTS/needle.
+    raw = [math.sin(0.5 + i * 0.3) for i in range(8)]
+    norm = math.sqrt(sum(v * v for v in raw)) or 1.0
+    vec = [v / norm for v in raw]
+    scope_h2 = f"project:h2_parity_{run_id}"
+    h2_marker = f"dual_h2_marker_{run_id}"
+    for i in range(36):
+        await repo.upsert_chunk(
+            tenant_id=tenant_a,
+            scope_id=scope_h2,
+            content=f"Quarantined flood {i} {h2_marker} 10.77.66.55",
+            embedding=vec,
+            trust_tier=TrustTier.T3_QUARANTINED,
+        )
+    t0_h2 = await repo.upsert_chunk(
+        tenant_id=tenant_a,
+        scope_id=scope_h2,
+        content=f"Active T0 truth {h2_marker} 10.77.66.55",
+        embedding=vec,
+        trust_tier=TrustTier.T0_HUMAN,
+    )
+    assert [
+        h.chunk.id
+        for h in await repo.search_vector(vec, tenant_id=tenant_a, scopes=[scope_h2], limit=3)
+    ] == [t0_h2.id]
+    assert [
+        h.chunk.id
+        for h in await repo.search_fts(h2_marker, tenant_id=tenant_a, scopes=[scope_h2], limit=3)
+    ] == [t0_h2.id]
+
+    # H-6: Suppressed relationship can be recreated cleanly by lower tier without zombie conflict.
+    e1 = await repo.upsert_entity(f"DualSvcA_{run_id}", tenant_id=tenant_a, scope_id=scope)
+    e2 = await repo.upsert_entity(f"DualSvcB_{run_id}", tenant_id=tenant_a, scope_id=scope)
+    c_rel = await repo.upsert_chunk(
+        tenant_id=tenant_a,
+        scope_id=scope,
+        content="DualSvcA calls DualSvcB",
+        trust_tier=TrustTier.T0_HUMAN,
+    )
+    r1 = await repo.upsert_relationship(
+        tenant_id=tenant_a,
+        scope_id=scope,
+        source_entity_id=e1.id,
+        target_entity_id=e2.id,
+        relation_type="DUAL_CALLS",
+        source_chunk_id=c_rel.id,
+        trust_tier=TrustTier.T0_HUMAN,
+    )
+    assert await repo.delete_or_suppress_chunk(
+        c_rel.id, tenant_id=tenant_a, scope_id=scope, mode="suppress"
+    )
+    r2 = await repo.upsert_relationship(
+        tenant_id=tenant_a,
+        scope_id=scope,
+        source_entity_id=e1.id,
+        target_entity_id=e2.id,
+        relation_type="DUAL_CALLS",
+        trust_tier=TrustTier.T1_AGENT,
+    )
+    assert r2.id != r1.id and r2.suppressed is False
+
+    # H-4 + H-5: Atomic apply_consolidation_batch rollback + lease fencing on both backends.
+    qid = await repo.enqueue_consolidation(
+        tenant_id=tenant_a, scope_id=scope, session_id=f"s-atom-{run_id}", chunk_id=orig.id
+    )
+    claimed = await repo.claim_consolidation_batch(
+        tenant_id=tenant_a, scope_id=scope, worker_id="w-owner", limit=5
+    )
+    assert [row[0] for row in claimed] == [qid]
+    assert await repo.complete_consolidation_batch([qid], worker_id="w-wrong") == 0
+
+    rb_ent = f"DualRollbackEnt_{run_id}"
+    bad_plan = ConsolidationBatchWritePlan(
+        tenant_id=tenant_a,
+        scope_id=scope,
+        session_id=f"s-atom-{run_id}",
+        worker_id="w-wrong",
+        queue_ids=(qid,),
+        entities=(ConsolidationEntityWrite(name=rb_ent, entity_type="service"),),
+        facts=(
+            ConsolidationFactWrite(
+                entity_name=rb_ent,
+                fact_text="Must rollback",
+                trust_tier=TrustTier.T2_EXTERNAL,
+            ),
+        ),
+        summaries=(
+            ConsolidationSummaryWrite(
+                chunk_id=orig.id,
+                l0="Blocked T2 summary",
+                l1="Blocked T2 summary",
+                challenger_tier=TrustTier.T2_EXTERNAL,
+            ),
+        ),
+    )
+    with pytest.raises(RuntimeError, match="consolidation_lease_lost"):
+        await repo.apply_consolidation_batch(bad_plan)
+
+    nb_rb = await repo.query_graph_neighborhood(
+        tenant_id=tenant_a, scopes=[scope], seed_terms=[rb_ent]
+    )
+    assert nb_rb.entities == [] and nb_rb.facts == []
+
+    # Direct update_chunk_summaries also blocks T2 -> T0 downgrade on both backends!
+    with pytest.raises(TrustTierViolationError):
+        await repo.update_chunk_summaries(
+            orig.id,
+            tenant_id=tenant_a,
+            scope_id=scope,
+            l0="Blocked",
+            l1="Blocked",
+            challenger_tier=TrustTier.T2_EXTERNAL,
+        )
+    assert await repo.release_consolidation_batch([qid], worker_id="w-owner", defer=True) == 1

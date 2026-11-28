@@ -36,7 +36,7 @@ CREATE TABLE IF NOT EXISTS entities (
     metadata         TEXT NOT NULL DEFAULT '{}',
     retention_class  TEXT NOT NULL DEFAULT 'standard',
     aliases          TEXT NOT NULL DEFAULT '[]',
-    namespace        TEXT NOT NULL DEFAULT 'global',
+    namespace        TEXT NOT NULL DEFAULT '',
     actor_id         TEXT NOT NULL DEFAULT '',
     actor_type       TEXT NOT NULL DEFAULT '',
     CONSTRAINT entities_name_unique UNIQUE (name, namespace)
@@ -60,10 +60,17 @@ CREATE TABLE IF NOT EXISTS relationships (
     updated_at       TEXT NOT NULL,
     confidence       DOUBLE PRECISION NOT NULL DEFAULT 1.0,
     provenance       TEXT NOT NULL DEFAULT 'unknown',
-    namespace        TEXT NOT NULL DEFAULT 'global',
-    CONSTRAINT rel_unique UNIQUE (source_entity_id, target_entity_id, relation_type)
+    namespace        TEXT NOT NULL DEFAULT '',
+    valid_at         TEXT,
+    invalid_at       TEXT,
+    expired_at       TEXT,
+    supersedes_id    INTEGER REFERENCES relationships (id),
+    trust_tier       TEXT NOT NULL DEFAULT 'T1_AGENT'
 );
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_relationships_active_unique
+    ON relationships (source_entity_id, target_entity_id, relation_type)
+    WHERE expired_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_rel_source              ON relationships (source_entity_id);
 CREATE INDEX IF NOT EXISTS idx_rel_target              ON relationships (target_entity_id);
 CREATE INDEX IF NOT EXISTS idx_relationships_namespace ON relationships (namespace);
@@ -82,7 +89,7 @@ CREATE TABLE IF NOT EXISTS facts (
     valid_from       TEXT NOT NULL DEFAULT '',
     valid_until      TEXT NOT NULL DEFAULT '',
     memory_id        TEXT NOT NULL DEFAULT '',
-    namespace        TEXT NOT NULL DEFAULT 'global',
+    namespace        TEXT NOT NULL DEFAULT '',
     confidence       DOUBLE PRECISION NOT NULL DEFAULT 1.0,
     provenance       TEXT NOT NULL DEFAULT 'unknown',
     actor_id         TEXT NOT NULL DEFAULT '',
@@ -94,7 +101,13 @@ CREATE TABLE IF NOT EXISTS facts (
     purpose          TEXT NOT NULL DEFAULT '',
     statement_kind   TEXT NOT NULL DEFAULT 'user',
     updated_at       TEXT NOT NULL DEFAULT '',
-    is_suppressed    INTEGER NOT NULL DEFAULT 0
+    is_suppressed    INTEGER NOT NULL DEFAULT 0,
+    -- INIT-026/SPEC-013: bi-temporal columns
+    valid_at         TEXT,
+    invalid_at       TEXT,
+    expired_at       TEXT,
+    supersedes_id    INTEGER REFERENCES facts (id),
+    trust_tier       TEXT NOT NULL DEFAULT 'T1_AGENT'
 );
 
 CREATE INDEX IF NOT EXISTS idx_facts_entity      ON facts (entity_id);
@@ -641,7 +654,7 @@ CREATE TABLE IF NOT EXISTS agent_checkpoints (
     id                   TEXT PRIMARY KEY,
     agent_id             TEXT NOT NULL,
     session_id           TEXT NOT NULL,
-    namespace             TEXT NOT NULL DEFAULT 'global',
+    namespace            TEXT NOT NULL DEFAULT '',
     parent_checkpoint_id TEXT REFERENCES agent_checkpoints (id),
     payload              TEXT NOT NULL DEFAULT '{}',
     blob_ref             TEXT,
@@ -718,3 +731,81 @@ CREATE INDEX IF NOT EXISTS idx_share_grants_proposer
     ON memory_share_grants (proposer_agent_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_share_grants_namespace
     ON memory_share_grants (namespace);
+
+-- ---------------------------------------------------------------------------
+-- Bi-temporal upgrade migration for existing Postgres DBs (INIT-026/SPEC-013)
+-- ---------------------------------------------------------------------------
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+         WHERE table_name = 'facts' AND column_name = 'valid_at'
+    ) THEN
+        ALTER TABLE facts ADD COLUMN valid_at TEXT;
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+         WHERE table_name = 'facts' AND column_name = 'invalid_at'
+    ) THEN
+        ALTER TABLE facts ADD COLUMN invalid_at TEXT;
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+         WHERE table_name = 'facts' AND column_name = 'expired_at'
+    ) THEN
+        ALTER TABLE facts ADD COLUMN expired_at TEXT;
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+         WHERE table_name = 'facts' AND column_name = 'supersedes_id'
+    ) THEN
+        ALTER TABLE facts ADD COLUMN supersedes_id INTEGER;
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+         WHERE table_name = 'facts' AND column_name = 'trust_tier'
+    ) THEN
+        ALTER TABLE facts ADD COLUMN trust_tier TEXT NOT NULL DEFAULT 'T1_AGENT';
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+         WHERE table_name = 'relationships' AND column_name = 'valid_at'
+    ) THEN
+        ALTER TABLE relationships ADD COLUMN valid_at TEXT;
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+         WHERE table_name = 'relationships' AND column_name = 'invalid_at'
+    ) THEN
+        ALTER TABLE relationships ADD COLUMN invalid_at TEXT;
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+         WHERE table_name = 'relationships' AND column_name = 'expired_at'
+    ) THEN
+        ALTER TABLE relationships ADD COLUMN expired_at TEXT;
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+         WHERE table_name = 'relationships' AND column_name = 'supersedes_id'
+    ) THEN
+        ALTER TABLE relationships ADD COLUMN supersedes_id INTEGER;
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+         WHERE table_name = 'relationships' AND column_name = 'trust_tier'
+    ) THEN
+        ALTER TABLE relationships ADD COLUMN trust_tier TEXT NOT NULL DEFAULT 'T1_AGENT';
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM pg_constraint
+         WHERE conname = 'rel_unique' AND conrelid = 'relationships'::regclass
+    ) THEN
+        ALTER TABLE relationships DROP CONSTRAINT rel_unique;
+    END IF;
+END
+$$;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_relationships_active_unique
+    ON relationships (source_entity_id, target_entity_id, relation_type)
+    WHERE expired_at IS NULL;

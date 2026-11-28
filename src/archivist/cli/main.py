@@ -168,6 +168,68 @@ def _cmd_hook(args: argparse.Namespace) -> int:
         store.close()
 
 
+def _cmd_consolidate(args: argparse.Namespace) -> int:
+    """Run one opt-in Wave 3B session consolidation pass via StorageRepository."""
+    import asyncio
+
+    from archivist.lifecycle.consolidator import AsyncSessionConsolidator, ConsolidatorConfig
+    from archivist.storage.repository import create_storage_repository
+
+    async def _run() -> dict[str, Any]:
+        repo = create_storage_repository(
+            backend=args.backend or None,
+            db_path=args.db,
+        )
+        await repo.initialize()
+        try:
+            cfg = ConsolidatorConfig.from_settings()
+            if args.enable:
+                cfg = ConsolidatorConfig(
+                    enabled=True,
+                    batch_size=cfg.batch_size,
+                    debounce_seconds=cfg.debounce_seconds,
+                    session_token_budget=cfg.session_token_budget,
+                    daily_token_budget=cfg.daily_token_budget,
+                    claim_ttl_seconds=cfg.claim_ttl_seconds,
+                    max_retries=cfg.max_retries,
+                )
+            consolidator = AsyncSessionConsolidator(repo, config=cfg)
+            backend_label = (
+                "postgres" if type(repo).__name__.lower().startswith("postgres") else "sqlite"
+            )
+            if args.status:
+                return {
+                    "enabled": cfg.enabled,
+                    "backend": backend_label,
+                    "tenant_id": args.tenant,
+                    "scope_id": args.scope,
+                }
+            res = await consolidator.run_once(
+                tenant_id=args.tenant,
+                scope_id=args.scope,
+                session_id=args.session or None,
+            )
+            return {
+                "backend": backend_label,
+                "enabled": cfg.enabled,
+                "claimed": res.claimed_count,
+                "processed": res.processed_chunks,
+                "skipped_reason": res.skipped_reason,
+                "summaries_updated": res.summaries_updated,
+                "entities_upserted": res.entities_upserted,
+                "facts_created": res.facts_upserted,
+                "facts_superseded": res.supersessions_applied,
+                "relationships_upserted": res.relationships_upserted,
+                "supersessions_blocked": res.supersessions_blocked,
+            }
+        finally:
+            await repo.close()
+
+    payload = asyncio.run(_run())
+    sys.stdout.write(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="archivist",
@@ -253,6 +315,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_hook.add_argument("--db", type=Path, default=None)
     p_hook.add_argument("--offline-embed", action="store_true")
     p_hook.set_defaults(func=_cmd_hook)
+
+    # archivist consolidate
+    p_cons = sub.add_parser(
+        "consolidate",
+        help="Run one opt-in Wave 3B async session consolidation pass (SPEC-014)",
+    )
+    p_cons.add_argument("--tenant", default="local")
+    p_cons.add_argument("--scope", default="user:global")
+    p_cons.add_argument("--session", default=None)
+    p_cons.add_argument("--backend", choices=["sqlite", "postgres"], default=None)
+    p_cons.add_argument("--db", type=Path, default=None)
+    p_cons.add_argument("--enable", action="store_true", help="Force-enable for this pass")
+    p_cons.add_argument("--status", action="store_true", help="Print consolidator status only")
+    p_cons.set_defaults(func=_cmd_consolidate)
 
     return parser
 

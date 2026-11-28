@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS entities (
     metadata TEXT DEFAULT '{}',
     retention_class TEXT NOT NULL DEFAULT 'standard',
     aliases TEXT NOT NULL DEFAULT '[]',
-    namespace TEXT NOT NULL DEFAULT 'global',
+    namespace TEXT NOT NULL DEFAULT '',
     actor_id TEXT NOT NULL DEFAULT '',
     actor_type TEXT NOT NULL DEFAULT '',
     -- Match production migration: names are unique per namespace, not globally
@@ -55,9 +55,16 @@ CREATE TABLE IF NOT EXISTS relationships (
     updated_at TEXT NOT NULL,
     confidence REAL NOT NULL DEFAULT 1.0,
     provenance TEXT NOT NULL DEFAULT 'unknown',
-    namespace TEXT NOT NULL DEFAULT 'global',
-    UNIQUE(source_entity_id, target_entity_id, relation_type)
+    namespace TEXT NOT NULL DEFAULT '',
+    valid_at TEXT,
+    invalid_at TEXT,
+    expired_at TEXT,
+    supersedes_id INTEGER REFERENCES relationships(id),
+    trust_tier TEXT NOT NULL DEFAULT 'T1_AGENT'
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_relationships_active_unique
+    ON relationships(source_entity_id, target_entity_id, relation_type)
+    WHERE expired_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_rel_source ON relationships(source_entity_id);
 CREATE INDEX IF NOT EXISTS idx_rel_target ON relationships(target_entity_id);
 
@@ -77,7 +84,7 @@ CREATE TABLE IF NOT EXISTS facts (
     confidence REAL NOT NULL DEFAULT 1.0,
     provenance TEXT NOT NULL DEFAULT 'unknown',
     actor_id TEXT NOT NULL DEFAULT '',
-    namespace TEXT NOT NULL DEFAULT 'global',
+    namespace TEXT NOT NULL DEFAULT '',
     -- INIT-003/SPEC-002
     source TEXT NOT NULL DEFAULT '',
     subject TEXT NOT NULL DEFAULT '',
@@ -85,7 +92,13 @@ CREATE TABLE IF NOT EXISTS facts (
     purpose TEXT NOT NULL DEFAULT '',
     statement_kind TEXT NOT NULL DEFAULT 'user',
     updated_at TEXT NOT NULL DEFAULT '',
-    is_suppressed INTEGER NOT NULL DEFAULT 0
+    is_suppressed INTEGER NOT NULL DEFAULT 0,
+    -- INIT-026/SPEC-013
+    valid_at TEXT,
+    invalid_at TEXT,
+    expired_at TEXT,
+    supersedes_id INTEGER REFERENCES facts(id),
+    trust_tier TEXT NOT NULL DEFAULT 'T1_AGENT'
 );
 CREATE INDEX IF NOT EXISTS idx_facts_entity ON facts(entity_id);
 CREATE INDEX IF NOT EXISTS idx_facts_active ON facts(is_active);

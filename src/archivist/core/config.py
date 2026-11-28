@@ -369,6 +369,17 @@ class ArchivistSettings(BaseSettings):
     # Env: ARCHIVIST_EMBED_DEFER
     archivist_embed_defer: bool = False
 
+    # ── Opt-in 1-pass async consolidator (INIT-026/SPEC-014) ─────────────────
+    # Strictly disabled by default; never runs on read paths or without an
+    # explicit opt-in flag.
+    consolidation_enabled: bool = False
+    consolidation_batch_size: int = Field(default=12, ge=1, le=64)
+    consolidation_debounce_seconds: float = Field(default=60.0, ge=0.0)
+    consolidation_session_token_budget: int = Field(default=16_000, ge=1)
+    consolidation_daily_token_budget: int = Field(default=200_000, ge=1)
+    consolidation_claim_ttl_seconds: int = Field(default=120, ge=5)
+    consolidation_max_retries: int = Field(default=3, ge=1, le=20)
+
     # ── Agent → team mapping ──────────────────────────────────────────────────
     team_map_path: str = ""
     team_map_json: str = ""
@@ -613,6 +624,7 @@ class ArchivistSettings(BaseSettings):
             "RECONSOLIDATION_DRY_RUN": self.reconsolidation_dry_run,
             "RELEVANCE_FORGET_ENABLED": self.relevance_forget_enabled,
             "RELEVANCE_FORGET_DRY_RUN": self.relevance_forget_dry_run,
+            "CONSOLIDATION_ENABLED": self.consolidation_enabled,
         }
 
     def _load_team_map(self) -> dict[str, str]:
@@ -982,6 +994,15 @@ CONFLICT_QUERY_TIMEOUT_S = _settings.conflict_query_timeout_s
 STORE_ACK_BUDGET_MS = _settings.store_ack_budget_ms
 # INIT-005/SPEC-005 — ADR-005 opt-in; default false.
 ARCHIVIST_EMBED_DEFER = _settings.archivist_embed_defer
+
+# INIT-026/SPEC-014 — Opt-in 1-pass async consolidator (default false).
+CONSOLIDATION_ENABLED = _settings.consolidation_enabled
+CONSOLIDATION_BATCH_SIZE = _settings.consolidation_batch_size
+CONSOLIDATION_DEBOUNCE_SECONDS = _settings.consolidation_debounce_seconds
+CONSOLIDATION_SESSION_TOKEN_BUDGET = _settings.consolidation_session_token_budget
+CONSOLIDATION_DAILY_TOKEN_BUDGET = _settings.consolidation_daily_token_budget
+CONSOLIDATION_CLAIM_TTL_SECONDS = _settings.consolidation_claim_ttl_seconds
+CONSOLIDATION_MAX_RETRIES = _settings.consolidation_max_retries
 
 TEAM_MAP_PATH = _settings.team_map_path
 TEAM_MAP: dict[str, str] = _settings._load_team_map()
