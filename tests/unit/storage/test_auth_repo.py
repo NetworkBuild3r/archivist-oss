@@ -14,6 +14,8 @@ from archivist.storage.auth_repo import (
 )
 from archivist.storage.migrations import list_migration_versions, load_migration_sql
 
+pytestmark = [pytest.mark.unit, pytest.mark.storage]
+
 
 def _sha256(val: str) -> str:
     return hashlib.sha256(val.encode("utf-8")).hexdigest()

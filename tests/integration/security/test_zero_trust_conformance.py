@@ -8,6 +8,8 @@ from pathlib import Path
 
 import httpx
 import pytest
+
+pytestmark = [pytest.mark.integration]
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.responses import JSONResponse, PlainTextResponse

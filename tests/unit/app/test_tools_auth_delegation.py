@@ -13,6 +13,8 @@ from archivist.app.handlers.tools_auth_delegation import ACCESS_ACTIONS, DELEGAT
 from archivist.security.auth_service import AuthService, set_auth_service
 from archivist.storage.auth_repo import SqliteAuthRepository
 
+pytestmark = [pytest.mark.unit, pytest.mark.mcp]
+
 
 @pytest.fixture
 async def auth_service(tmp_path: Path) -> AuthService:

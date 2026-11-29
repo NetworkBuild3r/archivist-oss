@@ -20,6 +20,8 @@ from archivist.app.handlers.v4_consolidated import (
 from archivist.security.trust_tiers import RequestContext
 from archivist.storage.local_store import LocalMemoryStore
 
+pytestmark = [pytest.mark.unit, pytest.mark.mcp]
+
 
 @pytest.fixture
 def local_store(tmp_path: Path):

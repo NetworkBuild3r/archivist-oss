@@ -23,6 +23,8 @@ from archivist.security.auth_service import (
 from archivist.security.trust_tiers import TrustTier
 from archivist.storage.auth_repo import SqliteAuthRepository
 
+pytestmark = [pytest.mark.unit]
+
 
 class _FakeClock:
     def __init__(self, start: datetime | None = None) -> None:

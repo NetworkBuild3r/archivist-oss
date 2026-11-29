@@ -5,11 +5,14 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import pytest
 from mcp.types import TextContent
 
 from archivist.app.handlers import v4_consolidated as v4
 from archivist.app.handlers.scope_resolver import reset_request_context, set_request_context
 from archivist.security.trust_tiers import RequestContext
+
+pytestmark = [pytest.mark.unit, pytest.mark.mcp]
 
 
 async def test_workflow_routing_table_covers_all_27_operations() -> None:
