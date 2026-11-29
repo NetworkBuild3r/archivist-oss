@@ -464,3 +464,125 @@ CORE_CONSOLIDATED_HANDLERS: dict[str, HandlerFn] = {
     "memory_forget": _handle_memory_forget,
     "memory_inspect": _handle_memory_inspect,
 }
+
+# ---------------------------------------------------------------------------
+# Consolidated Multi-Agent Workflow Tool (INIT-029/SPEC-003)
+# Replaces 27 micro-tools: handoff (2), share (5), checkpoint (8), map (6), trajectory (6).
+# ---------------------------------------------------------------------------
+
+WORKFLOW_ROUTING: dict[str, dict[str, tuple[str, str]]] = {
+    "handoff": {
+        "send": ("tools_context", "archivist_handoff"),
+        "receive": ("tools_context", "archivist_receive_handoff"),
+    },
+    "share": {
+        "propose": ("tools_coordination", "archivist_share_propose"),
+        "accept": ("tools_coordination", "archivist_share_accept"),
+        "reject": ("tools_coordination", "archivist_share_reject"),
+        "get": ("tools_coordination", "archivist_share_get"),
+        "attach_conflict": ("tools_coordination", "archivist_share_attach_conflict"),
+    },
+    "checkpoint": {
+        "save": ("tools_checkpoint", "archivist_checkpoint_save"),
+        "list": ("tools_checkpoint", "archivist_checkpoint_list"),
+        "get": ("tools_checkpoint", "archivist_checkpoint_get"),
+        "resume": ("tools_checkpoint", "archivist_checkpoint_resume"),
+        "replay": ("tools_checkpoint", "archivist_checkpoint_replay"),
+        "branch": ("tools_checkpoint", "archivist_checkpoint_branch"),
+        "interrupt": ("tools_checkpoint", "archivist_checkpoint_interrupt"),
+        "approve": ("tools_checkpoint", "archivist_checkpoint_approve"),
+    },
+    "map": {
+        "list": ("tools_memory_product", "archivist_map_list"),
+        "get": ("tools_memory_product", "archivist_map_get"),
+        "snapshot": ("tools_memory_product", "archivist_map_snapshot"),
+        "fork": ("tools_memory_product", "archivist_map_fork"),
+        "export": ("tools_memory_product", "archivist_map_export"),
+        "import": ("tools_memory_product", "archivist_map_import"),
+    },
+    "trajectory": {
+        "log": ("tools_trajectory", "archivist_log_trajectory"),
+        "annotate": ("tools_trajectory", "archivist_annotate"),
+        "rate": ("tools_trajectory", "archivist_rate"),
+        "tips": ("tools_trajectory", "archivist_tips"),
+        "session_end": ("tools_trajectory", "archivist_session_end"),
+        "context_check": ("tools_admin", "archivist_context_check"),
+    },
+}
+
+WORKFLOW_KINDS: tuple[str, ...] = tuple(WORKFLOW_ROUTING.keys())
+
+WORKFLOW_TOOL = Tool(
+    name="memory_workflow",
+    description=(
+        "Multi-agent workflow ops: handoff (send/receive), share (propose/accept/reject/get), "
+        "checkpoint (save/list/get/resume/replay/branch/interrupt/approve), "
+        "map (list/get/snapshot/fork/export/import), trajectory (log/annotate/rate/tips/session_end)."
+    ),
+    inputSchema={
+        "type": "object",
+        "properties": {
+            "kind": {
+                "type": "string",
+                "enum": list(WORKFLOW_KINDS),
+                "description": "Workflow domain.",
+            },
+            "action": {
+                "type": "string",
+                "description": "Action within kind (invalid value returns valid actions).",
+            },
+            "namespace": {"type": "string", "description": "Optional namespace."},
+            "params": {"type": "object", "description": "Action arguments."},
+        },
+        "required": ["kind", "action"],
+    },
+)
+
+
+def _load_workflow_handler(module_name: str, tool_name: str) -> HandlerFn:
+    import importlib
+
+    mod = importlib.import_module(f"archivist.app.handlers.{module_name}")
+    return mod.HANDLERS[tool_name]
+
+
+async def _handle_memory_workflow(arguments: dict[str, Any]) -> list[TextContent]:
+    kind = str(arguments.get("kind") or "").strip().lower()
+    if kind not in WORKFLOW_ROUTING:
+        return error_response(
+            {
+                "error": "invalid_kind",
+                "detail": f"Unsupported memory_workflow kind '{kind}'.",
+                "valid_kinds": list(WORKFLOW_KINDS),
+            }
+        )
+
+    action = str(arguments.get("action") or "").strip().lower()
+    kind_actions = WORKFLOW_ROUTING[kind]
+    if action not in kind_actions:
+        return error_response(
+            {
+                "error": "invalid_action",
+                "detail": f"Unsupported action '{action}' for memory_workflow kind '{kind}'.",
+                "valid_actions": list(kind_actions.keys()),
+            }
+        )
+
+    module_name, target_tool = kind_actions[action]
+    handler = _load_workflow_handler(module_name, target_tool)
+
+    # Forward params + top-level namespace/caller (excluding discriminator keys)
+    extra: dict[str, Any] = {}
+    for k, v in arguments.items():
+        if k not in ("kind", "action", "params") and v is not None:
+            extra[k] = v
+    payload = _merge_params(arguments, extra)
+    return await handler(payload)
+
+
+FLEET_TOOLS: list[Tool] = [*CORE_CONSOLIDATED_TOOLS, WORKFLOW_TOOL]
+FLEET_TOOL_NAMES: frozenset[str] = frozenset(t.name for t in FLEET_TOOLS)
+FLEET_HANDLERS: dict[str, HandlerFn] = {
+    **CORE_CONSOLIDATED_HANDLERS,
+    "memory_workflow": _handle_memory_workflow,
+}
