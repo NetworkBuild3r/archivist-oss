@@ -6,8 +6,9 @@
 #   lint          → Ruff format + lint (S110/S112 enabled)
 #   typecheck     → mypy error-count ratchet (≤ 55 repo-wide, 0 on PR-changed files)
 #   test          → unit + regression (3.12 + 3.13) + AST GR-LAYER-001 guard
-#   integration   → integration + system on SQLite + live pgvector/pgvector:pg17 (0 skipped PG)
-#   coverage-gate → combined coverage ≥ 65% + PR diff-cover ≥ 80% (needs test + integration)
+#   integration   → integration tests on SQLite + live pgvector/pgvector:pg17 (0 skipped PG)
+#   system        → system tests on SQLite in parallel (xdist, no Postgres wait)
+#   coverage-gate → combined coverage ≥ 65% + PR diff-cover ≥ 80% (needs test + integration + system)
 #   conformance   → language-agnostic black-box protocol conformance suite (SPEC-017)
 #   package-smoke → 3-OS (ubuntu/macos/windows) wheel / CLI smoke
 #   chaos         → fault injection / adversarial (PRs to main)
@@ -183,7 +184,7 @@ jobs:
           if [ "$PYTHON_VERSION" = "3.12" ]; then
             COVERAGE_FILE=.coverage.unit python -m pytest \
               -n auto \
-              --cov=src/archivist --cov-branch --cov-report= \
+              --cov=src/archivist --cov-branch --cov-report= --cov-fail-under=0 \
               tests/unit/ tests/regression/ \
               -m "unit or regression" \
               --tb=short \
@@ -365,7 +366,7 @@ jobs:
         run: |
           COVERAGE_FILE=.coverage.system python -m pytest \
             -n auto \
-            --cov=src/archivist --cov-branch --cov-report= \
+            --cov=src/archivist --cov-branch --cov-report= --cov-fail-under=0 \
             tests/system/ \
             -m "system" \
             --tb=short \
