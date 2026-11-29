@@ -20,7 +20,7 @@ logger = logging.getLogger("archivist.migrations")
 
 Dialect = Literal["sqlite", "postgres"]
 
-_MIGRATION_VERSIONS: tuple[str, ...] = ("001_v3_bitemporal",)
+_MIGRATION_VERSIONS: tuple[str, ...] = ("001_v3_bitemporal", "002_zero_trust_auth")
 
 
 def list_migration_versions() -> tuple[str, ...]:
