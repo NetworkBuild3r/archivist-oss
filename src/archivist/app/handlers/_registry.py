@@ -182,9 +182,6 @@ def get_all_tools(profile: str | None = None) -> list[Tool]:
                     existing_names.add(tool.name)
         else:
             tools = [t for t in tools if t.name not in DELEGATION_MUTATION_TOOL_NAMES]
-            if resolved in ("full", "ops", "core", "legacy") and "archivist_access_inspect" not in existing_names:
-                inspect_tool = next(t for t in DELEGATION_TOOLS if t.name == "archivist_access_inspect")
-                tools.append(inspect_tool)
     return tools
 
 

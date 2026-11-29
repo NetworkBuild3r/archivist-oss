@@ -1,4 +1,4 @@
-"""Unit tests for role-gated Head-Agent delegation MCP tools & dynamic list_tools (INIT-028/SPEC-005)."""
+"""Unit tests for collapsed role-gated archivist_access MCP tool (INIT-028/SPEC-005 + INIT-029/SPEC-004)."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import pytest
 
 from archivist.app.handlers._registry import dispatch_tool, get_all_tools
 from archivist.app.handlers.scope_resolver import reset_request_context, set_request_context
-from archivist.app.handlers.tools_auth_delegation import DELEGATION_MUTATION_TOOL_NAMES
+from archivist.app.handlers.tools_auth_delegation import ACCESS_ACTIONS, DELEGATION_TOOL_NAME
 from archivist.security.auth_service import AuthService, set_auth_service
 from archivist.storage.auth_repo import SqliteAuthRepository
 
@@ -26,7 +26,7 @@ async def auth_service(tmp_path: Path) -> AuthService:
         set_auth_service(None)
 
 
-async def test_dynamic_list_tools_and_server_side_role_enforcement(
+async def test_collapsed_archivist_access_adds_only_1_tool_and_enforces_roles(
     auth_service: AuthService,
 ) -> None:
     _, _, owner_raw = await auth_service.bootstrap_owner(principal_id="owner-1")
@@ -44,32 +44,45 @@ async def test_dynamic_list_tools_and_server_side_role_enforcement(
     )
     head_ctx = await auth_service.verify_bearer_token(head_raw)
 
-    # 1. Head agent sees delegation tools in list_tools() even under coding profile
+    # 1. Head agent sees EXACTLY +1 delegation tool (archivist_access) over coding's 5 -> 6 total!
     tok = set_request_context(head_ctx)
     try:
-        head_tools = {t.name for t in get_all_tools("coding")}
-        assert DELEGATION_MUTATION_TOOL_NAMES.issubset(head_tools)
-        assert "archivist_access_inspect" in head_tools
+        head_tools = [t.name for t in get_all_tools("coding")]
+        assert len(head_tools) == 6
+        assert DELEGATION_TOOL_NAME in head_tools
 
-        # Head agent enrolls worker via MCP tool
+        # Invalid action returns self-correcting valid_actions list
+        bad = json.loads((await dispatch_tool("archivist_access", {"action": "nope"}))[0].text)
+        assert bad["error"] == "invalid_action"
+        assert set(bad["valid_actions"]) == set(ACCESS_ACTIONS)
+
+        # Head agent enrolls worker via archivist_access(action="enroll")
         res = await dispatch_tool(
-            "archivist_agent_enroll",
+            "archivist_access",
             {
+                "action": "enroll",
                 "target_principal_id": "worker-x",
                 "role": "worker_agent",
-                "initial_grants": [
-                    {"namespace_pattern": "team-x-docs", "permissions": ["read"], "ttl_days": 7}
-                ],
+                "params": {
+                    "initial_grants": [
+                        {
+                            "namespace_pattern": "team-x-docs",
+                            "permissions": ["read"],
+                            "ttl_days": 7,
+                        }
+                    ]
+                },
             },
         )
         enroll_data = json.loads(res[0].text)
         assert enroll_data["principal_id"] == "worker-x"
         assert enroll_data["enrollment_token"].startswith("arch_en_")
 
-        # Head agent grants another delegatable namespace via MCP tool
+        # Head agent grants another delegatable namespace
         grant_res = await dispatch_tool(
-            "archivist_namespace_grant",
+            "archivist_access",
             {
+                "action": "grant",
                 "target_principal_id": "worker-x",
                 "namespace_pattern": "team-x-notes",
                 "permissions": ["read", "write"],
@@ -80,10 +93,10 @@ async def test_dynamic_list_tools_and_server_side_role_enforcement(
         assert grant_data["delegation_depth"] == 1
         grant_id = grant_data["grant_id"]
 
-        # Head agent inspects subordinate worker via MCP tool (secret-free)
+        # Head agent inspects subordinate worker (secret-free)
         inspect_res = await dispatch_tool(
-            "archivist_access_inspect",
-            {"target_principal_id": "worker-x"},
+            "archivist_access",
+            {"action": "inspect", "target_principal_id": "worker-x"},
         )
         inspect_data = json.loads(inspect_res[0].text)
         assert inspect_data["principal_id"] == "worker-x"
@@ -95,18 +108,17 @@ async def test_dynamic_list_tools_and_server_side_role_enforcement(
     _, _, worker_raw = await auth_service.exchange_enrollment_token(enroll_data["enrollment_token"])
     worker_ctx = await auth_service.verify_bearer_token(worker_raw)
 
-    # 2. Worker agent does NOT see delegation mutation tools in list_tools()
+    # 2. Worker agent does NOT see archivist_access in list_tools()
     tok = set_request_context(worker_ctx)
     try:
-        worker_tools_coding = {t.name for t in get_all_tools("coding")}
-        worker_tools_full = {t.name for t in get_all_tools("full")}
-        assert DELEGATION_MUTATION_TOOL_NAMES.isdisjoint(worker_tools_coding)
-        assert DELEGATION_MUTATION_TOOL_NAMES.isdisjoint(worker_tools_full)
+        assert DELEGATION_TOOL_NAME not in {t.name for t in get_all_tools("coding")}
+        assert DELEGATION_TOOL_NAME not in {t.name for t in get_all_tools("full")}
 
-        # Direct dispatch attempt by worker fails closed server-side
+        # Direct mutating dispatch attempt by worker fails closed server-side
         denied = await dispatch_tool(
-            "archivist_namespace_grant",
+            "archivist_access",
             {
+                "action": "grant",
                 "target_principal_id": "worker-x",
                 "namespace_pattern": "team-x-docs",
                 "permissions": ["write"],
@@ -129,24 +141,33 @@ async def test_dynamic_list_tools_and_server_side_role_enforcement(
         ns_from_tool = {entry["namespace"] for entry in ns_payload["accessible_namespaces"]}
         assert {"team-x-docs", "team-x-notes"}.issubset(ns_from_tool)
 
-        # Test archivist_access_inspect on self
-        self_inspect = await dispatch_tool("archivist_access_inspect", {})
+        # Self-inspect succeeds; inspecting another principal is forbidden
+        self_inspect = await dispatch_tool("archivist_access", {"action": "inspect"})
         self_data = json.loads(self_inspect[0].text)
         assert self_data["principal_id"] == "worker-x"
-        ns_names = {entry["namespace"] for entry in self_data["accessible_namespaces"]}
-        assert {"team-x-docs", "team-x-notes"}.issubset(ns_names)
+        other_inspect = await dispatch_tool(
+            "archivist_access", {"action": "inspect", "target_principal_id": "head-1"}
+        )
+        assert json.loads(other_inspect[0].text)["error"] == "inspect_forbidden"
     finally:
         reset_request_context(tok)
 
-    # 3. Head agent revokes grant and cascades worker revocation via MCP tools
+    # 3. Head agent revokes grant and cascades worker revocation
     tok = set_request_context(head_ctx)
     try:
-        rev_g = await dispatch_tool("archivist_namespace_revoke", {"grant_id": grant_id})
+        rev_g = await dispatch_tool(
+            "archivist_access", {"action": "revoke_grant", "grant_id": grant_id}
+        )
         assert json.loads(rev_g[0].text)["revoked"] is True
 
         rev_a = await dispatch_tool(
-            "archivist_agent_revoke",
-            {"target_principal_id": "worker-x", "cascade": True, "reason": "done"},
+            "archivist_access",
+            {
+                "action": "revoke_agent",
+                "target_principal_id": "worker-x",
+                "cascade": True,
+                "reason": "done",
+            },
         )
         rev_data = json.loads(rev_a[0].text)
         assert "worker-x" in rev_data["revoked_principals"]

@@ -164,7 +164,7 @@ async def test_single_url_hybrid_gateway_coexistence_and_adversarial_matrix(
             assert human_data["principal_id"] == "brian@ibhacked.us"
             assert human_data["role"] == "owner"
             assert human_data["trust_tier"] == TrustTier.T0_HUMAN.value
-            assert "archivist_agent_enroll" in human_data["tools"]
+            assert "archivist_access" in human_data["tools"]
 
             # --- B. External LongMemEval service token on SAME /mcp URL ---
             mode, lme_headers = route_gateway_request_headers(
@@ -215,18 +215,21 @@ async def test_single_url_hybrid_gateway_coexistence_and_adversarial_matrix(
                 headers=head_headers,
                 json={
                     "op": "call_tool",
-                    "name": "archivist_agent_enroll",
+                    "name": "archivist_access",
                     "arguments": {
+                        "action": "enroll",
                         "target_principal_id": "worker-sub-1",
                         "role": "worker_agent",
                         "allow_external": True,
-                        "initial_grants": [
-                            {
-                                "namespace_pattern": "proj-alpha-docs",
-                                "permissions": ["read", "write"],
-                                "ttl_days": 7,
-                            }
-                        ],
+                        "params": {
+                            "initial_grants": [
+                                {
+                                    "namespace_pattern": "proj-alpha-docs",
+                                    "permissions": ["read", "write"],
+                                    "ttl_days": 7,
+                                }
+                            ],
+                        },
                     },
                 },
             )
@@ -239,8 +242,9 @@ async def test_single_url_hybrid_gateway_coexistence_and_adversarial_matrix(
                 headers=head_headers,
                 json={
                     "op": "call_tool",
-                    "name": "archivist_namespace_grant",
+                    "name": "archivist_access",
                     "arguments": {
+                        "action": "grant",
                         "target_principal_id": "worker-sub-1",
                         "namespace_pattern": "owner-vault",
                         "permissions": ["read"],
@@ -270,8 +274,8 @@ async def test_single_url_hybrid_gateway_coexistence_and_adversarial_matrix(
                 headers=worker_headers,
                 json={
                     "op": "call_tool",
-                    "name": "archivist_access_inspect",
-                    "arguments": {"agent_id": "brian@ibhacked.us"},
+                    "name": "archivist_access",
+                    "arguments": {"action": "inspect", "agent_id": "brian@ibhacked.us"},
                 },
             )
             assert r.status_code == 200
@@ -283,8 +287,9 @@ async def test_single_url_hybrid_gateway_coexistence_and_adversarial_matrix(
                 headers=worker_headers,
                 json={
                     "op": "call_tool",
-                    "name": "archivist_namespace_grant",
+                    "name": "archivist_access",
                     "arguments": {
+                        "action": "grant",
                         "target_principal_id": "worker-sub-1",
                         "namespace_pattern": "proj-alpha-docs",
                         "permissions": ["read"],
