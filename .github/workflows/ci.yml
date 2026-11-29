@@ -6,9 +6,10 @@
 #   lint          → Ruff format + lint (S110/S112 enabled)
 #   typecheck     → mypy error-count ratchet (≤ 55 repo-wide, 0 on PR-changed files)
 #   test          → unit + regression (3.12 + 3.13) + AST GR-LAYER-001 guard
-#   integration   → integration tests on SQLite + live pgvector/pgvector:pg17 (0 skipped PG)
-#   system        → system tests on SQLite in parallel (xdist, no Postgres wait)
-#   coverage-gate → combined coverage ≥ 65% + PR diff-cover ≥ 80% (needs test + integration + system)
+#   integration-sqlite   → SQLite integration tests in parallel (xdist, no Postgres wait)
+#   integration-postgres → live pgvector/pgvector:pg17 storage tests (0 skipped PG)
+#   system               → system tests on SQLite in parallel (xdist, no Postgres wait)
+#   coverage-gate        → combined coverage ≥ 65% + PR diff-cover ≥ 80%
 #   conformance   → language-agnostic black-box protocol conformance suite (SPEC-017)
 #   package-smoke → 3-OS (ubuntu/macos/windows) wheel / CLI smoke
 #   chaos         → fault injection / adversarial (PRs to main)
@@ -21,7 +22,7 @@ name: CI
 
 on:
   push:
-    branches: [main, master, "feature/**", "fix/**"]
+    branches: [main, master]
   pull_request:
     branches: [main, master]
 
@@ -221,9 +222,67 @@ jobs:
           include-hidden-files: true
           retention-days: 7
 
-# ─── Integration Tests (SQLite + Live pgvector/pgvector:pg17) ────────────────
-  integration:
-    name: Integration Tests (SQLite + pgvector:pg17)
+# ─── Integration Tests (SQLite, parallelized via xdist — no Postgres wait) ───
+  integration-sqlite:
+    name: Integration Tests (SQLite, xdist)
+    runs-on: ubuntu-24.04
+    if: |
+      github.event_name == 'push' ||
+      (github.event_name == 'pull_request' &&
+        (github.base_ref == 'main' || github.base_ref == 'master'))
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: |
+          uv pip install --system -r requirements.txt -r requirements-test.txt pytest-timeout "coverage[toml]" pytest-cov pytest-xdist
+
+      - name: Run SQLite integration tests in parallel
+        run: |
+          COVERAGE_FILE=.coverage.integration-sqlite python -m pytest \
+            -n auto \
+            --cov=src/archivist --cov-branch --cov-report= --cov-fail-under=0 \
+            tests/integration/ \
+            --ignore=tests/integration/storage/test_postgres_backend.py \
+            --ignore=tests/integration/storage/test_dual_backend.py \
+            --ignore=tests/integration/storage/test_checkpoints.py \
+            -m "integration or storage" \
+            --tb=short \
+            --timeout=120 \
+            --junitxml=test-results-integration-sqlite.xml \
+            -q
+        env:
+          SQLITE_PATH: "/tmp/archivist-test.db"
+          QDRANT_URL: ""
+
+      - name: Upload SQLite integration test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-integration-sqlite
+          path: test-results-integration-sqlite.xml
+          retention-days: 14
+
+      - name: Upload SQLite integration coverage data
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-data-integration-sqlite
+          path: .coverage.integration-sqlite
+          include-hidden-files: true
+          retention-days: 7
+
+# ─── Integration Tests (Live pgvector/pgvector:pg17, 0 skipped PG) ───────────
+  integration-postgres:
+    name: Integration Tests (pgvector:pg17)
     runs-on: ubuntu-24.04
     if: |
       github.event_name == 'push' ||
@@ -284,57 +343,54 @@ jobs:
           asyncio.run(verify())
           PY
 
-      - name: Run integration tests (SQLite + live Postgres) & verify 0 skipped PG tests
+      - name: Run PostgreSQL integration/storage tests & verify 0 skipped (INIT-025/SPEC-011)
         run: |
-          COVERAGE_FILE=.coverage.integration python -m coverage run --branch -m pytest \
-            tests/integration/ \
+          COVERAGE_FILE=.coverage.integration-postgres python -m coverage run --branch -m pytest \
+            tests/integration/storage/test_postgres_backend.py \
+            tests/integration/storage/test_dual_backend.py \
+            tests/integration/storage/test_checkpoints.py \
             tests/unit/storage/test_provenance_schema.py \
-            -m "integration or storage" \
             --tb=short \
             --timeout=120 \
-            --junitxml=test-results-integration.xml \
+            --junitxml=test-results-postgres.xml \
             -q
 
           python - <<'PY'
           import xml.etree.ElementTree as ET
 
-          tree = ET.parse("test-results-integration.xml")
-          pg_files = (
-              "test_postgres_backend",
-              "test_dual_backend",
-              "test_checkpoints",
-              "test_provenance_schema",
+          tree = ET.parse("test-results-postgres.xml")
+          suites = tree.findall(".//testsuite")
+          total = sum(int(s.attrib.get("tests", 0)) for s in suites)
+          skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
+          failures = sum(int(s.attrib.get("failures", 0)) for s in suites)
+          errors = sum(int(s.attrib.get("errors", 0)) for s in suites)
+          print(
+              f"Postgres suite summary: tests={total} skipped={skipped} "
+              f"failures={failures} errors={errors}"
           )
-          cases = [
-              tc for tc in tree.findall(".//testcase")
-              if any(f in (tc.attrib.get("classname") or "") for f in pg_files)
-          ]
-          skipped = [tc for tc in cases if tc.find("skipped") is not None]
-          failed = [tc for tc in cases if tc.find("failure") is not None or tc.find("error") is not None]
-          print(f"Postgres suite summary: tests={len(cases)} skipped={len(skipped)} failed={len(failed)}")
-          assert len(cases) > 0, "Expected Postgres tests to execute"
-          assert len(skipped) == 0, f"SPEC-011 violation: {len(skipped)} Postgres tests were skipped"
-          assert len(failed) == 0, "Postgres suite had failures/errors"
+          assert total > 0, "Expected Postgres tests to execute"
+          assert skipped == 0, f"SPEC-011 violation: {skipped} Postgres tests were skipped"
+          assert failures == 0 and errors == 0, "Postgres suite had failures/errors"
           PY
         env:
-          SQLITE_PATH: "/tmp/archivist-test.db"
+          SQLITE_PATH: "/tmp/archivist-pg-test.db"
           QDRANT_URL: ""
           POSTGRES_TEST_DSN: "postgresql://archivist:archivist_ci_password@127.0.0.1:5432/archivist_test"
           ARCHIVIST_TEST_DATABASE_URL: "postgresql://archivist:archivist_ci_password@127.0.0.1:5432/archivist_test"
 
-      - name: Upload integration test results
+      - name: Upload Postgres integration test results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: test-results-integration
-          path: test-results-integration.xml
+          name: test-results-postgres
+          path: test-results-postgres.xml
           retention-days: 14
 
-      - name: Upload integration coverage data
+      - name: Upload Postgres integration coverage data
         uses: actions/upload-artifact@v4
         with:
-          name: coverage-data-integration
-          path: .coverage.integration
+          name: coverage-data-integration-postgres
+          path: .coverage.integration-postgres
           include-hidden-files: true
           retention-days: 7
 
@@ -397,7 +453,7 @@ jobs:
   coverage-gate:
     name: Coverage Gate (≥ 65% combined, ≥ 80% PR diff-cover)
     runs-on: ubuntu-24.04
-    needs: [test, integration, system]
+    needs: [test, integration-sqlite, integration-postgres, system]
     if: |
       github.event_name == 'push' ||
       (github.event_name == 'pull_request' &&
@@ -426,10 +482,16 @@ jobs:
           name: coverage-data-unit
           path: .
 
-      - name: Download integration coverage data
+      - name: Download SQLite integration coverage data
         uses: actions/download-artifact@v4
         with:
-          name: coverage-data-integration
+          name: coverage-data-integration-sqlite
+          path: .
+
+      - name: Download Postgres integration coverage data
+        uses: actions/download-artifact@v4
+        with:
+          name: coverage-data-integration-postgres
           path: .
 
       - name: Download system coverage data
@@ -441,7 +503,7 @@ jobs:
       - name: Combine coverage and enforce ≥ 65% floor
         run: |
           set -euo pipefail
-          coverage combine .coverage.unit .coverage.integration .coverage.system
+          coverage combine .coverage.unit .coverage.integration-sqlite .coverage.integration-postgres .coverage.system
           # Emit XML with --fail-under=0 so the per-file report always prints before failing.
           coverage xml -o coverage.xml --fail-under=0
           coverage report --fail-under=65 --precision=1 --skip-empty
