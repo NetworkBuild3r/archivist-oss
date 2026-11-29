@@ -246,7 +246,7 @@ jobs:
         run: |
           uv pip install --system -r requirements.txt -r requirements-test.txt pytest-timeout "coverage[toml]" pytest-cov pytest-xdist
 
-      - name: Run SQLite integration tests in parallel
+      - name: Run SQLite integration tests in parallel (+ timing-sensitive tests isolated)
         run: |
           COVERAGE_FILE=.coverage.integration-sqlite python -m pytest \
             -n auto \
@@ -255,10 +255,22 @@ jobs:
             --ignore=tests/integration/storage/test_postgres_backend.py \
             --ignore=tests/integration/storage/test_dual_backend.py \
             --ignore=tests/integration/storage/test_checkpoints.py \
+            --ignore=tests/integration/mcp/test_stdio_daemon.py \
+            --ignore=tests/integration/app/test_asgi_live_loop.py \
             -m "integration or storage" \
             --tb=short \
             --timeout=120 \
             --junitxml=test-results-integration-sqlite.xml \
+            -q
+
+          # Run latency/stall-sensitive tests without xdist CPU contention
+          COVERAGE_FILE=.coverage.integration-sqlite python -m pytest \
+            --cov=src/archivist --cov-branch --cov-append --cov-report= --cov-fail-under=0 \
+            tests/integration/mcp/test_stdio_daemon.py \
+            tests/integration/app/test_asgi_live_loop.py \
+            --tb=short \
+            --timeout=120 \
+            --junitxml=test-results-integration-timing.xml \
             -q
         env:
           SQLITE_PATH: "/tmp/archivist-test.db"
@@ -269,7 +281,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: test-results-integration-sqlite
-          path: test-results-integration-sqlite.xml
+          path: |
+            test-results-integration-sqlite.xml
+            test-results-integration-timing.xml
           retention-days: 14
 
       - name: Upload SQLite integration coverage data
