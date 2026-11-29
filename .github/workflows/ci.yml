@@ -6,8 +6,10 @@
 #   lint          → Ruff format + lint (S110/S112 enabled)
 #   typecheck     → mypy error-count ratchet (≤ 55 repo-wide, 0 on PR-changed files)
 #   test          → unit + regression (3.12 + 3.13) + AST GR-LAYER-001 guard
-#   integration   → integration + system on SQLite + live pgvector/pgvector:pg17 (0 skipped PG)
-#   coverage-gate → combined coverage ≥ 65% + PR diff-cover ≥ 80% (needs test + integration)
+#   integration-sqlite   → SQLite integration tests in parallel (xdist, no Postgres wait)
+#   integration-postgres → live pgvector/pgvector:pg17 storage tests (0 skipped PG)
+#   system               → system tests on SQLite in parallel (xdist, no Postgres wait)
+#   coverage-gate        → combined coverage ≥ 65% + PR diff-cover ≥ 80%
 #   conformance   → language-agnostic black-box protocol conformance suite (SPEC-017)
 #   package-smoke → 3-OS (ubuntu/macos/windows) wheel / CLI smoke
 #   chaos         → fault injection / adversarial (PRs to main)
@@ -20,7 +22,7 @@ name: CI
 
 on:
   push:
-    branches: [main, master, "feature/**", "fix/**"]
+    branches: [main, master]
   pull_request:
     branches: [main, master]
 
@@ -82,14 +84,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
 
       - name: Install deps
         run: |
-          pip install --upgrade pip
           # Pin mypy to match local baseline (INIT-002/SPEC-005). Unpinned installs
           # pulled 2.3.0 and broke the ratchet with version skew vs developers on 1.19.1.
-          pip install -r requirements.txt "mypy==1.19.1" types-PyYAML types-tqdm
+          uv pip install --system -r requirements.txt "mypy==1.19.1" types-PyYAML types-tqdm
 
       - name: mypy — ratchet gate + zero-error PR-changed files gate
         # Only real type errors count — import-not-found / import-untyped are
@@ -164,13 +168,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-          cache: pip
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
 
       - name: Install dependencies
         run: |
-          pip install --upgrade pip
-          pip install -r requirements.txt -r requirements-test.txt
-          pip install "coverage[toml]"
+          uv pip install --system -r requirements.txt -r requirements-test.txt "coverage[toml]" pytest-cov pytest-xdist
 
       - name: Run unit + regression tests (with coverage collection on 3.12)
         # unit: pure logic — no I/O, no SQLite, no Qdrant — fastest feedback loop
@@ -178,7 +183,9 @@ jobs:
         # Combined coverage ≥ 65% and PR diff-cover ≥ 80% are enforced by `coverage-gate`.
         run: |
           if [ "$PYTHON_VERSION" = "3.12" ]; then
-            COVERAGE_FILE=.coverage.unit python -m coverage run --branch -m pytest \
+            COVERAGE_FILE=.coverage.unit python -m pytest \
+              -n auto \
+              --cov=src/archivist --cov-branch --cov-report= --cov-fail-under=0 \
               tests/unit/ tests/regression/ \
               -m "unit or regression" \
               --tb=short \
@@ -186,6 +193,7 @@ jobs:
               -q
           else
             python -m pytest \
+              -n auto \
               tests/unit/ tests/regression/ \
               -m "unit or regression" \
               --tb=short \
@@ -214,9 +222,81 @@ jobs:
           include-hidden-files: true
           retention-days: 7
 
-# ─── Integration + System Tests (SQLite + Live pgvector/pgvector:pg17) ───────
-  integration:
-    name: Integration & System Tests (SQLite + pgvector:pg17)
+# ─── Integration Tests (SQLite, parallelized via xdist — no Postgres wait) ───
+  integration-sqlite:
+    name: Integration Tests (SQLite, xdist)
+    runs-on: ubuntu-24.04
+    if: |
+      github.event_name == 'push' ||
+      (github.event_name == 'pull_request' &&
+        (github.base_ref == 'main' || github.base_ref == 'master'))
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: |
+          uv pip install --system -r requirements.txt -r requirements-test.txt pytest-timeout "coverage[toml]" pytest-cov pytest-xdist
+
+      - name: Run SQLite integration tests in parallel (+ timing-sensitive tests isolated)
+        run: |
+          COVERAGE_FILE=.coverage.integration-sqlite python -m pytest \
+            -n auto \
+            --cov=src/archivist --cov-branch --cov-report= --cov-fail-under=0 \
+            tests/integration/ \
+            --ignore=tests/integration/storage/test_postgres_backend.py \
+            --ignore=tests/integration/storage/test_dual_backend.py \
+            --ignore=tests/integration/storage/test_checkpoints.py \
+            --ignore=tests/integration/mcp/test_stdio_daemon.py \
+            --ignore=tests/integration/app/test_asgi_live_loop.py \
+            -m "integration or storage" \
+            --tb=short \
+            --timeout=120 \
+            --junitxml=test-results-integration-sqlite.xml \
+            -q
+
+          # Run latency/stall-sensitive tests without xdist CPU contention
+          COVERAGE_FILE=.coverage.integration-sqlite python -m pytest \
+            --cov=src/archivist --cov-branch --cov-append --cov-report= --cov-fail-under=0 \
+            tests/integration/mcp/test_stdio_daemon.py \
+            tests/integration/app/test_asgi_live_loop.py \
+            --tb=short \
+            --timeout=120 \
+            --junitxml=test-results-integration-timing.xml \
+            -q
+        env:
+          SQLITE_PATH: "/tmp/archivist-test.db"
+          QDRANT_URL: ""
+
+      - name: Upload SQLite integration test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-integration-sqlite
+          path: |
+            test-results-integration-sqlite.xml
+            test-results-integration-timing.xml
+          retention-days: 14
+
+      - name: Upload SQLite integration coverage data
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-data-integration-sqlite
+          path: .coverage.integration-sqlite
+          include-hidden-files: true
+          retention-days: 7
+
+# ─── Integration Tests (Live pgvector/pgvector:pg17, 0 skipped PG) ───────────
+  integration-postgres:
+    name: Integration Tests (pgvector:pg17)
     runs-on: ubuntu-24.04
     if: |
       github.event_name == 'push' ||
@@ -234,9 +314,9 @@ jobs:
           - 5432:5432
         options: >-
           --health-cmd="pg_isready -U archivist -d archivist_test"
-          --health-interval=5s
+          --health-interval=2s
           --health-timeout=5s
-          --health-retries=10
+          --health-retries=15
 
     steps:
       - uses: actions/checkout@v4
@@ -244,12 +324,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
 
       - name: Install dependencies
         run: |
-          pip install --upgrade pip
-          pip install -r requirements.txt -r requirements-test.txt pytest-timeout "coverage[toml]"
+          uv pip install --system -r requirements.txt -r requirements-test.txt pytest-timeout "coverage[toml]"
 
       - name: Verify live pgvector/pgvector:pg17 service
         env:
@@ -275,24 +357,9 @@ jobs:
           asyncio.run(verify())
           PY
 
-      - name: Run integration + system tests (SQLite + live Postgres)
+      - name: Run PostgreSQL integration/storage tests & verify 0 skipped (INIT-025/SPEC-011)
         run: |
-          COVERAGE_FILE=.coverage.integration python -m coverage run --branch -m pytest \
-            tests/integration/ tests/system/ \
-            -m "integration or system" \
-            --tb=short \
-            --timeout=120 \
-            --junitxml=test-results-integration.xml \
-            -q
-        env:
-          SQLITE_PATH: "/tmp/archivist-test.db"
-          QDRANT_URL: ""
-          POSTGRES_TEST_DSN: "postgresql://archivist:archivist_ci_password@127.0.0.1:5432/archivist_test"
-          ARCHIVIST_TEST_DATABASE_URL: "postgresql://archivist:archivist_ci_password@127.0.0.1:5432/archivist_test"
-
-      - name: Verify 0 skipped PostgreSQL integration/storage tests (INIT-025/SPEC-011)
-        run: |
-          COVERAGE_FILE=.coverage.integration python -m coverage run -a --branch -m pytest \
+          COVERAGE_FILE=.coverage.integration-postgres python -m coverage run --branch -m pytest \
             tests/integration/storage/test_postgres_backend.py \
             tests/integration/storage/test_dual_backend.py \
             tests/integration/storage/test_checkpoints.py \
@@ -300,15 +367,13 @@ jobs:
             --tb=short \
             --timeout=120 \
             --junitxml=test-results-postgres.xml \
-            -v
+            -q
 
           python - <<'PY'
           import xml.etree.ElementTree as ET
 
           tree = ET.parse("test-results-postgres.xml")
           suites = tree.findall(".//testsuite")
-          if not suites and tree.getroot().tag == "testsuite":
-              suites = [tree.getroot()]
           total = sum(int(s.attrib.get("tests", 0)) for s in suites)
           skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
           failures = sum(int(s.attrib.get("failures", 0)) for s in suites)
@@ -322,26 +387,79 @@ jobs:
           assert failures == 0 and errors == 0, "Postgres suite had failures/errors"
           PY
         env:
-          SQLITE_PATH: "/tmp/archivist-pg-verify.db"
+          SQLITE_PATH: "/tmp/archivist-pg-test.db"
           QDRANT_URL: ""
           POSTGRES_TEST_DSN: "postgresql://archivist:archivist_ci_password@127.0.0.1:5432/archivist_test"
           ARCHIVIST_TEST_DATABASE_URL: "postgresql://archivist:archivist_ci_password@127.0.0.1:5432/archivist_test"
 
-      - name: Upload integration test results
+      - name: Upload Postgres integration test results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: test-results-integration
-          path: |
-            test-results-integration.xml
-            test-results-postgres.xml
+          name: test-results-postgres
+          path: test-results-postgres.xml
           retention-days: 14
 
-      - name: Upload integration coverage data
+      - name: Upload Postgres integration coverage data
         uses: actions/upload-artifact@v4
         with:
-          name: coverage-data-integration
-          path: .coverage.integration
+          name: coverage-data-integration-postgres
+          path: .coverage.integration-postgres
+          include-hidden-files: true
+          retention-days: 7
+
+# ─── System Tests (parallelized SQLite, no Postgres container wait) ──────────
+  system:
+    name: System Tests (SQLite, xdist)
+    runs-on: ubuntu-24.04
+    if: |
+      github.event_name == 'push' ||
+      (github.event_name == 'pull_request' &&
+        (github.base_ref == 'main' || github.base_ref == 'master'))
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: |
+          uv pip install --system -r requirements.txt -r requirements-test.txt pytest-timeout "coverage[toml]" pytest-cov pytest-xdist
+
+      - name: Run system tests in parallel
+        run: |
+          COVERAGE_FILE=.coverage.system python -m pytest \
+            -n auto \
+            --cov=src/archivist --cov-branch --cov-report= --cov-fail-under=0 \
+            tests/system/ \
+            -m "system" \
+            --tb=short \
+            --timeout=120 \
+            --junitxml=test-results-system.xml \
+            -q
+        env:
+          SQLITE_PATH: "/tmp/archivist-system-test.db"
+          QDRANT_URL: ""
+
+      - name: Upload system test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-system
+          path: test-results-system.xml
+          retention-days: 14
+
+      - name: Upload system coverage data
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-data-system
+          path: .coverage.system
           include-hidden-files: true
           retention-days: 7
 
@@ -349,7 +467,7 @@ jobs:
   coverage-gate:
     name: Coverage Gate (≥ 65% combined, ≥ 80% PR diff-cover)
     runs-on: ubuntu-24.04
-    needs: [test, integration]
+    needs: [test, integration-sqlite, integration-postgres, system]
     if: |
       github.event_name == 'push' ||
       (github.event_name == 'pull_request' &&
@@ -363,12 +481,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
 
       - name: Install coverage + diff-cover
         run: |
-          pip install --upgrade pip
-          pip install "coverage[toml]" diff-cover
+          uv pip install --system "coverage[toml]" diff-cover
 
       - name: Download unit coverage data
         uses: actions/download-artifact@v4
@@ -376,16 +496,28 @@ jobs:
           name: coverage-data-unit
           path: .
 
-      - name: Download integration coverage data
+      - name: Download SQLite integration coverage data
         uses: actions/download-artifact@v4
         with:
-          name: coverage-data-integration
+          name: coverage-data-integration-sqlite
+          path: .
+
+      - name: Download Postgres integration coverage data
+        uses: actions/download-artifact@v4
+        with:
+          name: coverage-data-integration-postgres
+          path: .
+
+      - name: Download system coverage data
+        uses: actions/download-artifact@v4
+        with:
+          name: coverage-data-system
           path: .
 
       - name: Combine coverage and enforce ≥ 65% floor
         run: |
           set -euo pipefail
-          coverage combine .coverage.unit .coverage.integration
+          coverage combine .coverage.unit .coverage.integration-sqlite .coverage.integration-postgres .coverage.system
           # Emit XML with --fail-under=0 so the per-file report always prints before failing.
           coverage xml -o coverage.xml --fail-under=0
           coverage report --fail-under=65 --precision=1 --skip-empty
@@ -427,13 +559,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
 
       - name: Install dependencies + editable package
         run: |
-          pip install --upgrade pip
-          pip install -r requirements.txt -r requirements-test.txt pytest-timeout
-          pip install --no-deps -e .
+          uv pip install --system -r requirements.txt -r requirements-test.txt pytest-timeout
+          uv pip install --system --no-deps -e .
 
       - name: Run language-agnostic black-box conformance suite
         run: |
@@ -491,7 +625,7 @@ jobs:
 
           if has_build_system:
               print("Detected PEP 621 [build-system]/[project] — running full wheel smoke", flush=True)
-              run([sys.executable, "-m", "pip", "install", "--upgrade", "pip", "build"])
+              run([sys.executable, "-m", "pip", "install", "build"])
               with tempfile.TemporaryDirectory() as tmp:
                   tmp_path = pathlib.Path(tmp)
                   dist_dir = tmp_path / "dist"
@@ -502,7 +636,6 @@ jobs:
                   venv.create(venv_dir, with_pip=True)
                   scripts_dir = venv_dir / ("Scripts" if os.name == "nt" else "bin")
                   vpy = scripts_dir / ("python.exe" if os.name == "nt" else "python")
-                  run([str(vpy), "-m", "pip", "install", "--upgrade", "pip"])
                   run([str(vpy), "-m", "pip", "install", str(wheels[0])])
                   # Execute outside repo root so imports MUST come from the installed wheel.
                   wheel_env = dict(os.environ)
@@ -580,12 +713,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
 
       - name: Install dependencies
         run: |
-          pip install --upgrade pip
-          pip install -r requirements.txt -r requirements-test.txt pytest-timeout
+          uv pip install --system -r requirements.txt -r requirements-test.txt pytest-timeout
 
       - name: Run chaos tests
         # Fault injection, concurrent writers, write-lock contracts, crash recovery.
@@ -625,12 +760,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
 
       - name: Install dependencies
         run: |
-          pip install --upgrade pip
-          pip install -r requirements.txt -r requirements-test.txt pytest-timeout
+          uv pip install --system -r requirements.txt -r requirements-test.txt pytest-timeout
 
       - name: Run performance regression tests with >50ms event-loop stall watchdog
         # Timing gates: transaction open/close <50ms, outbox drain 50 events <2000ms,
@@ -670,25 +807,24 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install security scanners
+        run: uv pip install --system pip-audit "bandit[toml]"
 
       - name: Dependency CVE scan (pip-audit)
-        # Scans requirements.txt against OSV/PyPI advisory DB.
-        # Catches known CVEs before the image is built (complements Trivy).
+        # Scans requirements.txt against OSV/PyPI advisory DB once (saves JSON + enforces exit code).
         run: |
-          pip install pip-audit
           pip-audit -r requirements.txt -r requirements-test.txt \
-            --output pip-audit-results.json --format json || true
-          pip-audit -r requirements.txt -r requirements-test.txt
-
-      - name: Install Bandit
-        run: pip install bandit[toml]
+            --output pip-audit-results.json --format json
 
       - name: Bandit SAST scan
         run: |
           bandit -r src/ -ll -c pyproject.toml \
-            -f json -o bandit-results.json || true
-          bandit -r src/ -ll -c pyproject.toml
+            -f json -o bandit-results.json
 
       - name: Trivy filesystem scan
         uses: aquasecurity/trivy-action@v0.36.0
