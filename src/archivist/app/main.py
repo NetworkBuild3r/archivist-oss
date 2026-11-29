@@ -24,10 +24,13 @@ from watchfiles import Change, awatch
 import archivist.core.health as health
 from archivist import __version__
 from archivist.app.admin_observability import handle_audit, handle_lineage
+from archivist.app.auth_routes import AUTH_ROUTES
+from archivist.app.handlers.scope_resolver import reset_request_context, set_request_context
 from archivist.app.mcp_server import server
 from archivist.core.config import (
     ARCHIVIST_ADMIN_API_KEY,
     ARCHIVIST_API_KEY,
+    ARCHIVIST_AUTH_MODE,
     ARCHIVIST_HOST,
     ARCHIVIST_INVALIDATION_EXPORT_PATH,
     CURATOR_QUEUE_DRAIN_INTERVAL,
@@ -542,6 +545,12 @@ class ArchivistAuthMiddleware(BaseHTTPMiddleware):
         return norm == "/debug/config" or norm == "/admin" or norm.startswith("/admin/")
 
     @staticmethod
+    def _extract_token(auth: str, xkey: str) -> str:
+        if auth.lower().startswith("bearer "):
+            return auth[7:].strip()
+        return xkey.strip()
+
+    @staticmethod
     def _matches_key(auth: str, xkey: str, expected: str) -> bool:
         if not expected:
             return False
@@ -553,51 +562,162 @@ class ArchivistAuthMiddleware(BaseHTTPMiddleware):
             xkey.encode(), expected_bytes
         )
 
+    def _warn_openclaw_placeholder(self, request) -> None:
+        logger.warning(
+            "auth.uninterpolated_placeholder: client sent literal "
+            "'Bearer ${ARCHIVIST_API_KEY}' instead of the resolved key — "
+            "request rejected; fix client env-var interpolation or switch to "
+            "X-API-Key header",
+            extra={"client": str(getattr(request.client, "host", "unknown"))},
+        )
+
+    async def _dispatch_with_context(self, request, call_next, ctx):
+        request.state.request_context = ctx
+        token = set_request_context(ctx)
+        try:
+            return await call_next(request)
+        finally:
+            reset_request_context(token)
+
     async def dispatch(self, request, call_next):
         path = request.url.path
         if path == "/health":
             return await call_next(request)
         if METRICS_AUTH_EXEMPT and path == "/metrics":
             return await call_next(request)
+        # Single-use enrollment token exchange authenticates via arch_en_ token inside route.
+        if path.rstrip("/") == "/auth/enroll":
+            return await call_next(request)
 
+        from archivist.security.auth_service import (
+            AuthError,
+            get_auth_service,
+            is_archivist_token,
+            redact_archivist_tokens,
+        )
+        from archivist.security.trust_tiers import RequestContext
+
+        auth_mode = (ARCHIVIST_AUTH_MODE or "legacy").strip().lower()
         auth = request.headers.get("authorization", "")
         xkey = request.headers.get("x-api-key", "")
+        raw_token = self._extract_token(auth, xkey)
+        ingress = (
+            "external"
+            if request.headers.get("x-archivist-ingress", "").strip().lower() == "external"
+            else "internal"
+        )
+        is_admin = self._is_admin_path(path)
 
+        # 1. Per-principal Archivist bearer token (arch_ag_ / arch_ad_) — valid in all modes.
+        if is_archivist_token(raw_token):
+            service = get_auth_service()
+            try:
+                ctx = await service.verify_bearer_token(
+                    raw_token,
+                    ingress=ingress,
+                    source_client=str(getattr(request.client, "host", "http")),
+                )
+            except AuthError as exc:
+                return JSONResponse(
+                    {
+                        "error": exc.code,
+                        "detail": redact_archivist_tokens(exc.message),
+                    },
+                    status_code=exc.http_status,
+                )
+            if is_admin and not ctx.is_owner:
+                return JSONResponse(
+                    {"error": "forbidden", "detail": "owner role required"},
+                    status_code=403,
+                )
+            return await self._dispatch_with_context(request, call_next, ctx)
+
+        # 2. HMAC-SHA256 signed gateway human assertion (T0_HUMAN) — valid in all modes.
+        gw_subject = request.headers.get("x-archivist-human-subject", "").strip()
+        gw_ts = request.headers.get("x-archivist-human-timestamp", "").strip()
+        gw_sig = request.headers.get("x-archivist-human-sig", "").strip()
+        if gw_subject or gw_ts or gw_sig:
+            service = get_auth_service()
+            try:
+                ctx = await service.verify_gateway_human_assertion(
+                    subject=gw_subject,
+                    timestamp=gw_ts,
+                    signature=gw_sig,
+                    source_client="oauth-gateway",
+                )
+            except AuthError as exc:
+                return JSONResponse(
+                    {
+                        "error": exc.code,
+                        "detail": redact_archivist_tokens(exc.message),
+                    },
+                    status_code=exc.http_status,
+                )
+            if is_admin and not ctx.is_owner:
+                return JSONResponse(
+                    {"error": "forbidden", "detail": "owner role required"},
+                    status_code=403,
+                )
+            return await self._dispatch_with_context(request, call_next, ctx)
+
+        # 3. Strict mode rejects all legacy shared API keys & unauthenticated requests.
+        if auth_mode == "strict":
+            if auth == self._OPENCLAW_PLACEHOLDER:
+                self._warn_openclaw_placeholder(request)
+            return JSONResponse(
+                {
+                    "error": "unauthorized",
+                    "code": "zero_trust_credential_required",
+                },
+                status_code=401,
+            )
+
+        # 4. Legacy / Hybrid fallback to ARCHIVIST_ADMIN_API_KEY / ARCHIVIST_API_KEY.
         # Scope split for /admin/* and /debug/config (INIT-023/SPEC-003):
-        # When ARCHIVIST_ADMIN_API_KEY is configured, admin endpoints strictly
-        # require that key and reject standard MCP client keys with 403.
-        if self._is_admin_path(path) and ARCHIVIST_ADMIN_API_KEY:
+        if is_admin and ARCHIVIST_ADMIN_API_KEY:
             if self._matches_key(auth, xkey, ARCHIVIST_ADMIN_API_KEY):
-                return await call_next(request)
+                if auth_mode == "hybrid":
+                    logger.info("auth.legacy_compat_used path=%s scope=admin", path)
+                ctx = RequestContext(
+                    principal_id="legacy-admin",
+                    actor_type="verified_human",
+                    tenant_id="default",
+                    source_client=str(getattr(request.client, "host", "http")),
+                    role="owner",
+                    auth_method="legacy_api_key",
+                )
+                return await self._dispatch_with_context(request, call_next, ctx)
             if ARCHIVIST_API_KEY and self._matches_key(auth, xkey, ARCHIVIST_API_KEY):
                 return JSONResponse(
                     {"error": "forbidden", "detail": "admin scope required"},
                     status_code=403,
                 )
             if auth == self._OPENCLAW_PLACEHOLDER:
-                logger.warning(
-                    "auth.uninterpolated_placeholder: client sent literal "
-                    "'Bearer ${ARCHIVIST_API_KEY}' instead of the resolved key — "
-                    "request rejected; fix client env-var interpolation or switch to "
-                    "X-API-Key header",
-                    extra={"client": str(getattr(request.client, "host", "unknown"))},
-                )
+                self._warn_openclaw_placeholder(request)
             return JSONResponse({"error": "unauthorized"}, status_code=401)
 
         if not ARCHIVIST_API_KEY:
+            if auth_mode == "hybrid":
+                return JSONResponse({"error": "unauthorized"}, status_code=401)
             return await call_next(request)
+
         ok = self._matches_key(auth, xkey, ARCHIVIST_API_KEY)
         if not ok and auth == self._OPENCLAW_PLACEHOLDER:
-            logger.warning(
-                "auth.uninterpolated_placeholder: client sent literal "
-                "'Bearer ${ARCHIVIST_API_KEY}' instead of the resolved key — "
-                "request rejected; fix client env-var interpolation or switch to "
-                "X-API-Key header",
-                extra={"client": str(getattr(request.client, "host", "unknown"))},
-            )
+            self._warn_openclaw_placeholder(request)
         if not ok:
             return JSONResponse({"error": "unauthorized"}, status_code=401)
-        return await call_next(request)
+
+        if auth_mode == "hybrid":
+            logger.info("auth.legacy_compat_used path=%s scope=mcp", path)
+        ctx = RequestContext(
+            principal_id="legacy-api-key",
+            actor_type="verified_agent",
+            tenant_id="default",
+            source_client=str(getattr(request.client, "host", "http")),
+            role="owner" if is_admin else "legacy",
+            auth_method="legacy_api_key",
+        )
+        return await self._dispatch_with_context(request, call_next, ctx)
 
 
 async def handle_retrieval_export(request):
@@ -853,6 +973,7 @@ app = Starlette(
         Route("/admin/backup/{snapshot_id}", handle_backup_delete, methods=["DELETE"]),
         Route("/admin/export-agent", handle_agent_export, methods=["POST"]),
         Route("/admin/import-agent", handle_agent_import, methods=["POST"]),
+        *AUTH_ROUTES,
         Mount(
             "/admin/ui", app=StaticFiles(directory=str(_ADMIN_UI_DIR), html=True), name="admin_ui"
         ),

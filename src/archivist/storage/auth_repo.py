@@ -35,7 +35,7 @@ TokenKind = Literal["agent", "admin"]
 DEFAULT_CREDENTIAL_KIND: str = "agent"
 
 VALID_ROLES: frozenset[str] = frozenset({"owner", "human", "head_agent", "worker_agent", "service"})
-VALID_PERMISSIONS: frozenset[str] = frozenset({"read", "write", "admin"})
+VALID_PERMISSIONS: frozenset[str] = frozenset({"read", "write", "delete", "admin"})
 
 
 def utc_now_iso() -> str:

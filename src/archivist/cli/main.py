@@ -84,6 +84,12 @@ def _cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_auth(args: argparse.Namespace) -> int:
+    from archivist.cli.auth_cmd import run_auth_cli
+
+    return run_auth_cli(args)
+
+
 def _cmd_doctor(args: argparse.Namespace) -> int:
     from archivist.cli.init_cmd import run_doctor
 
@@ -329,6 +335,66 @@ def build_parser() -> argparse.ArgumentParser:
     p_cons.add_argument("--enable", action="store_true", help="Force-enable for this pass")
     p_cons.add_argument("--status", action="store_true", help="Print consolidator status only")
     p_cons.set_defaults(func=_cmd_consolidate)
+
+    # archivist auth (INIT-028/SPEC-004)
+    p_auth = sub.add_parser(
+        "auth",
+        help="Manage zero-trust principals, agent keys, enrollments, and namespace grants",
+    )
+    auth_sub = p_auth.add_subparsers(dest="auth_action")
+
+    p_init_owner = auth_sub.add_parser("init-owner", help="Bootstrap an owner principal and admin key")
+    p_init_owner.add_argument("--principal-id", required=True)
+    p_init_owner.add_argument("--display-name", default=None)
+    p_init_owner.add_argument("--ttl-days", type=int, default=90)
+    p_init_owner.add_argument("--allow-external", action="store_true", default=True)
+    p_init_owner.add_argument("--db", type=Path, default=None)
+    p_init_owner.set_defaults(func=_cmd_auth)
+
+    p_mint = auth_sub.add_parser("mint-token", help="Mint a scoped agent/admin bearer credential")
+    p_mint.add_argument("--actor", required=True, help="Owner principal ID performing the mint")
+    p_mint.add_argument("--principal-id", required=True)
+    p_mint.add_argument("--display-name", default=None)
+    p_mint.add_argument("--role", default="worker_agent")
+    p_mint.add_argument("--token-kind", choices=["agent", "admin"], default="agent")
+    p_mint.add_argument("--ttl-days", type=int, default=90)
+    p_mint.add_argument("--idle-timeout-days", type=int, default=30)
+    p_mint.add_argument("--allow-external", action="store_true")
+    p_mint.add_argument("--ceiling", default="", help="Comma-separated namespace ceiling globs")
+    p_mint.add_argument("--db", type=Path, default=None)
+    p_mint.set_defaults(func=_cmd_auth)
+
+    p_enroll = auth_sub.add_parser("enroll", help="Exchange a 1-time arch_en_ token for an arch_ag_ key")
+    p_enroll.add_argument("--token", required=True)
+    p_enroll.add_argument("--url", default=None, help="Remote Archivist server URL (uses POST /auth/enroll)")
+    p_enroll.add_argument("--external", action="store_true")
+    p_enroll.add_argument("--db", type=Path, default=None)
+    p_enroll.set_defaults(func=_cmd_auth)
+
+    p_grant = auth_sub.add_parser("grant", help="Grant dynamic namespace access to a principal")
+    p_grant.add_argument("--actor", required=True)
+    p_grant.add_argument("--principal-id", required=True)
+    p_grant.add_argument("--namespace", required=True)
+    p_grant.add_argument("--permissions", default="read,write")
+    p_grant.add_argument("--ttl-days", type=int, default=None)
+    p_grant.add_argument("--delegatable", action="store_true")
+    p_grant.add_argument("--reason", default="")
+    p_grant.add_argument("--db", type=Path, default=None)
+    p_grant.set_defaults(func=_cmd_auth)
+
+    p_revoke = auth_sub.add_parser("revoke", help="Revoke a principal (optionally cascading)")
+    p_revoke.add_argument("--actor", required=True)
+    p_revoke.add_argument("--principal-id", required=True)
+    p_revoke.add_argument("--cascade", action="store_true")
+    p_revoke.add_argument("--reason", default="")
+    p_revoke.add_argument("--db", type=Path, default=None)
+    p_revoke.set_defaults(func=_cmd_auth)
+
+    p_auth_inspect = auth_sub.add_parser("inspect", help="Inspect a principal's keys and grants")
+    p_auth_inspect.add_argument("--actor", required=True)
+    p_auth_inspect.add_argument("--principal-id", default=None)
+    p_auth_inspect.add_argument("--db", type=Path, default=None)
+    p_auth_inspect.set_defaults(func=_cmd_auth)
 
     return parser
 

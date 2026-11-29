@@ -60,12 +60,60 @@ def require_rbac(agent_id: str, action: str, namespace: str) -> list[TextContent
     return None
 
 
-def resolve_caller(arguments: dict) -> str:
-    """Return the effective caller agent_id from tool arguments.
+def _active_zero_trust_ctx():
+    """Return active verified zero-trust RequestContext when bound, else None."""
+    try:
+        from archivist.app.handlers.scope_resolver import _CURRENT_REQUEST_CONTEXT
 
-    Prefers ``caller_agent_id`` over ``agent_id`` so that a delegating agent
-    can supply the original caller identity explicitly.
+        ctx = _CURRENT_REQUEST_CONTEXT.get()
+        if ctx is not None and ctx.is_verified_zero_trust:
+            return ctx
+    except Exception:
+        return None
+    return None
+
+
+def check_caller_identity_binding(arguments: dict) -> list[TextContent] | None:
+    """Reject spoofed ``agent_id`` / ``caller_agent_id`` under verified zero-trust auth.
+
+    When authenticated via a per-principal zero-trust credential (``arch_ag_``,
+    ``arch_ad_``, or verified gateway HMAC human assertion), omitting ``agent_id``
+    is allowed (it defaults to ``ctx.principal_id``), while passing a mismatched
+    non-empty ``agent_id`` or ``caller_agent_id`` is rejected with ``identity_mismatch``
+    (INIT-028/SPEC-004).
     """
+    ctx = _active_zero_trust_ctx()
+    if ctx is None:
+        return None
+    for field_name in ("caller_agent_id", "agent_id"):
+        claimed = (arguments.get(field_name) or "").strip()
+        if claimed and claimed != ctx.principal_id:
+            return error_response(
+                {
+                    "error": "identity_mismatch",
+                    "reason": (
+                        f"Argument '{field_name}' ('{claimed}') does not match "
+                        f"authenticated principal '{ctx.principal_id}'."
+                    ),
+                    "hint": (
+                        f"Omit '{field_name}' or set it to your authenticated principal "
+                        f"'{ctx.principal_id}'."
+                    ),
+                }
+            )
+    return None
+
+
+def resolve_caller(arguments: dict) -> str:
+    """Return the effective caller agent_id from verified RequestContext or tool arguments.
+
+    Under verified zero-trust auth, always returns the cryptographically verified
+    ``RequestContext.principal_id`` (never trusting self-asserted JSON arguments).
+    Outside zero-trust mode, prefers ``caller_agent_id`` over ``agent_id``.
+    """
+    ctx = _active_zero_trust_ctx()
+    if ctx is not None:
+        return ctx.principal_id
     agent_id = (arguments.get("agent_id") or "").strip()
     return (arguments.get("caller_agent_id") or "").strip() or agent_id
 

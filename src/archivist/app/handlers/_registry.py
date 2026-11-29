@@ -21,7 +21,7 @@ import archivist.core.config as config
 import archivist.core.metrics as m
 from archivist.core.observability import get_request_id, tool_span
 
-from ._common import error_response
+from ._common import check_caller_identity_binding, error_response, resolve_caller
 from .v3_coding import CODING_HANDLERS, CODING_TOOL_NAMES, CODING_TOOLS
 
 logger = logging.getLogger("archivist.mcp")
@@ -181,8 +181,13 @@ async def dispatch_tool(name: str, arguments: dict) -> list[TextContent]:
     if not handler:
         return error_response({"error": f"Unknown tool: {name}"})
 
+    # Strict zero-trust caller identity binding (INIT-028/SPEC-004):
+    # Reject mismatched self-asserted agent_id / caller_agent_id before dispatch.
+    if spoof_err := check_caller_identity_binding(arguments):
+        return spoof_err
+
     rid = get_request_id()
-    caller = (arguments.get("caller_agent_id") or arguments.get("agent_id") or "")[:64]
+    caller = (resolve_caller(arguments) or "")[:64]
     logger.info("tool.started tool=%s caller=%s request_id=%s", name, caller, rid)
     t0 = time.monotonic()
 
