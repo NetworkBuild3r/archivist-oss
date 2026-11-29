@@ -41,7 +41,6 @@ from archivist.app.handlers.v3_resources import (
     get_static_resources,
     read_resource_uri,
 )
-from archivist.security.trust_tiers import RequestContext
 
 logger = logging.getLogger("archivist.mcp")
 
@@ -90,16 +89,9 @@ async def _sync_session_metadata(srv: Server) -> None:
     if client_name:
         current = get_request_context()
         if current.source_client != client_name:
-            set_request_context(
-                RequestContext(
-                    principal_id=current.principal_id,
-                    actor_type=current.actor_type,
-                    tenant_id=current.tenant_id,
-                    source_client=str(client_name),
-                    channel=current.channel,
-                    uid=current.uid,
-                )
-            )
+            from dataclasses import replace
+
+            set_request_context(replace(current, source_client=str(client_name)))
 
     # 2. Query MCP roots/list once per session when client advertised roots capability,
     #    refreshing on notifications/roots/list_changed (HIGH-7).

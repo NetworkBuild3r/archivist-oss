@@ -21,8 +21,19 @@ import archivist.core.config as config
 import archivist.core.metrics as m
 from archivist.core.observability import get_request_id, tool_span
 
-from ._common import error_response
+from ._common import check_caller_identity_binding, error_response, resolve_caller
+from .tools_auth_delegation import (
+    DELEGATION_MUTATION_TOOL_NAMES,
+    DELEGATION_TOOL_NAMES,
+)
+from .tools_auth_delegation import (
+    HANDLERS as DELEGATION_HANDLERS,
+)
+from .tools_auth_delegation import (
+    TOOLS as DELEGATION_TOOLS,
+)
 from .v3_coding import CODING_HANDLERS, CODING_TOOL_NAMES, CODING_TOOLS
+from .v4_consolidated import FLEET_HANDLERS, FLEET_TOOL_NAMES, FLEET_TOOLS
 
 logger = logging.getLogger("archivist.mcp")
 
@@ -122,6 +133,8 @@ def __getattr__(name: str) -> Any:
 def allowed_tool_names(profile: str | None = None) -> frozenset[str]:
     """Return tool names visible/callable for ``profile`` (default: config)."""
     resolved = (profile if profile is not None else config.TOOL_PROFILE).strip().lower()
+    if resolved == "fleet":
+        return FLEET_TOOL_NAMES
     if resolved == "full":
         _ensure_legacy_loaded()
         return frozenset(t.name for t in _full_tools)
@@ -138,19 +151,54 @@ def allowed_tool_names(profile: str | None = None) -> frozenset[str]:
     return CODING_TOOL_NAMES
 
 
+def _active_request_ctx():
+    from archivist.app.handlers.scope_resolver import _CURRENT_REQUEST_CONTEXT
+
+    return _CURRENT_REQUEST_CONTEXT.get()
+
+
 def get_all_tools(profile: str | None = None) -> list[Tool]:
-    """Tools exposed via MCP ``list_tools`` for the active profile."""
+    """Tools exposed via MCP ``list_tools`` for the active profile and caller role.
+
+    Role-gated zero-trust visibility (INIT-028/SPEC-005 + INIT-029/SPEC-004/005):
+    - ``fleet`` exposes the 5-tool broad-capability surface (<1,200 tokens).
+    - Verified ``owner`` / ``head_agent`` callers additionally see 1 collapsed
+      ``archivist_access`` tool (+1 tool, <1,500 tokens total on ``fleet``).
+    - Verified non-delegating callers never see ``archivist_access`` in ``list_tools()``.
+    - Local / legacy callers preserve exact existing profile tool lists.
+    """
     resolved = (profile if profile is not None else config.TOOL_PROFILE).strip().lower()
-    if resolved not in ("full", "ops", "core", "legacy"):
-        return list(CODING_TOOLS)
-    _ensure_legacy_loaded()
-    allowed = allowed_tool_names(resolved)
-    return [t for t in _full_tools if t.name in allowed]
+    if resolved == "fleet":
+        tools = list(FLEET_TOOLS)
+    elif resolved not in ("full", "ops", "core", "legacy"):
+        tools = list(CODING_TOOLS)
+    else:
+        _ensure_legacy_loaded()
+        allowed = allowed_tool_names(resolved)
+        tools = [t for t in _full_tools if t.name in allowed]
+
+    ctx = _active_request_ctx()
+    if ctx is not None and ctx.is_verified_zero_trust:
+        existing_names = {t.name for t in tools}
+        if ctx.can_delegate:
+            for tool in DELEGATION_TOOLS:
+                if tool.name not in existing_names:
+                    tools.append(tool)
+                    existing_names.add(tool.name)
+        else:
+            tools = [t for t in tools if t.name not in DELEGATION_MUTATION_TOOL_NAMES]
+    return tools
 
 
 def _is_known_hidden_tool(name: str) -> bool:
     """Return True if *name* is a known tool outside the active profile without forcing imports."""
-    if name in _full_registry or name in CORE_TOOL_NAMES or name in CODING_TOOL_NAMES:
+    if (
+        name in _full_registry
+        or name in CORE_TOOL_NAMES
+        or name in CODING_TOOL_NAMES
+        or name in FLEET_TOOL_NAMES
+        or name in DELEGATION_TOOL_NAMES
+    ):
         return True
     return name.startswith("archivist_")
 
@@ -159,30 +207,54 @@ async def dispatch_tool(name: str, arguments: dict) -> list[TextContent]:
     """Look up a handler by tool name and call it, with top-level error handling.
 
     Hidden-by-profile tools fail closed with a clear error (INIT-024/SPEC-008).
+    Zero-trust delegation tools are routed to their role-enforcing handlers for
+    verified zero-trust callers (INIT-028/SPEC-005 + INIT-029/SPEC-004).
     """
-    allowed = allowed_tool_names()
-    if name not in allowed:
-        if _is_known_hidden_tool(name):
+    ctx = _active_request_ctx()
+    resolved_profile = (config.TOOL_PROFILE or "coding").strip().lower()
+    if name in DELEGATION_TOOL_NAMES:
+        if ctx is not None and ctx.is_verified_zero_trust:
+            handler = cast(HandlerFn, DELEGATION_HANDLERS[name])
+        else:
             return error_response(
                 {
-                    "error": (
-                        f"Tool '{name}' is not available in tool profile "
-                        f"'{config.TOOL_PROFILE}'. Set ARCHIVIST_TOOL_PROFILE=core|ops|full "
-                        "to enable."
-                    )
+                    "error": "authentication_required",
+                    "detail": f"Tool '{name}' requires zero-trust authentication.",
                 }
             )
-        return error_response({"error": f"Unknown tool: {name}"})
+    else:
+        allowed = allowed_tool_names()
+        if name not in allowed:
+            if _is_known_hidden_tool(name):
+                return error_response(
+                    {
+                        "error": (
+                            f"Tool '{name}' is not available in tool profile "
+                            f"'{config.TOOL_PROFILE}'. Set ARCHIVIST_TOOL_PROFILE=fleet|core|ops|full "
+                            "to enable."
+                        )
+                    }
+                )
+            return error_response({"error": f"Unknown tool: {name}"})
 
-    if name not in _full_registry:
-        _ensure_legacy_loaded()
+        if resolved_profile == "fleet" and name in FLEET_HANDLERS:
+            handler = FLEET_HANDLERS[name]
+        else:
+            if name not in _full_registry:
+                _ensure_legacy_loaded()
 
-    handler = _full_registry.get(name)
-    if not handler:
-        return error_response({"error": f"Unknown tool: {name}"})
+            found_handler = _full_registry.get(name)
+            if found_handler is None:
+                return error_response({"error": f"Unknown tool: {name}"})
+            handler = found_handler
+
+    # Strict zero-trust caller identity binding (INIT-028/SPEC-004):
+    # Reject mismatched self-asserted agent_id / caller_agent_id before dispatch.
+    if spoof_err := check_caller_identity_binding(arguments):
+        return spoof_err
 
     rid = get_request_id()
-    caller = (arguments.get("caller_agent_id") or arguments.get("agent_id") or "")[:64]
+    caller = (resolve_caller(arguments) or "")[:64]
     logger.info("tool.started tool=%s caller=%s request_id=%s", name, caller, rid)
     t0 = time.monotonic()
 

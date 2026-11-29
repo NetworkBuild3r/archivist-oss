@@ -501,3 +501,17 @@ CURATOR_DECAY_MS = "archivist_curator_decay_duration_ms"
 # ── Subsystem health as a Prometheus gauge ────────────────────────────────────
 SUBSYSTEM_HEALTHY = "archivist_subsystem_healthy"
 """Gauge: 1.0 if the named subsystem is healthy, 0.0 otherwise. Label: subsystem."""
+
+# ── Zero-trust multi-agent auth observability (INIT-028/SPEC-006) ─────────────
+AUTH_REQUESTS_TOTAL = "archivist_auth_requests_total"
+"""Counter: authenticated requests (bounded labels: method, role, outcome)."""
+AUTH_DENIALS_TOTAL = "archivist_auth_denials_total"
+"""Counter: authentication/delegation denials (bounded label: reason)."""
+AUTH_MUTATIONS_TOTAL = "archivist_auth_mutations_total"
+"""Counter: auth mutations (bounded labels: action, actor_role)."""
+AUTH_LEGACY_COMPAT_TOTAL = "archivist_auth_legacy_compat_total"
+"""Counter: requests served via legacy ARCHIVIST_API_KEY in hybrid mode (label: scope)."""
+AUTH_CACHE_HITS_TOTAL = "archivist_auth_cache_hits_total"
+"""Counter: in-memory credential verification cache hits."""
+AUTH_CACHE_MISSES_TOTAL = "archivist_auth_cache_misses_total"
+"""Counter: in-memory credential verification cache misses."""

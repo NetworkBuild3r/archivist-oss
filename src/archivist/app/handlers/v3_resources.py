@@ -67,6 +67,12 @@ def get_static_resources() -> list[Resource]:
             description="Inventory of recent memories across all scopes.",
             mimeType="application/json",
         ),
+        Resource(
+            uri=AnyUrl("archivist://namespaces"),
+            name="Archivist Accessible Namespaces",
+            description="Namespaces accessible to the authenticated principal (static + dynamic grants).",
+            mimeType="application/json",
+        ),
     ]
 
 
@@ -108,6 +114,24 @@ def read_resource_uri(uri: str | AnyUrl) -> str:
         payload = store.stats()
         payload["version"] = __version__
         return json.dumps(payload, indent=2, ensure_ascii=False)
+
+    # 1b. archivist://namespaces (INIT-029/SPEC-002 — zero-schema-token RBAC inventory)
+    if remainder == "namespaces":
+        from archivist.app.handlers.scope_resolver import get_request_context
+        from archivist.core.rbac import get_namespace_for_agent, list_accessible_namespaces
+
+        ctx = get_request_context()
+        return json.dumps(
+            {
+                "principal_id": ctx.principal_id,
+                "role": ctx.role,
+                "auth_method": ctx.auth_method,
+                "default_namespace": get_namespace_for_agent(ctx.principal_id),
+                "accessible_namespaces": list_accessible_namespaces(ctx.principal_id, ctx=ctx),
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
 
     # 2. archivist://stats/savings
     if remainder == "stats/savings":

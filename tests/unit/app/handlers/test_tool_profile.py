@@ -157,9 +157,16 @@ class TestConfigValidation:
 
         from archivist.core.config import _build_settings
 
-        monkeypatch.setenv("ARCHIVIST_TOOL_PROFILE", "fleet")
+        monkeypatch.setenv("ARCHIVIST_TOOL_PROFILE", "bogus_profile")
         with pytest.raises(ValidationError):
             _build_settings()
+
+    def test_env_override_fleet(self, monkeypatch):
+        from archivist.core.config import _build_settings
+
+        monkeypatch.setenv("ARCHIVIST_TOOL_PROFILE", "FLEET")
+        s = _build_settings()
+        assert s.archivist_tool_profile == "fleet"
 
     def test_env_override_ops(self, monkeypatch):
         from archivist.core.config import _build_settings

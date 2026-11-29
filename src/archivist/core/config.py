@@ -347,6 +347,12 @@ class ArchivistSettings(BaseSettings):
     archivist_api_key: str = ""
     # Optional dedicated admin key for /admin/* and /debug/config scope split (INIT-023/SPEC-003).
     archivist_admin_api_key: str = ""
+    # Zero-trust multi-agent auth mode & guardrails (INIT-028/SPEC-004, ADR-015).
+    archivist_auth_mode: Literal["legacy", "hybrid", "strict"] = "legacy"
+    archivist_gateway_hmac_secret: str = ""
+    archivist_auth_cache_ttl_s: float = Field(default=30.0, ge=0.0)
+    archivist_head_grant_max_ttl_days: int = Field(default=30, ge=1, le=365)
+    archivist_head_rate_limit_per_hour: int = Field(default=20, ge=1, le=1000)
     # MCP tool surface profile (INIT-024/SPEC-008). Default ``coding`` exposes
     # the pruned 5-tool v3 coding surface (<900 schema tokens); ``core``/``legacy``
     # expose the legacy v2.5 coach-core surface; ``ops``/``full`` expose all tools.
@@ -473,11 +479,12 @@ class ArchivistSettings(BaseSettings):
     @field_validator("archivist_tool_profile", mode="before")
     @classmethod
     def _normalize_tool_profile(cls, v: Any) -> str:
-        """Normalize ARCHIVIST_TOOL_PROFILE to coding|core|legacy|ops|full (INIT-024/SPEC-008)."""
+        """Normalize ARCHIVIST_TOOL_PROFILE to coding|fleet|core|legacy|ops|full (INIT-029/SPEC-005)."""
         val = str(v).strip().lower() if v else "coding"
-        if val not in ("coding", "core", "legacy", "ops", "full"):
+        if val not in ("coding", "fleet", "core", "legacy", "ops", "full"):
             raise ValueError(
-                f"ARCHIVIST_TOOL_PROFILE must be one of: coding, core, legacy, ops, full; got {val!r}"
+                "ARCHIVIST_TOOL_PROFILE must be one of: coding, fleet, core, legacy, ops, full; "
+                f"got {val!r}"
             )
         return val
 
@@ -986,6 +993,11 @@ MCP_PORT = _settings.mcp_port
 MCP_SSE_ENABLED = _settings.mcp_sse_enabled
 ARCHIVIST_API_KEY = _settings.archivist_api_key
 ARCHIVIST_ADMIN_API_KEY = _settings.archivist_admin_api_key
+ARCHIVIST_AUTH_MODE = _settings.archivist_auth_mode
+ARCHIVIST_GATEWAY_HMAC_SECRET = _settings.archivist_gateway_hmac_secret
+ARCHIVIST_AUTH_CACHE_TTL_S = _settings.archivist_auth_cache_ttl_s
+ARCHIVIST_HEAD_GRANT_MAX_TTL_DAYS = _settings.archivist_head_grant_max_ttl_days
+ARCHIVIST_HEAD_RATE_LIMIT_PER_HOUR = _settings.archivist_head_rate_limit_per_hour
 TOOL_PROFILE = _settings.archivist_tool_profile
 
 CONFLICT_CHECK_ON_STORE = _settings.conflict_check_on_store

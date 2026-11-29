@@ -163,6 +163,7 @@ class RemoteArchivistConfig:
     timeout_s: float = 60.0
     max_retries: int = 3
     retry_base_delay_s: float = 0.5
+    tool_surface: str = "legacy"  # "legacy" (core archivist_*) or "fleet" (consolidated memory_*)
 
     @classmethod
     def resolve(
@@ -507,7 +508,9 @@ def unpack_mcp_tool_result(
         and not parsed.get("deleted")
         and not parsed.get("forgotten")
     )
-    store_rejected = tool_name == "archivist_store" and parsed.get("stored") is False
+    store_rejected = (
+        tool_name in ("archivist_store", "memory_save") and parsed.get("stored") is False
+    )
     if (is_error or has_error_field or store_rejected) and raise_on_error:
         raw_detail = (
             parsed.get("error")
@@ -980,18 +983,37 @@ class RemoteMcpSession:
         force_skip_conflict_check: bool = True,
         retention_class: str = "standard",
     ) -> dict[str, Any]:
-        """Call non-idempotent ``archivist_store`` and require explicit persistence confirmation."""
-        args: dict[str, Any] = {
-            "text": text,
-            "agent_id": agent_id,
-            "namespace": namespace,
-            "force_skip_conflict_check": force_skip_conflict_check,
-            "retention_class": retention_class,
-            "source": source,
-        }
-        if source_trace:
-            args["source_trace"] = source_trace
-        res = await self.call_tool("archivist_store", args, idempotent=False)
+        """Call non-idempotent store (``archivist_store`` or consolidated ``memory_save``)."""
+        if (self.config.tool_surface or "legacy").strip().lower() == "fleet":
+            fleet_params: dict[str, Any] = {
+                "force_skip_conflict_check": force_skip_conflict_check,
+                "retention_class": retention_class,
+                "source": source,
+            }
+            if source_trace:
+                fleet_params["source_trace"] = source_trace
+            res = await self.call_tool(
+                "memory_save",
+                {
+                    "action": "save",
+                    "content": text,
+                    "namespace": namespace,
+                    "params": fleet_params,
+                },
+                idempotent=False,
+            )
+        else:
+            args: dict[str, Any] = {
+                "text": text,
+                "agent_id": agent_id,
+                "namespace": namespace,
+                "force_skip_conflict_check": force_skip_conflict_check,
+                "retention_class": retention_class,
+                "source": source,
+            }
+            if source_trace:
+                args["source_trace"] = source_trace
+            res = await self.call_tool("archivist_store", args, idempotent=False)
         mid = str(res.get("memory_id") or "").strip()
         if res.get("stored") is not True or not mid:
             detail = _sanitize_error_snippet(
@@ -1017,7 +1039,24 @@ class RemoteMcpSession:
         include_graph: bool = True,
         include_tips: bool = False,
     ) -> dict[str, Any]:
-        """Call ``archivist_get_context`` matching ``src/archivist/app/handlers/tools_context.py``."""
+        """Call ``archivist_get_context`` or consolidated ``memory_recall(mode='context')``."""
+        if (self.config.tool_surface or "legacy").strip().lower() == "fleet":
+            return await self.call_tool(
+                "memory_recall",
+                {
+                    "mode": "context",
+                    "query": task_description,
+                    "namespace": namespace,
+                    "max_tokens": int(max_tokens),
+                    "params": {
+                        "mode": mode,
+                        "tier_policy": tier_policy,
+                        "include_graph": bool(include_graph),
+                        "include_tips": bool(include_tips),
+                        "format_for_prompt": False,
+                    },
+                },
+            )
         args: dict[str, Any] = {
             "agent_id": agent_id,
             "task_description": task_description,
@@ -1043,7 +1082,23 @@ class RemoteMcpSession:
         tier: str = "l2",
         min_score: float | None = None,
     ) -> dict[str, Any]:
-        """Call ``archivist_search`` matching ``src/archivist/app/handlers/tools_search.py``."""
+        """Call ``archivist_search`` or consolidated ``memory_recall(mode='search')``."""
+        if (self.config.tool_surface or "legacy").strip().lower() == "fleet":
+            fleet_params: dict[str, Any] = {"refine": bool(refine), "tier": tier}
+            if max_tokens is not None:
+                fleet_params["max_tokens"] = int(max_tokens)
+            if min_score is not None:
+                fleet_params["min_score"] = float(min_score)
+            return await self.call_tool(
+                "memory_recall",
+                {
+                    "mode": "search",
+                    "query": query,
+                    "namespace": namespace,
+                    "limit": int(limit),
+                    "params": fleet_params,
+                },
+            )
         args: dict[str, Any] = {
             "query": query,
             "agent_id": agent_id,
@@ -1068,7 +1123,17 @@ class RemoteMcpSession:
         mode: str = "delete",
         reason: str = "longmemeval benchmark cleanup",
     ) -> dict[str, Any]:
-        """Call ``archivist_delete`` matching ``src/archivist/app/handlers/tools_storage.py``."""
+        """Call ``archivist_delete`` or consolidated ``memory_forget``."""
+        if (self.config.tool_surface or "legacy").strip().lower() == "fleet":
+            return await self.call_tool(
+                "memory_forget",
+                {
+                    "memory_id": memory_id,
+                    "namespace": namespace,
+                    "mode": mode,
+                    "reason": reason,
+                },
+            )
         args: dict[str, Any] = {
             "memory_id": memory_id,
             "agent_id": agent_id,

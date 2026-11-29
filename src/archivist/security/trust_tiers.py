@@ -119,11 +119,34 @@ class RequestContext:
     source_client: str = "unknown"
     channel: str = "mcp"
     uid: int | None = None
+    # Zero-trust multi-agent identity fields (INIT-028/SPEC-003)
+    role: str = "worker_agent"
+    credential_id: str | None = None
+    auth_method: str = "local_uid"
+    namespace_ceiling: tuple[str, ...] = ()
+    effective_grants: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    principal_revoked: bool = False
+    default_namespace: str = ""
 
     @property
     def trust_tier(self) -> TrustTier:
         """Attested trust tier derived from ``actor_type`` and ``channel``."""
         return derive_trust_tier(actor_type=self.actor_type, channel=self.channel)
+
+    @property
+    def is_verified_zero_trust(self) -> bool:
+        """True when authenticated via per-principal zero-trust credentials or gateway HMAC."""
+        return self.auth_method in ("agent_key", "admin_key", "gateway_human")
+
+    @property
+    def is_owner(self) -> bool:
+        """True when caller holds the ``owner`` role and is not revoked."""
+        return self.role == "owner" and not self.principal_revoked
+
+    @property
+    def can_delegate(self) -> bool:
+        """True when caller is permitted to enroll agents or delegate namespaces."""
+        return self.role in ("owner", "head_agent") and not self.principal_revoked
 
     @classmethod
     def for_local_uid(
@@ -142,4 +165,6 @@ class RequestContext:
             source_client=source_client,
             channel=channel,
             uid=uid,
+            role="owner",
+            auth_method="local_uid",
         )
