@@ -116,6 +116,38 @@ def maybe_ci(
         out[key + "_ci95"] = [round(ci_lo, 4), round(ci_hi, 4)]
 
 
+_WILSON_Z_95: float = 1.959963984540054
+
+
+def wilson_ci(
+    successes: int,
+    n: int,
+    *,
+    z: float = _WILSON_Z_95,
+) -> tuple[float, float]:
+    """Compute the Wilson score confidence interval for a binomial proportion.
+
+    Unlike percentile bootstrap, Wilson score intervals are well-calibrated for
+    both small smoke samples (e.g. ``n=5..20``) and boundary proportions (0% or 100%).
+    """
+    if n < 0:
+        raise ValueError(f"n must be >= 0, got {n}")
+    if successes < 0 or successes > n:
+        raise ValueError(f"successes must be in [0, {n}], got {successes}")
+    if z <= 0:
+        raise ValueError(f"z must be > 0, got {z}")
+    if n == 0:
+        return (0.0, 0.0)
+    p_hat = successes / n
+    z2 = z * z
+    denom = 1.0 + z2 / n
+    center = (p_hat + z2 / (2.0 * n)) / denom
+    margin = (z * math.sqrt((p_hat * (1.0 - p_hat)) / n + z2 / (4.0 * n * n))) / denom
+    lo = max(0.0, center - margin)
+    hi = min(1.0, center + margin)
+    return (round(lo, 4), round(hi, 4))
+
+
 def percentile(values: Sequence[float], pct: float) -> float:
     """Compute linear-interpolated percentile ``pct`` in ``[0, 100]``."""
     if not values:
