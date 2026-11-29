@@ -362,15 +362,22 @@ async def _handle_context_check(arguments: dict) -> list[TextContent]:
 
 
 async def _handle_namespaces(arguments: dict) -> list[TextContent]:
-    agent_id = arguments["agent_id"]
+    agent_id = resolve_caller(arguments)
+    if not agent_id:
+        return error_response({"error": "caller_required", "reason": "agent_id is required"})
     namespaces = list_accessible_namespaces(agent_id)
-    return success_response(
-        {
-            "agent_id": agent_id,
-            "default_namespace": get_namespace_for_agent(agent_id),
-            "accessible_namespaces": namespaces,
-        }
-    )
+    payload: dict = {
+        "agent_id": agent_id,
+        "default_namespace": get_namespace_for_agent(agent_id),
+        "accessible_namespaces": namespaces,
+    }
+    from archivist.app.handlers.scope_resolver import _CURRENT_REQUEST_CONTEXT
+
+    ctx = _CURRENT_REQUEST_CONTEXT.get()
+    if ctx is not None and ctx.is_verified_zero_trust:
+        payload["role"] = ctx.role
+        payload["auth_method"] = ctx.auth_method
+    return success_response(payload)
 
 
 async def _handle_audit_trail(arguments: dict) -> list[TextContent]:

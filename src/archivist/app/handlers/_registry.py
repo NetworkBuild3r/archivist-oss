@@ -22,6 +22,16 @@ import archivist.core.metrics as m
 from archivist.core.observability import get_request_id, tool_span
 
 from ._common import check_caller_identity_binding, error_response, resolve_caller
+from .tools_auth_delegation import (
+    DELEGATION_MUTATION_TOOL_NAMES,
+    DELEGATION_TOOL_NAMES,
+)
+from .tools_auth_delegation import (
+    HANDLERS as DELEGATION_HANDLERS,
+)
+from .tools_auth_delegation import (
+    TOOLS as DELEGATION_TOOLS,
+)
 from .v3_coding import CODING_HANDLERS, CODING_TOOL_NAMES, CODING_TOOLS
 
 logger = logging.getLogger("archivist.mcp")
@@ -138,19 +148,54 @@ def allowed_tool_names(profile: str | None = None) -> frozenset[str]:
     return CODING_TOOL_NAMES
 
 
+def _active_request_ctx():
+    from archivist.app.handlers.scope_resolver import _CURRENT_REQUEST_CONTEXT
+
+    return _CURRENT_REQUEST_CONTEXT.get()
+
+
 def get_all_tools(profile: str | None = None) -> list[Tool]:
-    """Tools exposed via MCP ``list_tools`` for the active profile."""
+    """Tools exposed via MCP ``list_tools`` for the active profile and caller role.
+
+    Role-gated zero-trust visibility (INIT-028/SPEC-005):
+    - Verified ``owner`` / ``head_agent`` callers additionally see the 5 delegation tools.
+    - Verified non-delegating callers (``worker_agent``, ``service``, ``human``) never see
+      delegation mutation tools in ``list_tools()``, and server-side dispatch still enforces
+      ``ctx.can_delegate``.
+    - Local / legacy callers preserve exact existing profile tool lists.
+    """
     resolved = (profile if profile is not None else config.TOOL_PROFILE).strip().lower()
     if resolved not in ("full", "ops", "core", "legacy"):
-        return list(CODING_TOOLS)
-    _ensure_legacy_loaded()
-    allowed = allowed_tool_names(resolved)
-    return [t for t in _full_tools if t.name in allowed]
+        tools = list(CODING_TOOLS)
+    else:
+        _ensure_legacy_loaded()
+        allowed = allowed_tool_names(resolved)
+        tools = [t for t in _full_tools if t.name in allowed]
+
+    ctx = _active_request_ctx()
+    if ctx is not None and ctx.is_verified_zero_trust:
+        existing_names = {t.name for t in tools}
+        if ctx.can_delegate:
+            for tool in DELEGATION_TOOLS:
+                if tool.name not in existing_names:
+                    tools.append(tool)
+                    existing_names.add(tool.name)
+        else:
+            tools = [t for t in tools if t.name not in DELEGATION_MUTATION_TOOL_NAMES]
+            if resolved in ("full", "ops", "core", "legacy") and "archivist_access_inspect" not in existing_names:
+                inspect_tool = next(t for t in DELEGATION_TOOLS if t.name == "archivist_access_inspect")
+                tools.append(inspect_tool)
+    return tools
 
 
 def _is_known_hidden_tool(name: str) -> bool:
     """Return True if *name* is a known tool outside the active profile without forcing imports."""
-    if name in _full_registry or name in CORE_TOOL_NAMES or name in CODING_TOOL_NAMES:
+    if (
+        name in _full_registry
+        or name in CORE_TOOL_NAMES
+        or name in CODING_TOOL_NAMES
+        or name in DELEGATION_TOOL_NAMES
+    ):
         return True
     return name.startswith("archivist_")
 
@@ -159,27 +204,41 @@ async def dispatch_tool(name: str, arguments: dict) -> list[TextContent]:
     """Look up a handler by tool name and call it, with top-level error handling.
 
     Hidden-by-profile tools fail closed with a clear error (INIT-024/SPEC-008).
+    Zero-trust delegation tools are routed to their role-enforcing handlers for
+    verified zero-trust callers (INIT-028/SPEC-005).
     """
-    allowed = allowed_tool_names()
-    if name not in allowed:
-        if _is_known_hidden_tool(name):
+    ctx = _active_request_ctx()
+    if name in DELEGATION_TOOL_NAMES:
+        if ctx is not None and ctx.is_verified_zero_trust:
+            handler = cast(HandlerFn, DELEGATION_HANDLERS[name])
+        else:
             return error_response(
                 {
-                    "error": (
-                        f"Tool '{name}' is not available in tool profile "
-                        f"'{config.TOOL_PROFILE}'. Set ARCHIVIST_TOOL_PROFILE=core|ops|full "
-                        "to enable."
-                    )
+                    "error": "authentication_required",
+                    "detail": f"Tool '{name}' requires zero-trust authentication.",
                 }
             )
-        return error_response({"error": f"Unknown tool: {name}"})
+    else:
+        allowed = allowed_tool_names()
+        if name not in allowed:
+            if _is_known_hidden_tool(name):
+                return error_response(
+                    {
+                        "error": (
+                            f"Tool '{name}' is not available in tool profile "
+                            f"'{config.TOOL_PROFILE}'. Set ARCHIVIST_TOOL_PROFILE=core|ops|full "
+                            "to enable."
+                        )
+                    }
+                )
+            return error_response({"error": f"Unknown tool: {name}"})
 
-    if name not in _full_registry:
-        _ensure_legacy_loaded()
+        if name not in _full_registry:
+            _ensure_legacy_loaded()
 
-    handler = _full_registry.get(name)
-    if not handler:
-        return error_response({"error": f"Unknown tool: {name}"})
+        handler = _full_registry.get(name)
+        if not handler:
+            return error_response({"error": f"Unknown tool: {name}"})
 
     # Strict zero-trust caller identity binding (INIT-028/SPEC-004):
     # Reject mismatched self-asserted agent_id / caller_agent_id before dispatch.
