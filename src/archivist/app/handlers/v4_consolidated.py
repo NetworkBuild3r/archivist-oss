@@ -237,7 +237,7 @@ async def _handle_memory_recall(arguments: dict[str, Any]) -> list[TextContent]:
         payload = _merge_params(
             arguments,
             {
-                "query": query,
+                "task_description": query,
                 "namespace": namespace,
                 "max_tokens": arguments.get("max_tokens", 4000),
                 "as_of": arguments.get("as_of"),
@@ -313,7 +313,7 @@ async def _handle_memory_save(arguments: dict[str, Any]) -> list[TextContent]:
         payload = _merge_params(
             arguments,
             {
-                "content": content,
+                "text": content,
                 "namespace": arguments.get("namespace"),
                 "memory_type": arguments.get("kind", "fact"),
                 "tags": arguments.get("tags"),
@@ -371,8 +371,8 @@ async def _handle_memory_forget(arguments: dict[str, Any]) -> list[TextContent]:
         {
             "memory_id": memory_id,
             "namespace": arguments.get("namespace"),
+            "mode": mode,
             "reason": arguments.get("reason"),
-            "hard_delete": mode == "delete",
         },
     )
     return await STORAGE_HANDLERS["archivist_delete"](payload)
@@ -515,9 +515,8 @@ WORKFLOW_KINDS: tuple[str, ...] = tuple(WORKFLOW_ROUTING.keys())
 WORKFLOW_TOOL = Tool(
     name="memory_workflow",
     description=(
-        "Multi-agent workflow ops: handoff (send/receive), share (propose/accept/reject/get), "
-        "checkpoint (save/list/get/resume/replay/branch/interrupt/approve), "
-        "map (list/get/snapshot/fork/export/import), trajectory (log/annotate/rate/tips/session_end)."
+        "Multi-agent workflow ops: handoff, share, checkpoint, map, trajectory. "
+        "Invalid kind/action returns valid options."
     ),
     inputSchema={
         "type": "object",

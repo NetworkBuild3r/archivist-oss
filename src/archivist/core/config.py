@@ -479,11 +479,12 @@ class ArchivistSettings(BaseSettings):
     @field_validator("archivist_tool_profile", mode="before")
     @classmethod
     def _normalize_tool_profile(cls, v: Any) -> str:
-        """Normalize ARCHIVIST_TOOL_PROFILE to coding|core|legacy|ops|full (INIT-024/SPEC-008)."""
+        """Normalize ARCHIVIST_TOOL_PROFILE to coding|fleet|core|legacy|ops|full (INIT-029/SPEC-005)."""
         val = str(v).strip().lower() if v else "coding"
-        if val not in ("coding", "core", "legacy", "ops", "full"):
+        if val not in ("coding", "fleet", "core", "legacy", "ops", "full"):
             raise ValueError(
-                f"ARCHIVIST_TOOL_PROFILE must be one of: coding, core, legacy, ops, full; got {val!r}"
+                "ARCHIVIST_TOOL_PROFILE must be one of: coding, fleet, core, legacy, ops, full; "
+                f"got {val!r}"
             )
         return val
 

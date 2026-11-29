@@ -44,54 +44,32 @@ DELEGATION_TOOL_NAMES: frozenset[str] = frozenset({DELEGATION_TOOL_NAME})
 ACCESS_TOOL = Tool(
     name=DELEGATION_TOOL_NAME,
     description=(
-        "Manage zero-trust agent access (owner/head_agent): enroll subordinate agents, "
-        "grant/revoke shared namespaces, revoke agents (cascade), or inspect access."
+        "Manage zero-trust access (owner/head_agent): enroll, revoke_agent, grant, revoke_grant, inspect."
     ),
     inputSchema={
         "type": "object",
         "properties": {
-            "action": {
-                "type": "string",
-                "enum": list(ACCESS_ACTIONS),
-                "description": "Operation: enroll, revoke_agent, grant, revoke_grant, inspect.",
-            },
-            "target_principal_id": {
-                "type": "string",
-                "description": "Target agent/principal ID (optional for self inspect).",
-            },
-            "namespace_pattern": {
-                "type": "string",
-                "description": "Namespace or glob pattern for grant.",
-            },
+            "action": {"type": "string", "enum": list(ACCESS_ACTIONS), "description": "Operation."},
+            "target_principal_id": {"type": "string", "description": "Target principal ID."},
+            "namespace_pattern": {"type": "string", "description": "Namespace/glob for grant."},
             "permissions": {
                 "type": "array",
                 "items": {"type": "string", "enum": ["read", "write", "delete"]},
-                "description": "Permissions for grant.",
+                "description": "Grant permissions.",
             },
             "grant_id": {"type": "string", "description": "Grant ID for revoke_grant."},
             "role": {
                 "type": "string",
                 "enum": ["worker_agent", "service", "head_agent", "human", "owner"],
                 "default": "worker_agent",
-                "description": "Role for enroll (head_agent limited to worker_agent/service).",
+                "description": "Role for enroll.",
             },
-            "ttl_days": {"type": "integer", "description": "Grant TTL days (head max 30d)."},
-            "cascade": {"type": "boolean", "default": False, "description": "Cascade revoke_agent."},
-            "delegatable": {
-                "type": "boolean",
-                "default": False,
-                "description": "Owner-only: allow head_agent to re-delegate.",
-            },
-            "allow_external": {
-                "type": "boolean",
-                "default": False,
-                "description": "Permit credential over public ingress.",
-            },
+            "ttl_days": {"type": "integer", "description": "Grant TTL days."},
+            "cascade": {"type": "boolean", "default": False, "description": "Cascade revoke."},
+            "delegatable": {"type": "boolean", "default": False, "description": "Owner-only re-delegation."},
+            "allow_external": {"type": "boolean", "default": False, "description": "Allow external ingress."},
             "reason": {"type": "string", "default": "", "description": "Audit reason."},
-            "params": {
-                "type": "object",
-                "description": "Extra enroll options (initial_grants, namespace_ceiling, enroll_ttl_s).",
-            },
+            "params": {"type": "object", "description": "Extra options (initial_grants, ceiling, enroll_ttl_s)."},
         },
         "required": ["action"],
     },
