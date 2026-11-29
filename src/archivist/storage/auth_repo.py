@@ -1226,11 +1226,7 @@ class SqliteAuthRepository:
                     f"WHERE revoked_at IS NULL AND (principal_id IN ({placeholders}) "
                     + (f"OR created_by IN ({placeholders})" if cascade else "")
                     + ")",
-                    (
-                        (now, reason, *targets, *targets)
-                        if cascade
-                        else (now, reason, *targets)
-                    ),
+                    ((now, reason, *targets, *targets) if cascade else (now, reason, *targets)),
                 )
                 enroll_cur = conn.execute(
                     f"UPDATE auth_enrollment_tokens SET revoked_at = COALESCE(revoked_at, ?) "

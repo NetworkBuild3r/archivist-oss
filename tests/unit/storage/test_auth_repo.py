@@ -39,9 +39,7 @@ def test_migrations_registered_and_parity() -> None:
 @pytest.mark.asyncio
 async def test_principal_credential_and_grant_lifecycle(tmp_path: Path) -> None:
     invalidations: list[str] = []
-    repo = SqliteAuthRepository(
-        tmp_path / "auth.db", invalidation_callback=invalidations.append
-    )
+    repo = SqliteAuthRepository(tmp_path / "auth.db", invalidation_callback=invalidations.append)
     await repo.initialize()
     # Idempotent re-init
     await repo.initialize()
@@ -119,9 +117,7 @@ async def test_enrollment_token_atomic_20_way_race(tmp_path: Path) -> None:
         max_uses=1,
     )
 
-    results = await asyncio.gather(
-        *[repo.consume_enrollment_token(raw_hash) for _ in range(20)]
-    )
+    results = await asyncio.gather(*[repo.consume_enrollment_token(raw_hash) for _ in range(20)])
     winners = [r for r in results if r is not None]
     assert len(winners) == 1
     assert winners[0].uses_count == 1
@@ -132,9 +128,7 @@ async def test_enrollment_token_atomic_20_way_race(tmp_path: Path) -> None:
 async def test_cascade_revoke_principal(tmp_path: Path) -> None:
     """AC-4: Cascade revoking a head agent kills its creds, invites, child workers, and grants."""
     invalidations: list[str] = []
-    repo = SqliteAuthRepository(
-        tmp_path / "cascade.db", invalidation_callback=invalidations.append
-    )
+    repo = SqliteAuthRepository(tmp_path / "cascade.db", invalidation_callback=invalidations.append)
     await repo.initialize()
 
     await repo.create_principal(

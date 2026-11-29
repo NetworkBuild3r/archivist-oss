@@ -508,7 +508,9 @@ def unpack_mcp_tool_result(
         and not parsed.get("deleted")
         and not parsed.get("forgotten")
     )
-    store_rejected = tool_name in ("archivist_store", "memory_save") and parsed.get("stored") is False
+    store_rejected = (
+        tool_name in ("archivist_store", "memory_save") and parsed.get("stored") is False
+    )
     if (is_error or has_error_field or store_rejected) and raise_on_error:
         raw_detail = (
             parsed.get("error")

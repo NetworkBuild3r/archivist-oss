@@ -66,10 +66,21 @@ ACCESS_TOOL = Tool(
             },
             "ttl_days": {"type": "integer", "description": "Grant TTL days."},
             "cascade": {"type": "boolean", "default": False, "description": "Cascade revoke."},
-            "delegatable": {"type": "boolean", "default": False, "description": "Owner-only re-delegation."},
-            "allow_external": {"type": "boolean", "default": False, "description": "Allow external ingress."},
+            "delegatable": {
+                "type": "boolean",
+                "default": False,
+                "description": "Owner-only re-delegation.",
+            },
+            "allow_external": {
+                "type": "boolean",
+                "default": False,
+                "description": "Allow external ingress.",
+            },
             "reason": {"type": "string", "default": "", "description": "Audit reason."},
-            "params": {"type": "object", "description": "Extra options (initial_grants, ceiling, enroll_ttl_s)."},
+            "params": {
+                "type": "object",
+                "description": "Extra options (initial_grants, ceiling, enroll_ttl_s).",
+            },
         },
         "required": ["action"],
     },
@@ -126,7 +137,9 @@ async def _handle_enroll(arguments: dict[str, Any]) -> list[TextContent]:
 
     target_id = str(arguments.get("target_principal_id") or "").strip()
     if not target_id:
-        return error_response({"error": "invalid_request", "detail": "target_principal_id is required"})
+        return error_response(
+            {"error": "invalid_request", "detail": "target_principal_id is required"}
+        )
 
     service = get_auth_service()
     try:
@@ -175,7 +188,9 @@ async def _handle_revoke_agent(arguments: dict[str, Any]) -> list[TextContent]:
 
     target_id = str(arguments.get("target_principal_id") or "").strip()
     if not target_id:
-        return error_response({"error": "invalid_request", "detail": "target_principal_id is required"})
+        return error_response(
+            {"error": "invalid_request", "detail": "target_principal_id is required"}
+        )
 
     service = get_auth_service()
     try:
@@ -264,7 +279,9 @@ async def _handle_revoke_grant(arguments: dict[str, Any]) -> list[TextContent]:
         return _handle_auth_error(exc)
 
     if not revoked:
-        return error_response({"error": "grant_not_found", "detail": f"Grant '{grant_id}' not found"})
+        return error_response(
+            {"error": "grant_not_found", "detail": f"Grant '{grant_id}' not found"}
+        )
 
     return success_response({"revoked": True, "grant_id": grant_id})
 

@@ -32,7 +32,9 @@ async def _actor_context(service: AuthService, actor_id: str) -> RequestContext:
     if principal is None:
         raise AuthError(f"Actor principal '{actor_id}' not found", code="unknown_principal")
     if principal.status != "active":
-        raise AuthError(f"Actor principal '{actor_id}' is {principal.status}", code="principal_revoked")
+        raise AuthError(
+            f"Actor principal '{actor_id}' is {principal.status}", code="principal_revoked"
+        )
     grants = await service.repo.list_namespace_grants(
         principal_id=principal.id, include_revoked=False
     )
@@ -64,7 +66,9 @@ def run_auth_cli(args: argparse.Namespace) -> int:
     """Dispatch ``archivist auth <action>`` subcommand."""
     action = getattr(args, "auth_action", None)
     if not action:
-        sys.stderr.write("Missing auth action (init-owner|mint-token|enroll|grant|revoke|inspect)\n")
+        sys.stderr.write(
+            "Missing auth action (init-owner|mint-token|enroll|grant|revoke|inspect)\n"
+        )
         return 2
 
     try:

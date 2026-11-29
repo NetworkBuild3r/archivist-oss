@@ -64,7 +64,9 @@ async def handle_auth_enroll(request: Request) -> JSONResponse:
             if isinstance(parsed, dict):
                 body = parsed
     except Exception:
-        return JSONResponse({"error": "invalid_json", "detail": "Expected JSON object"}, status_code=400)
+        return JSONResponse(
+            {"error": "invalid_json", "detail": "Expected JSON object"}, status_code=400
+        )
 
     enroll_token = str(body.get("enrollment_token") or body.get("token") or "").strip()
     if not enroll_token:
@@ -72,7 +74,10 @@ async def handle_auth_enroll(request: Request) -> JSONResponse:
 
     if not enroll_token:
         return JSONResponse(
-            {"error": "missing_enrollment_token", "detail": "Provide enrollment_token in JSON body or Authorization header"},
+            {
+                "error": "missing_enrollment_token",
+                "detail": "Provide enrollment_token in JSON body or Authorization header",
+            },
             status_code=400,
         )
 
@@ -121,7 +126,9 @@ async def handle_auth_rotate(request: Request) -> JSONResponse:
             if isinstance(parsed, dict) and "grace_seconds" in parsed:
                 grace_seconds = int(parsed["grace_seconds"])
     except Exception:
-        return JSONResponse({"error": "invalid_request", "detail": "Invalid grace_seconds"}, status_code=400)
+        return JSONResponse(
+            {"error": "invalid_request", "detail": "Invalid grace_seconds"}, status_code=400
+        )
 
     service = get_auth_service()
     try:
@@ -161,7 +168,11 @@ async def handle_admin_list_principals(request: Request) -> JSONResponse:
     ctx_or_err = _ensure_owner_ctx(request)
     if isinstance(ctx_or_err, JSONResponse):
         return ctx_or_err
-    include_revoked = request.query_params.get("include_revoked", "").lower() in ("1", "true", "yes")
+    include_revoked = request.query_params.get("include_revoked", "").lower() in (
+        "1",
+        "true",
+        "yes",
+    )
     parent_id = request.query_params.get("parent_principal_id") or None
     service = get_auth_service()
     principals = await service.repo.list_principals(
@@ -363,7 +374,9 @@ async def handle_admin_create_grant(request: Request) -> JSONResponse:
         grant = await service.grant_namespace(
             ctx_or_err,
             target_principal_id=str(body.get("principal_id") or "").strip(),
-            namespace_pattern=str(body.get("namespace_pattern") or body.get("namespace") or "").strip(),
+            namespace_pattern=str(
+                body.get("namespace_pattern") or body.get("namespace") or ""
+            ).strip(),
             permissions=body.get("permissions") or ("read",),
             ttl_days=body.get("ttl_days"),
             delegatable=bool(body.get("delegatable", False)),
@@ -446,7 +459,9 @@ AUTH_ROUTES: list[Route] = [
     Route("/admin/auth/principals", handle_admin_list_principals, methods=["GET"]),
     Route("/admin/auth/principals", handle_admin_create_principal, methods=["POST"]),
     Route("/admin/auth/principals/{principal_id}", handle_admin_inspect_principal, methods=["GET"]),
-    Route("/admin/auth/principals/{principal_id}/tokens", handle_admin_mint_token, methods=["POST"]),
+    Route(
+        "/admin/auth/principals/{principal_id}/tokens", handle_admin_mint_token, methods=["POST"]
+    ),
     Route(
         "/admin/auth/principals/{principal_id}/revoke",
         handle_admin_revoke_principal,

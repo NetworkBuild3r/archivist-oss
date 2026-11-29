@@ -102,21 +102,27 @@ class AuthError(Exception):
 class InvalidTokenError(AuthError):
     """Token is malformed, unknown, or revoked."""
 
-    def __init__(self, message: str = "Invalid or revoked credential", *, code: str = "invalid_token") -> None:
+    def __init__(
+        self, message: str = "Invalid or revoked credential", *, code: str = "invalid_token"
+    ) -> None:
         super().__init__(message, code=code, http_status=401)
 
 
 class ExpiredTokenError(AuthError):
     """Token has exceeded its lifetime, idle timeout, or rotation grace window."""
 
-    def __init__(self, message: str = "Credential expired", *, code: str = "credential_expired") -> None:
+    def __init__(
+        self, message: str = "Credential expired", *, code: str = "credential_expired"
+    ) -> None:
         super().__init__(message, code=code, http_status=401)
 
 
 class RevokedPrincipalError(AuthError):
     """Principal has been revoked or suspended."""
 
-    def __init__(self, message: str = "Principal is revoked", *, code: str = "principal_revoked") -> None:
+    def __init__(
+        self, message: str = "Principal is revoked", *, code: str = "principal_revoked"
+    ) -> None:
         super().__init__(message, code=code, http_status=401)
 
 
@@ -524,7 +530,10 @@ class AuthService:
         # Idle timeout check
         if cred.idle_timeout_s is not None and cred.idle_timeout_s > 0:
             reference_dt = _parse_iso(cred.last_used_at) or _parse_iso(cred.created_at)
-            if reference_dt is not None and (now - reference_dt).total_seconds() > cred.idle_timeout_s:
+            if (
+                reference_dt is not None
+                and (now - reference_dt).total_seconds() > cred.idle_timeout_s
+            ):
                 self._cache.pop(key_prefix, None)
                 self._emit_metric("denial", {"reason": "credential_idle_expired"})
                 raise ExpiredTokenError(
@@ -572,7 +581,10 @@ class AuthService:
             last_dt = _parse_iso(cred.last_used_at)
             if last_dt is None or (now - last_dt).total_seconds() >= LAST_USED_TOUCH_INTERVAL_S:
                 should_touch = True
-        elif cached is not None and (now_mono - cached.last_touched_mono) >= LAST_USED_TOUCH_INTERVAL_S:
+        elif (
+            cached is not None
+            and (now_mono - cached.last_touched_mono) >= LAST_USED_TOUCH_INTERVAL_S
+        ):
             cached.last_touched_mono = now_mono
             should_touch = True
 
@@ -583,13 +595,16 @@ class AuthService:
         active_grants = tuple(
             (g.namespace_pattern, g.permissions)
             for g in grants
-            if g.revoked_at is None and (_parse_iso(g.expires_at) is None or _parse_iso(g.expires_at) > now)  # type: ignore[operator]
+            if g.revoked_at is None
+            and (_parse_iso(g.expires_at) is None or _parse_iso(g.expires_at) > now)  # type: ignore[operator]
         )
 
         auth_method = "admin_key" if cred.token_kind == CREDENTIAL_KIND_ADMIN else "agent_key"
         actor_type = "verified_human" if principal.role in ("owner", "human") else "verified_agent"
 
-        self._emit_metric("request", {"method": auth_method, "role": principal.role, "outcome": "ok"})
+        self._emit_metric(
+            "request", {"method": auth_method, "role": principal.role, "outcome": "ok"}
+        )
         return RequestContext(
             principal_id=principal.id,
             actor_type=actor_type,
@@ -862,7 +877,9 @@ class AuthService:
             if static_ns is not None and static_ns.delegatable:
                 has_all_perms = True
                 for perm in permissions:
-                    allowed_list = static_ns.write if perm in ("write", "delete") else static_ns.read
+                    allowed_list = (
+                        static_ns.write if perm in ("write", "delete") else static_ns.read
+                    )
                     if not ("all" in allowed_list or actor_ctx.principal_id in allowed_list):
                         has_all_perms = False
                         break
@@ -958,7 +975,9 @@ class AuthService:
                         code="grant_ttl_exceeds_max",
                     )
                 await self._assert_head_can_delegate_namespace(actor_ctx, ns_pat, perms, now)
-            validated_grants.append((ns_pat, perms, int(g_ttl) if g_ttl is not None else None, g_delegatable, g_reason))
+            validated_grants.append(
+                (ns_pat, perms, int(g_ttl) if g_ttl is not None else None, g_delegatable, g_reason)
+            )
 
         # Create or verify target principal
         existing = await self.repo.get_principal(target_principal_id)
@@ -977,7 +996,10 @@ class AuthService:
                 raise RevokedPrincipalError(
                     f"Target principal '{target_principal_id}' is {existing.status}"
                 )
-            if actor_ctx.role == "head_agent" and existing.parent_principal_id != actor_ctx.principal_id:
+            if (
+                actor_ctx.role == "head_agent"
+                and existing.parent_principal_id != actor_ctx.principal_id
+            ):
                 raise DelegationDeniedError(
                     f"Head agent '{actor_ctx.principal_id}' does not own principal '{target_principal_id}'",
                     code="not_parent_principal",
@@ -1192,7 +1214,9 @@ class AuthService:
                 code="unknown_principal",
             )
         if target.status != "active":
-            raise RevokedPrincipalError(f"Target principal '{target_principal_id}' is {target.status}")
+            raise RevokedPrincipalError(
+                f"Target principal '{target_principal_id}' is {target.status}"
+            )
 
         if actor_ctx.role == "owner":
             depth = 0
@@ -1286,7 +1310,9 @@ class AuthService:
                 detail={"grant_id": grant_id, "reason": reason},
             )
             self.invalidate_cache(principal_id=grant.principal_id)
-            self._emit_metric("mutation", {"action": "namespace_revoke", "actor_role": actor_ctx.role})
+            self._emit_metric(
+                "mutation", {"action": "namespace_revoke", "actor_role": actor_ctx.role}
+            )
             return True
         return False
 
@@ -1377,7 +1403,9 @@ class AuthService:
                 "principal_id": target_id,
                 "registered": False,
                 "role": actor_ctx.role if target_id == actor_ctx.principal_id else None,
-                "auth_method": actor_ctx.auth_method if target_id == actor_ctx.principal_id else None,
+                "auth_method": actor_ctx.auth_method
+                if target_id == actor_ctx.principal_id
+                else None,
                 "credentials": [],
                 "dynamic_grants": [],
                 "accessible_namespaces": rbac.list_accessible_namespaces(
@@ -1390,7 +1418,9 @@ class AuthService:
 
         inspect_ctx = RequestContext(
             principal_id=principal.id,
-            actor_type="verified_human" if principal.role in ("owner", "human") else "verified_agent",
+            actor_type="verified_human"
+            if principal.role in ("owner", "human")
+            else "verified_agent",
             tenant_id=principal.tenant_id,
             role=principal.role,
             auth_method="agent_key",
@@ -1460,7 +1490,9 @@ def get_auth_service() -> AuthService:
 
         _auth_service = AuthService(
             repo=get_auth_repository(),
-            cache_ttl_s=float(getattr(cfg, "ARCHIVIST_AUTH_CACHE_TTL_S", DEFAULT_CACHE_TTL_SECONDS)),
+            cache_ttl_s=float(
+                getattr(cfg, "ARCHIVIST_AUTH_CACHE_TTL_S", DEFAULT_CACHE_TTL_SECONDS)
+            ),
             gateway_hmac_secret=str(getattr(cfg, "ARCHIVIST_GATEWAY_HMAC_SECRET", "")),
             head_grant_max_ttl_days=int(
                 getattr(cfg, "ARCHIVIST_HEAD_GRANT_MAX_TTL_DAYS", DEFAULT_HEAD_GRANT_MAX_TTL_DAYS)

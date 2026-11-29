@@ -75,21 +75,29 @@ async def test_core_4_tools_local_roundtrip(local_store: LocalMemoryStore) -> No
 
 
 async def test_invalid_discriminators_return_self_correcting_enums() -> None:
-    r_bad = json.loads((await CORE_CONSOLIDATED_HANDLERS["memory_recall"]({"mode": "bogus"}))[0].text)
+    r_bad = json.loads(
+        (await CORE_CONSOLIDATED_HANDLERS["memory_recall"]({"mode": "bogus"}))[0].text
+    )
     assert r_bad["error"] == "invalid_mode"
     assert set(r_bad["valid_modes"]) == set(RECALL_MODES)
 
-    s_bad = json.loads((await CORE_CONSOLIDATED_HANDLERS["memory_save"]({"action": "bogus"}))[0].text)
+    s_bad = json.loads(
+        (await CORE_CONSOLIDATED_HANDLERS["memory_save"]({"action": "bogus"}))[0].text
+    )
     assert s_bad["error"] == "invalid_action"
     assert set(s_bad["valid_actions"]) == set(SAVE_ACTIONS)
 
     f_bad = json.loads(
-        (await CORE_CONSOLIDATED_HANDLERS["memory_forget"]({"memory_id": "1", "mode": "bogus"}))[0].text
+        (await CORE_CONSOLIDATED_HANDLERS["memory_forget"]({"memory_id": "1", "mode": "bogus"}))[
+            0
+        ].text
     )
     assert f_bad["error"] == "invalid_mode"
     assert set(f_bad["valid_modes"]) == set(FORGET_MODES)
 
-    i_bad = json.loads((await CORE_CONSOLIDATED_HANDLERS["memory_inspect"]({"view": "bogus"}))[0].text)
+    i_bad = json.loads(
+        (await CORE_CONSOLIDATED_HANDLERS["memory_inspect"]({"view": "bogus"}))[0].text
+    )
     assert i_bad["error"] == "invalid_view"
     assert set(i_bad["valid_views"]) == set(INSPECT_VIEWS)
 

@@ -147,7 +147,9 @@ async def test_single_url_hybrid_gateway_coexistence_and_adversarial_matrix(
 
         app = _build_conformance_app()
         transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://mcp-archivist") as client:
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://mcp-archivist"
+        ) as client:
             # --- A. Interactive Cursor OAuth human via Hybrid Gateway ---
             mode, gw_headers = route_gateway_request_headers(
                 {"Authorization": "Bearer google-oauth-token-xyz"},

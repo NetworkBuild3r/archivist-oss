@@ -164,9 +164,7 @@ async def test_enrollment_exchange_and_rotation_first_use_revocation(
     assert exc.value.code == "credential_revoked"
 
 
-async def test_gateway_human_hmac_assertion(
-    auth_service: AuthService, clock: _FakeClock
-) -> None:
+async def test_gateway_human_hmac_assertion(auth_service: AuthService, clock: _FakeClock) -> None:
     ts = str(int(clock.now.timestamp()))
     sig = sign_gateway_human_assertion("brian@ibhacked.us", ts, "super-secret-gateway-key")
 
@@ -239,7 +237,11 @@ async def test_prompt_injection_containment_and_cascade_revocation(
         target_principal_id="worker-1",
         role="worker_agent",
         initial_grants=[
-            {"namespace_pattern": "team-alpha-docs", "permissions": ["read", "write"], "ttl_days": 7}
+            {
+                "namespace_pattern": "team-alpha-docs",
+                "permissions": ["read", "write"],
+                "ttl_days": 7,
+            }
         ],
     )
     assert worker.parent_principal_id == "head-alpha"

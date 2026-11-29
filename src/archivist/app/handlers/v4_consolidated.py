@@ -233,7 +233,9 @@ async def _handle_memory_recall(arguments: dict[str, Any]) -> list[TextContent]:
         from archivist.app.handlers.tools_context import HANDLERS as CTX_HANDLERS
 
         if not query:
-            return error_response({"error": "query_required", "detail": "query is required for mode='context'"})
+            return error_response(
+                {"error": "query_required", "detail": "query is required for mode='context'"}
+            )
         payload = _merge_params(
             arguments,
             {
@@ -264,15 +266,27 @@ async def _handle_memory_recall(arguments: dict[str, Any]) -> list[TextContent]:
     }
     if mode == "search":
         if not query:
-            return error_response({"error": "query_required", "detail": "query is required for mode='search'"})
+            return error_response(
+                {"error": "query_required", "detail": "query is required for mode='search'"}
+            )
         base["query"] = query
     elif mode == "entity":
         if not query:
-            return error_response({"error": "query_required", "detail": "query (entity name) is required for mode='entity'"})
+            return error_response(
+                {
+                    "error": "query_required",
+                    "detail": "query (entity name) is required for mode='entity'",
+                }
+            )
         base["entity"] = query
     elif mode == "deref":
         if not query:
-            return error_response({"error": "query_required", "detail": "query (memory URI/ID) is required for mode='deref'"})
+            return error_response(
+                {
+                    "error": "query_required",
+                    "detail": "query (memory URI/ID) is required for mode='deref'",
+                }
+            )
         base["uri"] = query
         base["memory_id"] = query
     elif query:
@@ -309,7 +323,9 @@ async def _handle_memory_save(arguments: dict[str, Any]) -> list[TextContent]:
     if action == "save":
         content = str(arguments.get("content") or "").strip()
         if not content:
-            return error_response({"error": "content_required", "detail": "content is required for action='save'"})
+            return error_response(
+                {"error": "content_required", "detail": "content is required for action='save'"}
+            )
         payload = _merge_params(
             arguments,
             {

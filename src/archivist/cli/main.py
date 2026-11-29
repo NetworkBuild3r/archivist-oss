@@ -343,7 +343,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     auth_sub = p_auth.add_subparsers(dest="auth_action")
 
-    p_init_owner = auth_sub.add_parser("init-owner", help="Bootstrap an owner principal and admin key")
+    p_init_owner = auth_sub.add_parser(
+        "init-owner", help="Bootstrap an owner principal and admin key"
+    )
     p_init_owner.add_argument("--principal-id", required=True)
     p_init_owner.add_argument("--display-name", default=None)
     p_init_owner.add_argument("--ttl-days", type=int, default=90)
@@ -364,9 +366,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_mint.add_argument("--db", type=Path, default=None)
     p_mint.set_defaults(func=_cmd_auth)
 
-    p_enroll = auth_sub.add_parser("enroll", help="Exchange a 1-time arch_en_ token for an arch_ag_ key")
+    p_enroll = auth_sub.add_parser(
+        "enroll", help="Exchange a 1-time arch_en_ token for an arch_ag_ key"
+    )
     p_enroll.add_argument("--token", required=True)
-    p_enroll.add_argument("--url", default=None, help="Remote Archivist server URL (uses POST /auth/enroll)")
+    p_enroll.add_argument(
+        "--url", default=None, help="Remote Archivist server URL (uses POST /auth/enroll)"
+    )
     p_enroll.add_argument("--external", action="store_true")
     p_enroll.add_argument("--db", type=Path, default=None)
     p_enroll.set_defaults(func=_cmd_auth)

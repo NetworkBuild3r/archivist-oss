@@ -89,9 +89,7 @@ def route_gateway_request_headers(
     """
     # Always strip client-supplied gateway trust headers to prevent spoofing.
     cleaned = {
-        k: v
-        for k, v in incoming_headers.items()
-        if k.lower() not in _SPOOFABLE_GATEWAY_HEADERS
+        k: v for k, v in incoming_headers.items() if k.lower() not in _SPOOFABLE_GATEWAY_HEADERS
     }
     auth_val = next(
         (v for k, v in incoming_headers.items() if k.lower() == "authorization"),
@@ -107,9 +105,7 @@ def route_gateway_request_headers(
             raise ValueError("gateway_hmac_secret is required to sign human assertions")
         # Remove OAuth access token / X-API-Key before forwarding upstream.
         cleaned = {
-            k: v
-            for k, v in cleaned.items()
-            if k.lower() not in ("authorization", "x-api-key")
+            k: v for k, v in cleaned.items() if k.lower() not in ("authorization", "x-api-key")
         }
         cleaned.update(
             build_signed_human_headers(

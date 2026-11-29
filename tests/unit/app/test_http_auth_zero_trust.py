@@ -98,9 +98,7 @@ async def test_strict_mode_rejects_legacy_keys_and_accepts_zero_trust(
         assert r.status_code == 401
 
         # OpenClaw placeholder rejected
-        r = await client.get(
-            "/mcp/echo", headers={"Authorization": "Bearer ${ARCHIVIST_API_KEY}"}
-        )
+        r = await client.get("/mcp/echo", headers={"Authorization": "Bearer ${ARCHIVIST_API_KEY}"})
         assert r.status_code == 401
 
         # Owner admin token works on both /mcp and /admin/auth/*
@@ -207,7 +205,9 @@ async def test_gateway_hmac_human_and_hybrid_mode(
         assert r.json()["auth_method"] == "legacy_api_key"
 
         # Admin scope split preserved in hybrid mode
-        r = await client.get("/admin/ping", headers={"Authorization": "Bearer legacy-shared-secret"})
+        r = await client.get(
+            "/admin/ping", headers={"Authorization": "Bearer legacy-shared-secret"}
+        )
         assert r.status_code == 403
         r = await client.get("/admin/ping", headers={"Authorization": "Bearer legacy-admin-secret"})
         assert r.status_code == 200
