@@ -141,6 +141,9 @@ def test_v25_forward_migration_zero_data_loss_and_idempotent(tmp_path):
 
         # v3 tables & schema_migrations exist and are usable.
         mig_rows = conn.execute("SELECT version FROM schema_migrations").fetchall()
-        assert [r["version"] for r in mig_rows] == ["001_v3_bitemporal"]
+        assert [r["version"] for r in mig_rows] == [
+            "001_v3_bitemporal",
+            "002_zero_trust_auth",
+        ]
     finally:
         conn.close()

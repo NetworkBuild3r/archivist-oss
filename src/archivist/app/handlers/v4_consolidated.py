@@ -14,8 +14,8 @@ Hard CI budget: the entire 5-tool ``fleet`` surface stays ``< 1,200`` tokens
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
-from typing import Any
+from collections.abc import Awaitable, Callable, Mapping
+from typing import Any, cast
 
 from mcp.types import TextContent, Tool
 
@@ -23,6 +23,14 @@ from archivist.app.handlers._common import error_response, resolve_caller, succe
 from archivist.app.handlers.scope_resolver import _CURRENT_REQUEST_CONTEXT
 
 HandlerFn = Callable[[dict[str, Any]], Awaitable[list[TextContent]]]
+
+
+async def _invoke(
+    handlers: Mapping[str, Any], tool_name: str, payload: dict[str, Any]
+) -> list[TextContent]:
+    fn = cast(HandlerFn, handlers[tool_name])
+    return await fn(payload)
+
 
 RECALL_MODES: tuple[str, ...] = (
     "context",
@@ -245,7 +253,7 @@ async def _handle_memory_recall(arguments: dict[str, Any]) -> list[TextContent]:
                 "as_of": arguments.get("as_of"),
             },
         )
-        return await CTX_HANDLERS["archivist_get_context"](payload)
+        return await _invoke(CTX_HANDLERS, "archivist_get_context", payload)
 
     from archivist.app.handlers.tools_search import HANDLERS as SEARCH_HANDLERS
 
@@ -292,7 +300,7 @@ async def _handle_memory_recall(arguments: dict[str, Any]) -> list[TextContent]:
     elif query:
         base["query"] = query
 
-    return await SEARCH_HANDLERS[target_tool](_merge_params(arguments, base))
+    return await _invoke(SEARCH_HANDLERS, target_tool, _merge_params(arguments, base))
 
 
 async def _handle_memory_save(arguments: dict[str, Any]) -> list[TextContent]:
@@ -335,7 +343,7 @@ async def _handle_memory_save(arguments: dict[str, Any]) -> list[TextContent]:
                 "tags": arguments.get("tags"),
             },
         )
-        return await STORAGE_HANDLERS["archivist_store"](payload)
+        return await _invoke(STORAGE_HANDLERS, "archivist_store", payload)
 
     action_to_tool = {
         "pin": "archivist_pin",
@@ -351,7 +359,7 @@ async def _handle_memory_save(arguments: dict[str, Any]) -> list[TextContent]:
             "content": arguments.get("content"),
         },
     )
-    return await STORAGE_HANDLERS[action_to_tool[action]](payload)
+    return await _invoke(STORAGE_HANDLERS, action_to_tool[action], payload)
 
 
 async def _handle_memory_forget(arguments: dict[str, Any]) -> list[TextContent]:
@@ -391,7 +399,7 @@ async def _handle_memory_forget(arguments: dict[str, Any]) -> list[TextContent]:
             "reason": arguments.get("reason"),
         },
     )
-    return await STORAGE_HANDLERS["archivist_delete"](payload)
+    return await _invoke(STORAGE_HANDLERS, "archivist_delete", payload)
 
 
 async def _handle_memory_inspect(arguments: dict[str, Any]) -> list[TextContent]:
@@ -410,7 +418,7 @@ async def _handle_memory_inspect(arguments: dict[str, Any]) -> list[TextContent]
         from archivist.app.handlers.tools_docs import HANDLERS as DOCS_HANDLERS
 
         payload = _merge_params(arguments, {"section": arguments.get("topic") or "overview"})
-        return await DOCS_HANDLERS["archivist_get_reference_docs"](payload)
+        return await _invoke(DOCS_HANDLERS, "archivist_get_reference_docs", payload)
 
     # Namespaces view works everywhere (static YAML + dynamic DB grants)
     if view == "namespaces":
@@ -452,7 +460,7 @@ async def _handle_memory_inspect(arguments: dict[str, Any]) -> list[TextContent]
                 "limit": arguments.get("limit", 20),
             },
         )
-        return await SEARCH_HANDLERS["archivist_index"](payload)
+        return await _invoke(SEARCH_HANDLERS, "archivist_index", payload)
 
     from archivist.app.handlers.tools_admin import HANDLERS as ADMIN_HANDLERS
 
@@ -471,7 +479,7 @@ async def _handle_memory_inspect(arguments: dict[str, Any]) -> list[TextContent]
             "limit": arguments.get("limit", 20),
         },
     )
-    return await ADMIN_HANDLERS[view_to_admin[view]](payload)
+    return await _invoke(ADMIN_HANDLERS, view_to_admin[view], payload)
 
 
 CORE_CONSOLIDATED_HANDLERS: dict[str, HandlerFn] = {

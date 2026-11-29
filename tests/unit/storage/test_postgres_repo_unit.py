@@ -149,9 +149,12 @@ def test_pg_helpers_and_migration_assets():
 
 async def test_apply_postgres_migrations_idempotent():
     conn = _FakePgConn()
-    conn.fetch_responses = [[], [{"version": "001_v3_bitemporal"}]]
+    conn.fetch_responses = [
+        [],
+        [{"version": "001_v3_bitemporal"}, {"version": "002_zero_trust_auth"}],
+    ]
     first = await apply_postgres_migrations(conn)
-    assert first == ["001_v3_bitemporal"]
+    assert first == ["001_v3_bitemporal", "002_zero_trust_auth"]
     second = await apply_postgres_migrations(conn)
     assert second == []
 

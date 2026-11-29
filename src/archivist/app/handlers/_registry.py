@@ -243,9 +243,10 @@ async def dispatch_tool(name: str, arguments: dict) -> list[TextContent]:
             if name not in _full_registry:
                 _ensure_legacy_loaded()
 
-            handler = _full_registry.get(name)
-            if not handler:
+            found_handler = _full_registry.get(name)
+            if found_handler is None:
                 return error_response({"error": f"Unknown tool: {name}"})
+            handler = found_handler
 
     # Strict zero-trust caller identity binding (INIT-028/SPEC-004):
     # Reject mismatched self-asserted agent_id / caller_agent_id before dispatch.

@@ -471,6 +471,8 @@ class AuthService:
         now = self._clock()
         now_mono = self._mono()
 
+        cred: AuthCredential
+        principal: AuthPrincipal
         cached = self._cache.get(key_prefix)
         if cached is not None and now_mono < cached.expires_mono:
             self._cache_hits += 1
@@ -483,14 +485,16 @@ class AuthService:
             self._cache_misses += 1
             self._emit_metric("cache_miss", {})
             from_cache = False
-            cred = await self.repo.get_credential_by_prefix(key_prefix)
-            if cred is None:
+            fetched_cred = await self.repo.get_credential_by_prefix(key_prefix)
+            if fetched_cred is None:
                 self._emit_metric("denial", {"reason": "unknown_credential"})
                 raise InvalidTokenError("Unknown credential")
-            principal = await self.repo.get_principal(cred.principal_id)
-            if principal is None:
+            cred = fetched_cred
+            fetched_principal = await self.repo.get_principal(cred.principal_id)
+            if fetched_principal is None:
                 self._emit_metric("denial", {"reason": "unknown_principal"})
                 raise InvalidTokenError("Credential principal not found")
+            principal = fetched_principal
             grants_list = await self._list_active_grants(principal.id, now)
             grants = tuple(grants_list)
 
