@@ -27,6 +27,7 @@ from archivist.app.admin_observability import handle_audit, handle_lineage
 from archivist.app.auth_routes import AUTH_ROUTES
 from archivist.app.handlers.scope_resolver import reset_request_context, set_request_context
 from archivist.app.mcp_server import server
+from archivist.core import metrics as m
 from archivist.core.config import (
     ARCHIVIST_ADMIN_API_KEY,
     ARCHIVIST_API_KEY,
@@ -47,9 +48,17 @@ from archivist.core.config import (
     QDRANT_URL,
     VECTOR_DIM,
 )
+from archivist.core.observability import reset_request_id, set_request_id_from_scope
 from archivist.core.rbac import load_config as load_rbac_config
 from archivist.lifecycle.curator import curator_loop
 from archivist.lifecycle.curator_queue import drain as drain_curator_queue
+from archivist.security.auth_service import (
+    AuthError,
+    get_auth_service,
+    is_archivist_token,
+    redact_archivist_tokens,
+)
+from archivist.security.trust_tiers import RequestContext
 from archivist.storage.graph import init_schema_async
 from archivist.storage.qdrant import qdrant_client
 from archivist.write.indexer import delete_file_points, full_index, index_file
@@ -485,8 +494,6 @@ def _create_streamable_http_session_manager() -> StreamableHTTPSessionManager:
 
 class SseASGIApp:
     async def __call__(self, scope, receive, send):
-        from archivist.core.observability import reset_request_id, set_request_id_from_scope
-
         token = set_request_id_from_scope(scope)
         try:
             if sse_transport is None:
@@ -499,8 +506,6 @@ class SseASGIApp:
 
 class StreamableHTTPASGIApp:
     async def __call__(self, scope, receive, send):
-        from archivist.core.observability import reset_request_id, set_request_id_from_scope
-
         token = set_request_id_from_scope(scope)
         try:
             manager = streamable_http_session_manager
@@ -589,14 +594,6 @@ class ArchivistAuthMiddleware(BaseHTTPMiddleware):
         if path.rstrip("/") == "/auth/enroll":
             return await call_next(request)
 
-        from archivist.security.auth_service import (
-            AuthError,
-            get_auth_service,
-            is_archivist_token,
-            redact_archivist_tokens,
-        )
-        from archivist.security.trust_tiers import RequestContext
-
         auth_mode = (ARCHIVIST_AUTH_MODE or "legacy").strip().lower()
         auth = request.headers.get("authorization", "")
         xkey = request.headers.get("x-api-key", "")
@@ -677,8 +674,6 @@ class ArchivistAuthMiddleware(BaseHTTPMiddleware):
         if is_admin and ARCHIVIST_ADMIN_API_KEY:
             if self._matches_key(auth, xkey, ARCHIVIST_ADMIN_API_KEY):
                 if auth_mode == "hybrid":
-                    from archivist.core import metrics as m
-
                     m.inc(m.AUTH_LEGACY_COMPAT_TOTAL, {"scope": "admin"})
                     logger.info("auth.legacy_compat_used path=%s scope=admin", path)
                 ctx = RequestContext(
@@ -711,8 +706,6 @@ class ArchivistAuthMiddleware(BaseHTTPMiddleware):
             return JSONResponse({"error": "unauthorized"}, status_code=401)
 
         if auth_mode == "hybrid":
-            from archivist.core import metrics as m
-
             m.inc(m.AUTH_LEGACY_COMPAT_TOTAL, {"scope": "mcp"})
             logger.info("auth.legacy_compat_used path=%s scope=mcp", path)
         ctx = RequestContext(
