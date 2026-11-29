@@ -677,6 +677,9 @@ class ArchivistAuthMiddleware(BaseHTTPMiddleware):
         if is_admin and ARCHIVIST_ADMIN_API_KEY:
             if self._matches_key(auth, xkey, ARCHIVIST_ADMIN_API_KEY):
                 if auth_mode == "hybrid":
+                    from archivist.core import metrics as m
+
+                    m.inc(m.AUTH_LEGACY_COMPAT_TOTAL, {"scope": "admin"})
                     logger.info("auth.legacy_compat_used path=%s scope=admin", path)
                 ctx = RequestContext(
                     principal_id="legacy-admin",
@@ -708,6 +711,9 @@ class ArchivistAuthMiddleware(BaseHTTPMiddleware):
             return JSONResponse({"error": "unauthorized"}, status_code=401)
 
         if auth_mode == "hybrid":
+            from archivist.core import metrics as m
+
+            m.inc(m.AUTH_LEGACY_COMPAT_TOTAL, {"scope": "mcp"})
             logger.info("auth.legacy_compat_used path=%s scope=mcp", path)
         ctx = RequestContext(
             principal_id="legacy-api-key",

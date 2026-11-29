@@ -256,6 +256,35 @@ def _pattern_is_subset(child_pattern: str, parent_pattern: str) -> bool:
     return False
 
 
+def default_auth_metrics_hook(event: str, labels: dict[str, str]) -> None:
+    """Emit bounded-cardinality Prometheus counters for auth events (INIT-028/SPEC-006)."""
+    from archivist.core import metrics as m
+
+    if event == "request":
+        m.inc(
+            m.AUTH_REQUESTS_TOTAL,
+            {
+                "method": labels.get("method", "unknown"),
+                "role": labels.get("role", "unknown"),
+                "outcome": labels.get("outcome", "ok"),
+            },
+        )
+    elif event == "denial":
+        m.inc(m.AUTH_DENIALS_TOTAL, {"reason": labels.get("reason", "unknown")})
+    elif event == "mutation":
+        m.inc(
+            m.AUTH_MUTATIONS_TOTAL,
+            {
+                "action": labels.get("action", "unknown"),
+                "actor_role": labels.get("actor_role", "unknown"),
+            },
+        )
+    elif event == "cache_hit":
+        m.inc(m.AUTH_CACHE_HITS_TOTAL)
+    elif event == "cache_miss":
+        m.inc(m.AUTH_CACHE_MISSES_TOTAL)
+
+
 class _CachedAuthEntry:
     __slots__ = ("credential", "expires_mono", "grants", "last_touched_mono", "principal")
 
@@ -303,7 +332,7 @@ class AuthService:
         self.gateway_max_skew_s = max(1, int(gateway_max_skew_s))
         self._clock = clock or (lambda: datetime.now(UTC))
         self._mono = mono_clock or time.monotonic
-        self._metrics_hook = metrics_hook
+        self._metrics_hook = metrics_hook if metrics_hook is not None else default_auth_metrics_hook
 
         self._cache: dict[str, _CachedAuthEntry] = {}
         self._cache_hits = 0
