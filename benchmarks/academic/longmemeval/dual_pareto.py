@@ -32,8 +32,11 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import time
+import uuid
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -64,6 +67,17 @@ from benchmarks.academic.longmemeval.endpoints import (
     EvalEndpointConfig,
     OpenAICompatEvalClient,
 )
+from benchmarks.academic.longmemeval.remote_client import (
+    DEFAULT_NAMESPACE_PREFIX,
+    DEFAULT_OUTBOX_POLL_TIMEOUT,
+    DEFAULT_OUTBOX_WAIT_SECONDS,
+    DEFAULT_REMOTE_AGENT_ID,
+    DEFAULT_REMOTE_RETRIEVAL_TOOL,
+    VALID_REMOTE_RETRIEVAL_TOOLS,
+    RemoteArchivistClient,
+    RemoteArchivistConfig,
+    format_remote_retrieval,
+)
 from benchmarks.cache import DiskCache, SpendTracker
 from benchmarks.codemembench.schema import atomic_write_text
 from benchmarks.env_loader import load_repo_env
@@ -74,6 +88,7 @@ from benchmarks.stats import (
     maybe_ci,
     mcnemar_exact_test,
     percentile,
+    wilson_ci,
 )
 
 load_repo_env()
@@ -84,6 +99,13 @@ OPERATING_POINTS: tuple[str, ...] = (
     "zero_llm_local_default",
     "one_pass_async_consolidated",
     "firewall_off_control",
+)
+REMOTE_OPERATING_POINT = "remote_mcp"
+ZERO_LLM_SINGLE_STORE_ALIAS = "zero_llm_single_store"
+ALL_OPERATING_POINTS: tuple[str, ...] = (
+    *OPERATING_POINTS,
+    ZERO_LLM_SINGLE_STORE_ALIAS,
+    REMOTE_OPERATING_POINT,
 )
 
 _ANSWER_SYSTEM_PROMPT = (
@@ -113,6 +135,20 @@ DGX Spark (local OpenAI-compatible vLLM / SGLang / Ollama / llama.cpp) $0 cloud 
     --checkpoint-dir .benchmarks/checkpoints_dgx \\
     --output .benchmarks/v3_longmemeval_s_500q_dgx.json \\
     --markdown-output .benchmarks/v3_longmemeval_s_500q_dgx.md
+
+  # 3. Benchmark a live remote K8s Archivist MCP deployment (--archivist-url):
+  ARCHIVIST_API_KEY=... python -m benchmarks.academic.longmemeval.dual_pareto \\
+    --data-file data/longmemeval/longmemeval_s_cleaned.json \\
+    --archivist-url http://127.0.0.1:3100 \\
+    --base-url http://127.0.0.1:11434/v1 \\
+    --model Qwen/Qwen3.6-35B-A3B \\
+    --judge-model Qwen/Qwen3.6-35B-A3B \\
+    --max-tokens 4000 \\
+    --concurrency 4 \\
+    --cache-dir .benchmarks/cache_remote \\
+    --checkpoint-dir .benchmarks/checkpoints_remote \\
+    --output .benchmarks/remote_mcp_longmemeval_s.json \\
+    --markdown-output .benchmarks/remote_mcp_longmemeval_s.md
 """
 
 
@@ -491,6 +527,258 @@ async def _evaluate_single_question_v3(
                 onnx.unload()
 
 
+class _CleanupTracker:
+    """Thread-safe accumulator for remote MCP scratch-memory cleanup stats."""
+
+    def __init__(self, *, keep_namespaces: bool = False) -> None:
+        self._lock = threading.Lock()
+        self.stored_count: int = 0
+        self.deleted_count: int = 0
+        self.cleanup_failures: int = 0
+        self.keep_namespaces: bool = keep_namespaces
+
+    def record(self, *, stored: int, deleted: int, failures: int) -> None:
+        with self._lock:
+            self.stored_count += max(0, int(stored))
+            self.deleted_count += max(0, int(deleted))
+            self.cleanup_failures += max(0, int(failures))
+
+    def summary(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "stored_count": self.stored_count,
+                "deleted_count": self.deleted_count,
+                "cleanup_failures": self.cleanup_failures,
+                "keep_namespaces": self.keep_namespaces,
+            }
+
+
+async def _evaluate_single_question_remote_mcp(
+    *,
+    item: dict[str, Any],
+    question_index: int,
+    run_id: str,
+    max_tokens: int,
+    search_limit: int,
+    dry_run: bool,
+    eval_client: OpenAICompatEvalClient | None,
+    spend_tracker: SpendTracker,
+    remote_client: RemoteArchivistClient,
+    remote_config: RemoteArchivistConfig,
+    cleanup_tracker: _CleanupTracker | None = None,
+) -> dict[str, Any]:
+    """Evaluate one LongMemEval question against a live remote Archivist MCP server.
+
+    Zero production pollution guarantee: every question uses a fresh scratch namespace
+    (``{namespace_prefix}-{run_id}-q{idx:04d}``) and EVERY stored ``memory_id`` is
+    deleted in a ``finally:`` block via ``archivist_delete(mode="delete")`` even if
+    ingest, retrieval, answer, or judge raises (opt-out only via ``--keep-namespaces``).
+    """
+    qid = str(item.get("question_id", ""))
+    question = str(item.get("question", ""))
+    answer_gt = str(item.get("answer", ""))
+    question_type = str(item.get("question_type", "unknown"))
+    question_date = str(item.get("question_date") or "").strip()
+    is_abstention = qid.endswith("_abs")
+    sessions = item.get("haystack_sessions", [])
+    dates = item.get("haystack_dates", [])
+    raw_sids = item.get("haystack_session_ids") or []
+    session_ids = (
+        [str(s) for s in raw_sids]
+        if len(raw_sids) == len(sessions)
+        else [f"session-{si + 1:04d}" for si in range(len(sessions))]
+    )
+
+    namespace = remote_config.make_question_namespace(run_id, question_index)
+    md_files, fname_to_sid = _sessions_to_markdown(sessions, dates, qid, session_ids=session_ids)
+
+    stored_memory_ids: list[str] = []
+    memory_id_to_sid: dict[str, str] = {}
+    store_latencies_ms: list[float] = []
+    cleanup_deleted = 0
+    cleanup_failures = 0
+
+    ingest_time_ms = 0.0
+    outbox_wait_ms = 0.0
+    latency_ms = 0.0
+    context_tokens = 0
+    retrieval_metrics: dict[str, float] = {}
+    retrieved_sids: list[str] = []
+    evidence_ids = {str(e) for e in item.get("answer_session_ids", [])}
+    hypothesis = ""
+    correct = False
+
+    async with remote_client.session() as mcp_session:
+        try:
+            # 1. Ingest all sessions into the isolated per-question scratch namespace.
+            t_ing = time.perf_counter()
+            for si, (fname, content) in enumerate(md_files):
+                sid = fname_to_sid.get(fname, session_ids[si])
+                t_s = time.perf_counter()
+                store_res = await mcp_session.store(
+                    text=content,
+                    agent_id=remote_config.agent_id,
+                    namespace=namespace,
+                    source="longmemeval",
+                    source_trace={
+                        "tool": "longmemeval_remote_mcp",
+                        "session_id": sid,
+                    },
+                    force_skip_conflict_check=True,
+                )
+                store_latencies_ms.append(round((time.perf_counter() - t_s) * 1000.0, 2))
+                mid = str(store_res.get("memory_id") or "").strip()
+                if mid:
+                    stored_memory_ids.append(mid)
+                    memory_id_to_sid[mid] = sid
+            ingest_time_ms = round((time.perf_counter() - t_ing) * 1000.0, 2)
+
+            # 2. Wait for async outbox drain (OUTBOX_ENABLED=true) before retrieval.
+            drain_info = await remote_client.wait_for_outbox_drain()
+            outbox_wait_ms = float(drain_info.get("wait_ms", 0.0))
+
+            # 3. Retrieve context via configured core MCP tool.
+            t_ret = time.perf_counter()
+            if remote_config.retrieval_tool == "get_context":
+                raw_ret = await mcp_session.get_context(
+                    agent_id=remote_config.agent_id,
+                    task_description=question,
+                    namespace=namespace,
+                    max_tokens=max_tokens,
+                    mode="normal",
+                    tier_policy="adaptive",
+                    include_graph=True,
+                    include_tips=False,
+                )
+            else:
+                raw_ret = await mcp_session.search(
+                    query=question,
+                    agent_id=remote_config.agent_id,
+                    namespace=namespace,
+                    limit=search_limit,
+                    max_tokens=max_tokens,
+                    refine=False,
+                    tier="l2",
+                    min_score=remote_config.min_score,
+                )
+            latency_ms = round((time.perf_counter() - t_ret) * 1000.0, 2)
+
+            context_text, enriched_sources, context_tokens = format_remote_retrieval(
+                raw_ret,
+                max_tokens=max_tokens,
+                memory_id_to_session_id=memory_id_to_sid,
+            )
+            retrieved_sids = map_sources_to_session_ids(enriched_sources, session_ids, fname_to_sid)
+
+            if evidence_ids and not is_abstention:
+                for k in (5, 10):
+                    retrieval_metrics[f"recall@{k}"] = round(
+                        _recall_at_k(retrieved_sids, evidence_ids, k), 4
+                    )
+                    retrieval_metrics[f"ndcg@{k}"] = round(
+                        _ndcg_at_k(retrieved_sids, evidence_ids, k), 4
+                    )
+
+            # 4. Generate answer and run judge (reusing exact endpoints.py + cache + SpendTracker).
+            if dry_run:
+                if is_abstention:
+                    hypothesis = "This information is not available in my memory."
+                    correct = True
+                else:
+                    found_gt = answer_gt.lower() in context_text.lower()
+                    hypothesis = answer_gt if found_gt else "Not available in memory."
+                    correct = found_gt
+                spend_tracker.record_usage(
+                    prompt_tokens=max(1, context_tokens),
+                    completion_tokens=12,
+                    elapsed_seconds=0.002,
+                )
+            else:
+                assert eval_client is not None
+                date_header = f"Current date: {question_date}\n\n" if question_date else ""
+                ans_prompt = (
+                    f"{date_header}"
+                    f"Retrieved memories:\n{context_text or '(no memories retrieved)'}\n\n"
+                    f"Question: {question}\n\nAnswer concisely:"
+                )
+                hypothesis = await eval_client.chat_completion(
+                    role="answer",
+                    prompt=ans_prompt,
+                    system=_ANSWER_SYSTEM_PROMPT,
+                    max_tokens=256,
+                    temperature=0.0,
+                    use_judge_endpoint=False,
+                )
+                judge_prompt = _get_judge_prompt(
+                    task=question_type,
+                    question=question,
+                    answer=answer_gt,
+                    response=hypothesis,
+                    abstention=is_abstention,
+                )
+                verdict_text = await eval_client.chat_completion(
+                    role="judge",
+                    prompt=judge_prompt,
+                    max_tokens=10,
+                    temperature=0.0,
+                    use_judge_endpoint=True,
+                )
+                correct = "yes" in (verdict_text or "").strip().lower()
+        finally:
+            if not remote_config.keep_namespaces:
+                for mid in stored_memory_ids:
+                    try:
+                        await mcp_session.delete(
+                            memory_id=mid,
+                            agent_id=remote_config.agent_id,
+                            namespace=namespace,
+                            mode="delete",
+                            reason="longmemeval benchmark cleanup",
+                        )
+                        cleanup_deleted += 1
+                    except Exception as exc:
+                        cleanup_failures += 1
+                        logger.warning(
+                            "Cleanup failed for memory_id=%s in namespace=%s: %s",
+                            mid,
+                            namespace,
+                            exc,
+                        )
+            if cleanup_tracker is not None:
+                cleanup_tracker.record(
+                    stored=len(stored_memory_ids),
+                    deleted=cleanup_deleted,
+                    failures=cleanup_failures,
+                )
+
+    return {
+        "question_id": qid,
+        "question_type": question_type,
+        "question_date": question_date,
+        "is_abstention": is_abstention,
+        "operating_point": REMOTE_OPERATING_POINT,
+        "max_tokens": max_tokens,
+        "firewall_enabled": True,
+        "correct": bool(correct),
+        "hypothesis": hypothesis[:500],
+        "retrieval": retrieval_metrics,
+        "retrieved_session_ids": retrieved_sids[:10],
+        "evidence_session_ids": sorted(evidence_ids),
+        "latency_ms": latency_ms,
+        "context_tokens": int(context_tokens),
+        "ingest_time_ms": ingest_time_ms,
+        "ingest_llm_calls": 0,
+        "abstain_recommended": False,
+        "namespace": namespace,
+        "store_latencies_ms": store_latencies_ms,
+        "outbox_wait_ms": round(outbox_wait_ms, 2),
+        "stored_count": len(stored_memory_ids),
+        "deleted_count": cleanup_deleted,
+        "cleanup_failures": cleanup_failures,
+        "keep_namespaces": remote_config.keep_namespaces,
+    }
+
+
 def _summarize_point(
     *,
     operating_point: str,
@@ -512,6 +800,9 @@ def _summarize_point(
         scores = [1.0 if r["correct"] else 0.0 for r in rows]
         qt_entry: dict[str, Any] = {"count": len(rows)}
         maybe_ci(scores, "accuracy", qt_entry)
+        qt_correct = sum(1 for r in rows if r["correct"])
+        if rows:
+            qt_entry["accuracy_wilson_ci95"] = list(wilson_ci(qt_correct, len(rows)))
         task_accs.append(float(qt_entry["accuracy"]))
         for rk in ("recall@5", "ndcg@5", "recall@10", "ndcg@10"):
             vals = [r["retrieval"][rk] for r in rows if rk in r.get("retrieval", {})]
@@ -522,6 +813,8 @@ def _summarize_point(
     all_scores = [1.0 if r["correct"] else 0.0 for r in entries]
     acc_bucket: dict[str, Any] = {}
     maybe_ci(all_scores, "overall_accuracy", acc_bucket)
+    all_correct = sum(1 for r in entries if r["correct"])
+    overall_wilson_ci95 = list(wilson_ci(all_correct, len(entries))) if entries else None
 
     abs_scores = [1.0 if r["correct"] else 0.0 for r in abs_only]
     abs_acc = round(sum(abs_scores) / len(abs_scores), 4) if abs_scores else None
@@ -537,7 +830,10 @@ def _summarize_point(
     ingest_times = [float(r["ingest_time_ms"]) for r in entries]
     ingest_llm_calls = sum(int(r.get("ingest_llm_calls", 0)) for r in entries)
 
-    return {
+    p50_ms = round(percentile(latencies, 50), 2)
+    p95_ms = round(percentile(latencies, 95), 2)
+
+    point: dict[str, Any] = {
         "operating_point": operating_point,
         "max_tokens": max_tokens,
         "firewall_enabled": operating_point != "firewall_off_control",
@@ -545,12 +841,15 @@ def _summarize_point(
         "total_questions": total_questions,
         "overall_accuracy": acc_bucket.get("overall_accuracy", 0.0),
         "overall_accuracy_ci95": acc_bucket.get("overall_accuracy_ci95"),
+        "overall_accuracy_wilson_ci95": overall_wilson_ci95,
         "task_averaged_accuracy": (round(sum(task_accs) / len(task_accs), 4) if task_accs else 0.0),
         "abstention_accuracy": abs_acc,
         "retrieval": retr_summary,
         "by_question_type": by_qtype,
-        "latency_p50_ms": round(percentile(latencies, 50), 2),
-        "latency_p95_ms": round(percentile(latencies, 95), 2),
+        "latency_p50_ms": p50_ms,
+        "latency_p95_ms": p95_ms,
+        "p50_ms": p50_ms,
+        "p95_ms": p95_ms,
         "median_context_tokens": round(percentile(ctx_tokens, 50), 1),
         "p95_context_tokens": round(percentile(ctx_tokens, 95), 1),
         "ingest_median_ms": round(percentile(ingest_times, 50), 2),
@@ -562,29 +861,65 @@ def _summarize_point(
         "spend": spend_summary,
     }
 
+    store_lats = [float(v) for r in entries for v in (r.get("store_latencies_ms") or ())]
+    outbox_waits = [float(r["outbox_wait_ms"]) for r in entries if "outbox_wait_ms" in r]
+    if operating_point == REMOTE_OPERATING_POINT or store_lats or outbox_waits:
+        point["store_p50_ms"] = round(percentile(store_lats, 50), 2)
+        point["store_p95_ms"] = round(percentile(store_lats, 95), 2)
+        point["store_calls"] = len(store_lats)
+        point["outbox_wait_p50_ms"] = round(percentile(outbox_waits, 50), 2)
+        point["outbox_wait_p95_ms"] = round(percentile(outbox_waits, 95), 2)
+        point["outbox_wait_total_ms"] = round(sum(outbox_waits), 2)
+        point["cleanup"] = {
+            "stored_count": sum(int(r.get("stored_count", 0)) for r in entries),
+            "deleted_count": sum(int(r.get("deleted_count", 0)) for r in entries),
+            "cleanup_failures": sum(int(r.get("cleanup_failures", 0)) for r in entries),
+            "keep_namespaces": any(bool(r.get("keep_namespaces", False)) for r in entries),
+        }
+
+    return point
+
 
 async def run_dual_pareto(
     *,
     data_file: str | None = None,
-    operating_points: Sequence[str] = OPERATING_POINTS,
+    operating_points: Sequence[str] | None = None,
     max_tokens_sweep: Sequence[int] = (DEFAULT_MAX_TOKENS,),
     limit: int = 0,
     search_limit: int = 10,
     dry_run: bool = False,
     offline_embed: bool = False,
     endpoint_config: EvalEndpointConfig | None = None,
+    remote_config: RemoteArchivistConfig | None = None,
     cache_dir: str | Path | None = DEFAULT_CACHE_DIR,
     checkpoint_dir: str | Path | None = None,
     max_budget_usd: float | None = 85.0,
     transport: Any | None = None,
+    remote_transport: Any | None = None,
     shared_spend_tracker: SpendTracker | None = None,
+    run_id: str | None = None,
 ) -> dict[str, Any]:
-    """Execute the sealed LongMemEval_S dual-Pareto benchmark with full statistical reporting."""
-    from archivist.features.local_onnx import LocalOnnxConfig, LocalOnnxRuntime
+    """Execute the sealed LongMemEval_S dual-Pareto or remote MCP benchmark with full stats."""
+    if operating_points is None:
+        resolved_ops: tuple[str, ...] = (
+            (REMOTE_OPERATING_POINT,) if remote_config is not None else OPERATING_POINTS
+        )
+    else:
+        resolved_ops = tuple(operating_points)
 
-    for op in operating_points:
-        if op not in OPERATING_POINTS:
-            raise ValueError(f"Unknown operating point {op!r}; valid: {OPERATING_POINTS}")
+    if not resolved_ops:
+        raise ValueError("At least one operating point must be specified")
+
+    for op in resolved_ops:
+        if op not in ALL_OPERATING_POINTS:
+            raise ValueError(f"Unknown operating point {op!r}; valid: {ALL_OPERATING_POINTS}")
+
+    uses_remote = REMOTE_OPERATING_POINT in resolved_ops
+    uses_local = any(op != REMOTE_OPERATING_POINT for op in resolved_ops)
+    if uses_remote and remote_config is None:
+        raise ValueError(
+            "--archivist-url (remote_config) is required when operating point 'remote_mcp' is selected"
+        )
 
     if data_file:
         items = _load_data(data_file)
@@ -619,17 +954,41 @@ async def run_dual_pareto(
     )
     ckpt_root = Path(checkpoint_dir) if checkpoint_dir else None
 
-    # Instantiate ONE shared LocalOnnxRuntime per run so 500-Q sweeps never reload
-    # ONNX weights per question, and record its actual active_embed_model_id honestly.
-    shared_onnx = LocalOnnxRuntime(
-        LocalOnnxConfig(
-            offline_deterministic=(dry_run or offline_embed),
-            rerank_enabled=True,
+    # Lightweight execution: ONLY load LocalOnnxRuntime when a local operating point is requested.
+    shared_onnx: Any | None = None
+    active_embed_model_id = "remote-mcp-server"
+    if uses_local:
+        from archivist.features.local_onnx import LocalOnnxConfig, LocalOnnxRuntime
+
+        # Instantiate ONE shared LocalOnnxRuntime per run so 500-Q sweeps never reload
+        # ONNX weights per question, and record its actual active_embed_model_id honestly.
+        shared_onnx = LocalOnnxRuntime(
+            LocalOnnxConfig(
+                offline_deterministic=(dry_run or offline_embed),
+                rerank_enabled=True,
+            )
         )
+        # Prime embedder once so active_embed_model_id reflects the real runtime (ONNX vs fallback).
+        shared_onnx.embed_one("warmup")
+        active_embed_model_id = shared_onnx.active_embed_model_id
+
+    remote_client: RemoteArchivistClient | None = None
+    remote_health: dict[str, Any] | None = None
+    cleanup_tracker: _CleanupTracker | None = None
+    base_run_id = (
+        run_id.strip()
+        if run_id and run_id.strip()
+        else f"{datetime.now(UTC).strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
     )
-    # Prime embedder once so active_embed_model_id reflects the real runtime (ONNX vs fallback).
-    shared_onnx.embed_one("warmup")
-    active_embed_model_id = shared_onnx.active_embed_model_id
+
+    if uses_remote:
+        assert remote_config is not None
+        remote_client = RemoteArchivistClient(
+            remote_config,
+            concurrency=ep_cfg.concurrency,
+            transport=remote_transport,
+        )
+        cleanup_tracker = _CleanupTracker(keep_namespaces=remote_config.keep_namespaces)
 
     point_summaries: list[dict[str, Any]] = []
     results_by_key: dict[tuple[str, int], dict[str, dict[str, Any]]] = {}
@@ -639,10 +998,15 @@ async def run_dual_pareto(
     logging.getLogger("archivist.migrations").setLevel(logging.WARNING)
 
     try:
+        if remote_client is not None:
+            remote_health = await remote_client.check_health()
+
         q_sem = asyncio.Semaphore(ep_cfg.concurrency)
+        multi_budget = len(max_tokens_sweep) > 1
 
         for tok_budget in max_tokens_sweep:
-            for op in operating_points:
+            budget_run_id = f"{base_run_id}-t{tok_budget}" if multi_budget else base_run_id
+            for op in resolved_ops:
                 # Firewall-OFF control only needs the primary token budget.
                 if op == "firewall_off_control" and tok_budget != primary_budget:
                     continue
@@ -656,32 +1020,53 @@ async def run_dual_pareto(
                 point_spend_snap = global_spend.snapshot()
 
                 async def _run_one(
+                    idx: int,
                     it: dict[str, Any],
                     *,
                     _op: str = op,
                     _tok: int = tok_budget,
                     _ckpt: Path | None = ckpt_path,
                     _completed: dict[str, dict[str, Any]] = completed,
+                    _run_id: str = budget_run_id,
                 ) -> dict[str, Any]:
                     qid = str(it.get("question_id", ""))
                     if qid in _completed:
                         return _completed[qid]
                     async with q_sem:
-                        rec = await _evaluate_single_question_v3(
-                            item=it,
-                            operating_point=_op,
-                            max_tokens=_tok,
-                            search_limit=search_limit,
-                            dry_run=dry_run,
-                            offline_embed=offline_embed,
-                            eval_client=eval_client,
-                            spend_tracker=global_spend,
-                            onnx=shared_onnx,
-                        )
+                        if _op == REMOTE_OPERATING_POINT:
+                            assert remote_client is not None
+                            assert remote_config is not None
+                            rec = await _evaluate_single_question_remote_mcp(
+                                item=it,
+                                question_index=idx,
+                                run_id=_run_id,
+                                max_tokens=_tok,
+                                search_limit=search_limit,
+                                dry_run=dry_run,
+                                eval_client=eval_client,
+                                spend_tracker=global_spend,
+                                remote_client=remote_client,
+                                remote_config=remote_config,
+                                cleanup_tracker=cleanup_tracker,
+                            )
+                        else:
+                            rec = await _evaluate_single_question_v3(
+                                item=it,
+                                operating_point=_op,
+                                max_tokens=_tok,
+                                search_limit=search_limit,
+                                dry_run=dry_run,
+                                offline_embed=offline_embed,
+                                eval_client=eval_client,
+                                spend_tracker=global_spend,
+                                onnx=shared_onnx,
+                            )
                     _append_checkpoint_jsonl(_ckpt, rec)
                     return rec
 
-                entries = list(await asyncio.gather(*(_run_one(it) for it in items)))
+                entries = list(
+                    await asyncio.gather(*(_run_one(idx, it) for idx, it in enumerate(items)))
+                )
                 results_by_key[(op, tok_budget)] = {str(r["question_id"]): r for r in entries}
                 summary = _summarize_point(
                     operating_point=op,
@@ -692,7 +1077,10 @@ async def run_dual_pareto(
                 )
                 point_summaries.append(summary)
     finally:
-        shared_onnx.unload()
+        if shared_onnx is not None:
+            shared_onnx.unload()
+        if remote_client is not None:
+            await remote_client.aclose()
         if eval_client is not None:
             await eval_client.aclose()
 
@@ -712,13 +1100,17 @@ async def run_dual_pareto(
             [bool(map_b[qid]["correct"]) for qid in common_ids],
         )
 
-    pair_cons = _pair_outcomes(
-        "one_pass_async_consolidated", "zero_llm_local_default", primary_budget
+    zero_llm_arm = (
+        "zero_llm_local_default"
+        if ("zero_llm_local_default", primary_budget) in results_by_key
+        else ZERO_LLM_SINGLE_STORE_ALIAS
     )
+
+    pair_cons = _pair_outcomes("one_pass_async_consolidated", zero_llm_arm, primary_budget)
     if pair_cons is not None:
         paired_tests["consolidated_vs_zero_llm"] = mcnemar_exact_test(*pair_cons)
 
-    pair_fw = _pair_outcomes("zero_llm_local_default", "firewall_off_control", primary_budget)
+    pair_fw = _pair_outcomes(zero_llm_arm, "firewall_off_control", primary_budget)
     firewall_delta_pp: float | None = None
     if pair_fw is not None:
         fw_test = mcnemar_exact_test(*pair_fw)
@@ -726,10 +1118,18 @@ async def run_dual_pareto(
         fw_test["within_0_5pp_gate"] = firewall_delta_pp <= 0.5
         paired_tests["firewall_on_vs_off"] = fw_test
 
+    pair_remote = _pair_outcomes(REMOTE_OPERATING_POINT, zero_llm_arm, primary_budget)
+    if pair_remote is not None:
+        paired_tests["remote_mcp_vs_zero_llm"] = mcnemar_exact_test(*pair_remote)
+
     # ── 3D Pareto frontier (accuracy ↑, latency p50 ↓, median context tokens ↓) ─
     pareto_points = compute_pareto_frontier(point_summaries)
 
     provenance = ep_cfg.to_provenance_dict()
+    if remote_config is not None:
+        provenance["remote_archivist"] = remote_config.to_provenance_dict(
+            health_snapshot=remote_health
+        )
     if dry_run:
         provenance["mode"] = "dry-run-offline"
         provenance["local_zero_cloud_spend"] = True
@@ -741,10 +1141,48 @@ async def run_dual_pareto(
     else:
         provenance["mode"] = "live"
 
+    remote_cleanup_summary: dict[str, Any] | None = None
+    if uses_remote:
+        remote_pts = [p for p in point_summaries if p["operating_point"] == REMOTE_OPERATING_POINT]
+        remote_cleanup_summary = {
+            "stored_count": sum(
+                int(p.get("cleanup", {}).get("stored_count", 0)) for p in remote_pts
+            ),
+            "deleted_count": sum(
+                int(p.get("cleanup", {}).get("deleted_count", 0)) for p in remote_pts
+            ),
+            "cleanup_failures": sum(
+                int(p.get("cleanup", {}).get("cleanup_failures", 0)) for p in remote_pts
+            ),
+            "keep_namespaces": bool(remote_config.keep_namespaces) if remote_config else False,
+        }
+
     spend_summary = global_spend.summary()
+    reproduce_parts = [
+        "python -m benchmarks.academic.longmemeval.dual_pareto",
+        f"--data-file {data_label}",
+    ]
+    if remote_config is not None:
+        reproduce_parts.append(f"--archivist-url {remote_config.base_url_sanitized}")
+        reproduce_parts.append(f"--remote-retrieval-tool {remote_config.retrieval_tool}")
+        if remote_config.min_score is not None:
+            reproduce_parts.append(f"--remote-min-score {remote_config.min_score}")
+    reproduce_parts.extend(
+        [
+            f"--operating-points {','.join(resolved_ops)}",
+            f"--base-url {ep_cfg.base_url_sanitized}",
+            f"--model {ep_cfg.model}",
+            f"--judge-model {ep_cfg.judge_model}",
+        ]
+    )
+
+    profile_name = "remote-mcp" if (uses_remote and not uses_local) else "v3-dual-pareto"
+    if dry_run:
+        profile_name += "-dry-run"
+
     manifest = build_run_manifest(
         benchmark="LongMemEval_S_DualPareto",
-        profile="v3-dual-pareto" + ("-dry-run" if dry_run else ""),
+        profile=profile_name,
         data_file=data_label,
         evaluated_questions=len(items),
         total_questions=len(items),
@@ -762,6 +1200,7 @@ async def run_dual_pareto(
                     "max_tokens": p["max_tokens"],
                     "overall_accuracy": p["overall_accuracy"],
                     "overall_accuracy_ci95": p.get("overall_accuracy_ci95"),
+                    "overall_accuracy_wilson_ci95": p.get("overall_accuracy_wilson_ci95"),
                     "latency_p50_ms": p["latency_p50_ms"],
                     "median_context_tokens": p["median_context_tokens"],
                     "is_pareto_optimal": p["is_pareto_optimal"],
@@ -769,12 +1208,9 @@ async def run_dual_pareto(
                 for p in pareto_points
             ],
             "firewall_delta_pp": firewall_delta_pp,
+            "cleanup": remote_cleanup_summary,
         },
-        reproduce_cmd=(
-            f"python -m benchmarks.academic.longmemeval.dual_pareto "
-            f"--data-file {data_label} --base-url {ep_cfg.base_url_sanitized} "
-            f"--model {ep_cfg.model} --judge-model {ep_cfg.judge_model}"
-        ),
+        reproduce_cmd=" ".join(reproduce_parts),
     )
     manifest["provenance"] = provenance
 
@@ -790,6 +1226,7 @@ async def run_dual_pareto(
         "paired_tests": paired_tests,
         "per_point_outcomes": per_point_outcomes,
         "firewall_delta_pp": firewall_delta_pp,
+        "cleanup": remote_cleanup_summary,
         "spend": spend_summary,
         "cache": cache.stats() if cache is not None else None,
         "operating_points": point_summaries,
@@ -797,7 +1234,7 @@ async def run_dual_pareto(
 
 
 def render_dual_pareto_markdown(report: dict[str, Any]) -> str:
-    """Render an honest, publication-grade Markdown Dual-Pareto summary."""
+    """Render an honest, publication-grade Markdown Dual-Pareto / Remote MCP summary."""
     prov = report.get("provenance", {})
     spend = report.get("spend", {})
     lines = [
@@ -811,6 +1248,35 @@ def render_dual_pareto_markdown(report: dict[str, Any]) -> str:
         f"- **Cloud Spend:** `${spend.get('estimated_usd', 0.0):.4f}` (local zero-cloud-spend: `{prov.get('local_zero_cloud_spend')}`)",
         f"- **Token Throughput:** `{spend.get('total_tokens', 0):,}` total tokens (`{spend.get('prompt_tokens', 0):,}` prompt / `{spend.get('completion_tokens', 0):,}` completion) @ `{spend.get('tokens_per_sec', 0.0):.1f}` tok/s",
     ]
+    remote_prov = prov.get("remote_archivist")
+    if isinstance(remote_prov, dict):
+        health_info = remote_prov.get("health") or {}
+        subsystems = health_info.get("subsystems") or {}
+        sub_str = (
+            ", ".join(
+                f"{k}={'UP' if v.get('healthy') else 'DOWN'}"
+                for k, v in sorted(subsystems.items())
+                if isinstance(v, dict)
+            )
+            or "none reported"
+        )
+        lines.extend(
+            [
+                f"- **Remote Archivist:** `{remote_prov.get('archivist_url')}` "
+                f"(version `{health_info.get('version', 'unknown')}`, "
+                f"status `{health_info.get('status', 'unknown')}`, subsystems: `{sub_str}`)",
+                f"- **Remote Retrieval Tool:** `{remote_prov.get('retrieval_tool')}` "
+                f"(agent=`{remote_prov.get('agent_id')}`, prefix=`{remote_prov.get('namespace_prefix')}`)",
+            ]
+        )
+        cleanup = report.get("cleanup")
+        if isinstance(cleanup, dict):
+            lines.append(
+                f"- **Scratch Cleanup:** deleted `{cleanup.get('deleted_count', 0)}` / "
+                f"`{cleanup.get('stored_count', 0)}` stored memories "
+                f"(failures=`{cleanup.get('cleanup_failures', 0)}`, "
+                f"keep_namespaces=`{cleanup.get('keep_namespaces', False)}`)"
+            )
     caveat = prov.get("comparability_caveat")
     if caveat:
         lines.append(f"- **Comparability Caveat:** {caveat}")
@@ -819,11 +1285,13 @@ def render_dual_pareto_markdown(report: dict[str, Any]) -> str:
             "",
             "## Dual-Pareto Operating Points",
             "",
-            "| Operating Point | Budget | Accuracy | 95% CI | R@5 | NDCG@5 | p50 (ms) | Median Tok | Firewall | Pareto |",
-            "| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- | --- |",
+            "| Operating Point | Budget | Accuracy | Wilson 95% CI | Bootstrap 95% CI | R@5 | NDCG@5 | p50 (ms) | Median Tok | Firewall | Pareto |",
+            "| --- | ---: | ---: | --- | --- | ---: | ---: | ---: | ---: | --- | --- |",
         ]
     )
     for p in report.get("pareto_frontier", []):
+        wci = p.get("overall_accuracy_wilson_ci95")
+        wci_str = f"[{wci[0]:.1%}, {wci[1]:.1%}]" if wci else "—"
         ci = p.get("overall_accuracy_ci95")
         ci_str = f"[{ci[0]:.1%}, {ci[1]:.1%}]" if ci else f"n<{MIN_N_FOR_CI}"
         retr = p.get("retrieval", {})
@@ -833,9 +1301,58 @@ def render_dual_pareto_markdown(report: dict[str, Any]) -> str:
         par = "YES" if p.get("is_pareto_optimal") else "no"
         lines.append(
             f"| `{p['operating_point']}` | {p['max_tokens']} | "
-            f"{p['overall_accuracy']:.1%} | {ci_str} | {r5} | {n5} | "
+            f"{p['overall_accuracy']:.1%} | {wci_str} | {ci_str} | {r5} | {n5} | "
             f"{p['latency_p50_ms']:.1f} | {p['median_context_tokens']:.0f} | {fw} | {par} |"
         )
+
+    remote_points = [
+        p
+        for p in report.get("operating_points", [])
+        if p.get("operating_point") == REMOTE_OPERATING_POINT
+    ]
+    if remote_points:
+        lines.extend(
+            [
+                "",
+                "## Remote MCP Latency & Cleanup Breakdown",
+                "",
+                "| Budget | Store p50 (ms) | Store p95 (ms) | Outbox Wait p50 (ms) | Retrieval p50 (ms) | Retrieval p95 (ms) | Deleted / Stored | Cleanup Failures |",
+                "| ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: |",
+            ]
+        )
+        for rp in remote_points:
+            cl = rp.get("cleanup") or {}
+            lines.append(
+                f"| {rp['max_tokens']} | {rp.get('store_p50_ms', 0.0):.1f} | "
+                f"{rp.get('store_p95_ms', 0.0):.1f} | {rp.get('outbox_wait_p50_ms', 0.0):.1f} | "
+                f"{rp.get('p50_ms', rp.get('latency_p50_ms', 0.0)):.1f} | "
+                f"{rp.get('p95_ms', rp.get('latency_p95_ms', 0.0)):.1f} | "
+                f"{cl.get('deleted_count', 0)} / {cl.get('stored_count', 0)} | "
+                f"{cl.get('cleanup_failures', 0)} |"
+            )
+
+    for p in report.get("operating_points", []):
+        by_qt = p.get("by_question_type") or {}
+        if not by_qt:
+            continue
+        lines.extend(
+            [
+                "",
+                f"### Per-Category Accuracy — `{p['operating_point']}` (budget={p['max_tokens']})",
+                "",
+                "| Category | n | Accuracy | Wilson 95% CI | R@5 | NDCG@5 |",
+                "| --- | ---: | ---: | --- | ---: | ---: |",
+            ]
+        )
+        for qt, vals in sorted(by_qt.items()):
+            wci = vals.get("accuracy_wilson_ci95")
+            wci_str = f"[{wci[0]:.1%}, {wci[1]:.1%}]" if wci else "—"
+            r5 = f"{vals['recall@5']:.4f}" if "recall@5" in vals else "—"
+            n5 = f"{vals['ndcg@5']:.4f}" if "ndcg@5" in vals else "—"
+            lines.append(
+                f"| `{qt}` | {vals['count']} | {vals.get('accuracy', 0.0):.1%} | "
+                f"{wci_str} | {r5} | {n5} |"
+            )
 
     paired = report.get("paired_tests", {})
     if paired:
@@ -851,7 +1368,7 @@ def render_dual_pareto_markdown(report: dict[str, Any]) -> str:
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Sealed 500-Q LongMemEval_S Dual-Pareto Runner with First-Class DGX Spark Support (SPEC-016)",
+        description="Sealed 500-Q LongMemEval_S Dual-Pareto & Remote MCP Runner (SPEC-016)",
         epilog=DGX_SPARK_HELP_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -874,8 +1391,77 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--operating-points",
         type=str,
-        default=",".join(OPERATING_POINTS),
-        help=f"Comma-separated operating points (default: {','.join(OPERATING_POINTS)})",
+        default="",
+        help=(
+            "Comma-separated operating points. Defaults to 'remote_mcp' when --archivist-url "
+            f"is set, otherwise '{','.join(OPERATING_POINTS)}'. Valid: {','.join(ALL_OPERATING_POINTS)}"
+        ),
+    )
+    parser.add_argument(
+        "--archivist-url",
+        type=str,
+        default="",
+        help=(
+            "Remote Archivist base URL for live MCP Streamable HTTP benchmarking "
+            "(e.g. http://127.0.0.1:3100). Enables 'remote_mcp' operating point."
+        ),
+    )
+    parser.add_argument(
+        "--archivist-api-key",
+        type=str,
+        default="",
+        help=(
+            "Bearer API key for --archivist-url (env fallback: ARCHIVIST_API_KEY). "
+            "Strictly isolated from OPENAI_API_KEY / --base-url."
+        ),
+    )
+    parser.add_argument(
+        "--archivist-agent-id",
+        type=str,
+        default=DEFAULT_REMOTE_AGENT_ID,
+        help=f"Agent ID for remote MCP store/retrieve/delete (default: {DEFAULT_REMOTE_AGENT_ID})",
+    )
+    parser.add_argument(
+        "--namespace-prefix",
+        type=str,
+        default=DEFAULT_NAMESPACE_PREFIX,
+        help=f"Per-question scratch namespace prefix (default: {DEFAULT_NAMESPACE_PREFIX})",
+    )
+    parser.add_argument(
+        "--remote-retrieval-tool",
+        type=str,
+        choices=list(VALID_REMOTE_RETRIEVAL_TOOLS),
+        default=DEFAULT_REMOTE_RETRIEVAL_TOOL,
+        help=("Core MCP retrieval tool for remote_mcp: 'get_context' (default) or 'search'"),
+    )
+    parser.add_argument(
+        "--remote-min-score",
+        type=float,
+        default=None,
+        help="Optional min_score override (0..1) when using --remote-retrieval-tool search",
+    )
+    parser.add_argument(
+        "--outbox-wait-seconds",
+        type=float,
+        default=DEFAULT_OUTBOX_WAIT_SECONDS,
+        help=(
+            "Seconds to settle after ingest before polling /metrics (and fallback wait when "
+            f"/metrics is unavailable; default: {DEFAULT_OUTBOX_WAIT_SECONDS})"
+        ),
+    )
+    parser.add_argument(
+        "--outbox-poll-timeout",
+        type=float,
+        default=DEFAULT_OUTBOX_POLL_TIMEOUT,
+        help=(
+            "Max seconds polling GET /metrics for outbox pending/lag == 0 "
+            f"(default: {DEFAULT_OUTBOX_POLL_TIMEOUT})"
+        ),
+    )
+    parser.add_argument(
+        "--keep-namespaces",
+        action="store_true",
+        help="Opt out of guaranteed finally: archivist_delete scratch cleanup (debug only)",
     )
     parser.add_argument(
         "--max-tokens",
@@ -982,12 +1568,26 @@ async def main(argv: Sequence[str] | None = None) -> int:
         judge_api_key=args.judge_api_key or None,
         concurrency=args.concurrency,
     )
+    remote_cfg: RemoteArchivistConfig | None = None
+    if args.archivist_url.strip():
+        remote_cfg = RemoteArchivistConfig.resolve(
+            archivist_url=args.archivist_url,
+            archivist_api_key=args.archivist_api_key or None,
+            agent_id=args.archivist_agent_id,
+            namespace_prefix=args.namespace_prefix,
+            retrieval_tool=args.remote_retrieval_tool,
+            min_score=args.remote_min_score,
+            outbox_wait_seconds=args.outbox_wait_seconds,
+            outbox_poll_timeout=args.outbox_poll_timeout,
+            keep_namespaces=bool(args.keep_namespaces),
+        )
     budgets = (
         tuple(int(x.strip()) for x in args.max_tokens_sweep.split(",") if x.strip())
         if args.max_tokens_sweep
         else (args.max_tokens,)
     )
-    ops = tuple(x.strip() for x in args.operating_points.split(",") if x.strip())
+    raw_ops = tuple(x.strip() for x in args.operating_points.split(",") if x.strip())
+    ops: tuple[str, ...] | None = raw_ops if raw_ops else None
 
     report = await run_dual_pareto(
         data_file=args.data_file or None,
@@ -998,6 +1598,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
         dry_run=bool(args.dry_run),
         offline_embed=bool(args.offline_embed),
         endpoint_config=ep_cfg,
+        remote_config=remote_cfg,
         cache_dir=args.cache_dir or None,
         checkpoint_dir=args.checkpoint_dir or None,
         max_budget_usd=args.max_budget_usd,
