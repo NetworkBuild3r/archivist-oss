@@ -11,6 +11,10 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
+# Eagerly load anyio's asyncio backend at module import time so the first
+# StreamableHTTPSessionManager / anyio.Lock() / task-group call never stalls
+# the live event loop with a synchronous lazy import (~35-70ms cold).
+import anyio._backends._asyncio  # noqa: F401
 from mcp.server.sse import SseServerTransport
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from starlette.applications import Starlette
