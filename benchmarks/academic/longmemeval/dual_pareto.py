@@ -32,7 +32,6 @@ import os
 import re
 import sys
 import tempfile
-import threading
 import time
 import uuid
 from collections.abc import Sequence
@@ -74,8 +73,10 @@ from benchmarks.academic.longmemeval.remote_client import (
     DEFAULT_REMOTE_AGENT_ID,
     DEFAULT_REMOTE_RETRIEVAL_TOOL,
     VALID_REMOTE_RETRIEVAL_TOOLS,
+    McpToolError,
     RemoteArchivistClient,
     RemoteArchivistConfig,
+    RemoteMcpSession,
     format_remote_retrieval,
 )
 from benchmarks.cache import DiskCache, SpendTracker
@@ -527,30 +528,99 @@ async def _evaluate_single_question_v3(
                 onnx.unload()
 
 
-class _CleanupTracker:
-    """Thread-safe accumulator for remote MCP scratch-memory cleanup stats."""
+async def _shielded_cleanup_memories(
+    *,
+    mcp_session: RemoteMcpSession,
+    memory_ids: Sequence[str],
+    agent_id: str,
+    namespace: str,
+    per_delete_timeout_s: float = 30.0,
+) -> tuple[int, int, bool]:
+    """Delete every tracked scratch ``memory_id`` without aborting on ``CancelledError``.
 
-    def __init__(self, *, keep_namespaces: bool = False) -> None:
-        self._lock = threading.Lock()
-        self.stored_count: int = 0
-        self.deleted_count: int = 0
-        self.cleanup_failures: int = 0
-        self.keep_namespaces: bool = keep_namespaces
+    Shields each individual delete task inside a loop that absorbs mid-cleanup
+    ``asyncio.CancelledError`` (e.g. Ctrl-C or sibling cancellation) until every
+    pending delete settles, returning ``(deleted_count, cleanup_failures, saw_cancelled)``.
+    """
+    deleted = 0
+    failures = 0
+    saw_cancelled = False
+    for mid in memory_ids:
+        del_task = asyncio.create_task(
+            asyncio.wait_for(
+                mcp_session.delete(
+                    memory_id=mid,
+                    agent_id=agent_id,
+                    namespace=namespace,
+                    mode="delete",
+                    reason="longmemeval benchmark cleanup",
+                ),
+                timeout=per_delete_timeout_s,
+            )
+        )
+        while not del_task.done():
+            try:
+                await asyncio.shield(del_task)
+            except asyncio.CancelledError:
+                saw_cancelled = True
+                continue
+            except Exception:
+                break
+        try:
+            del_task.result()
+            deleted += 1
+        except Exception as exc:
+            failures += 1
+            logger.warning(
+                "Cleanup failed for memory_id=%s in namespace=%s: %s",
+                mid,
+                namespace,
+                exc,
+            )
+    return deleted, failures, saw_cancelled
 
-    def record(self, *, stored: int, deleted: int, failures: int) -> None:
-        with self._lock:
-            self.stored_count += max(0, int(stored))
-            self.deleted_count += max(0, int(deleted))
-            self.cleanup_failures += max(0, int(failures))
 
-    def summary(self) -> dict[str, Any]:
-        with self._lock:
-            return {
-                "stored_count": self.stored_count,
-                "deleted_count": self.deleted_count,
-                "cleanup_failures": self.cleanup_failures,
-                "keep_namespaces": self.keep_namespaces,
-            }
+async def _gather_tasks_ordered_shutdown(
+    tasks: Sequence[asyncio.Task[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    """Await all worker tasks; on any failure/cancellation, cancel & drain siblings first.
+
+    Guarantees every in-flight worker's shielded ``finally:`` cleanup completes
+    BEFORE outer ``finally:`` closes the shared :class:`RemoteArchivistClient`.
+    """
+    try:
+        return list(await asyncio.gather(*tasks))
+    except BaseException:
+        pending = [t for t in tasks if not t.done()]
+        for t in pending:
+            t.cancel()
+        if pending:
+            drain_fut = asyncio.gather(*pending, return_exceptions=True)
+            while not drain_fut.done():
+                try:
+                    await asyncio.shield(drain_fut)
+                except asyncio.CancelledError:
+                    continue
+        raise
+
+
+def _collect_returned_memory_ids(store_res: dict[str, Any]) -> list[str]:
+    """Extract primary ``memory_id`` plus any micro-chunk IDs returned by ``archivist_store``."""
+    ids: list[str] = []
+    seen: set[str] = set()
+    primary = str(store_res.get("memory_id") or "").strip()
+    if primary:
+        ids.append(primary)
+        seen.add(primary)
+    for key in ("chunk_ids", "memory_ids"):
+        extra = store_res.get(key)
+        if isinstance(extra, list):
+            for raw_id in extra:
+                cid = str(raw_id or "").strip()
+                if cid and cid not in seen:
+                    ids.append(cid)
+                    seen.add(cid)
+    return ids
 
 
 async def _evaluate_single_question_remote_mcp(
@@ -565,14 +635,14 @@ async def _evaluate_single_question_remote_mcp(
     spend_tracker: SpendTracker,
     remote_client: RemoteArchivistClient,
     remote_config: RemoteArchivistConfig,
-    cleanup_tracker: _CleanupTracker | None = None,
 ) -> dict[str, Any]:
     """Evaluate one LongMemEval question against a live remote Archivist MCP server.
 
     Zero production pollution guarantee: every question uses a fresh scratch namespace
     (``{namespace_prefix}-{run_id}-q{idx:04d}``) and EVERY stored ``memory_id`` is
-    deleted in a ``finally:`` block via ``archivist_delete(mode="delete")`` even if
-    ingest, retrieval, answer, or judge raises (opt-out only via ``--keep-namespaces``).
+    deleted in a shielded ``finally:`` block via ``archivist_delete(mode="delete")``
+    even if ingest, retrieval, answer, judge, or cancellation fires (opt-out only via
+    ``--keep-namespaces``).
     """
     qid = str(item.get("question_id", ""))
     question = str(item.get("question", ""))
@@ -609,6 +679,7 @@ async def _evaluate_single_question_remote_mcp(
     correct = False
 
     async with remote_client.session() as mcp_session:
+        body_failed = False
         try:
             # 1. Ingest all sessions into the isolated per-question scratch namespace.
             t_ing = time.perf_counter()
@@ -627,10 +698,16 @@ async def _evaluate_single_question_remote_mcp(
                     force_skip_conflict_check=True,
                 )
                 store_latencies_ms.append(round((time.perf_counter() - t_s) * 1000.0, 2))
-                mid = str(store_res.get("memory_id") or "").strip()
-                if mid:
-                    stored_memory_ids.append(mid)
-                    memory_id_to_sid[mid] = sid
+                returned_ids = _collect_returned_memory_ids(store_res)
+                if store_res.get("stored") is not True or not returned_ids:
+                    raise McpToolError(
+                        f"archivist_store did not confirm persistence for session={sid} "
+                        f"in namespace={namespace}"
+                    )
+                for mid in returned_ids:
+                    if mid not in memory_id_to_sid:
+                        stored_memory_ids.append(mid)
+                        memory_id_to_sid[mid] = sid
             ingest_time_ms = round((time.perf_counter() - t_ing) * 1000.0, 2)
 
             # 2. Wait for async outbox drain (OUTBOX_ENABLED=true) before retrieval.
@@ -724,32 +801,19 @@ async def _evaluate_single_question_remote_mcp(
                     use_judge_endpoint=True,
                 )
                 correct = "yes" in (verdict_text or "").strip().lower()
+        except BaseException:
+            body_failed = True
+            raise
         finally:
-            if not remote_config.keep_namespaces:
-                for mid in stored_memory_ids:
-                    try:
-                        await mcp_session.delete(
-                            memory_id=mid,
-                            agent_id=remote_config.agent_id,
-                            namespace=namespace,
-                            mode="delete",
-                            reason="longmemeval benchmark cleanup",
-                        )
-                        cleanup_deleted += 1
-                    except Exception as exc:
-                        cleanup_failures += 1
-                        logger.warning(
-                            "Cleanup failed for memory_id=%s in namespace=%s: %s",
-                            mid,
-                            namespace,
-                            exc,
-                        )
-            if cleanup_tracker is not None:
-                cleanup_tracker.record(
-                    stored=len(stored_memory_ids),
-                    deleted=cleanup_deleted,
-                    failures=cleanup_failures,
+            if not remote_config.keep_namespaces and stored_memory_ids:
+                cleanup_deleted, cleanup_failures, saw_cancelled = await _shielded_cleanup_memories(
+                    mcp_session=mcp_session,
+                    memory_ids=stored_memory_ids,
+                    agent_id=remote_config.agent_id,
+                    namespace=namespace,
                 )
+                if saw_cancelled and not body_failed:
+                    raise asyncio.CancelledError()
 
     return {
         "question_id": qid,
@@ -974,7 +1038,6 @@ async def run_dual_pareto(
 
     remote_client: RemoteArchivistClient | None = None
     remote_health: dict[str, Any] | None = None
-    cleanup_tracker: _CleanupTracker | None = None
     base_run_id = (
         run_id.strip()
         if run_id and run_id.strip()
@@ -988,7 +1051,6 @@ async def run_dual_pareto(
             concurrency=ep_cfg.concurrency,
             transport=remote_transport,
         )
-        cleanup_tracker = _CleanupTracker(keep_namespaces=remote_config.keep_namespaces)
 
     point_summaries: list[dict[str, Any]] = []
     results_by_key: dict[tuple[str, int], dict[str, dict[str, Any]]] = {}
@@ -1000,6 +1062,10 @@ async def run_dual_pareto(
     try:
         if remote_client is not None:
             remote_health = await remote_client.check_health()
+            if remote_health.get("health_status") == "unavailable_or_protected":
+                # Authoritative connectivity + auth preflight via MCP initialize + tools/list.
+                async with remote_client.session() as preflight_sess:
+                    await preflight_sess.list_tools()
 
         q_sem = asyncio.Semaphore(ep_cfg.concurrency)
         multi_budget = len(max_tokens_sweep) > 1
@@ -1047,7 +1113,6 @@ async def run_dual_pareto(
                                 spend_tracker=global_spend,
                                 remote_client=remote_client,
                                 remote_config=remote_config,
-                                cleanup_tracker=cleanup_tracker,
                             )
                         else:
                             rec = await _evaluate_single_question_v3(
@@ -1064,9 +1129,8 @@ async def run_dual_pareto(
                     _append_checkpoint_jsonl(_ckpt, rec)
                     return rec
 
-                entries = list(
-                    await asyncio.gather(*(_run_one(idx, it) for idx, it in enumerate(items)))
-                )
+                tasks = [asyncio.create_task(_run_one(idx, it)) for idx, it in enumerate(items)]
+                entries = await _gather_tasks_ordered_shutdown(tasks)
                 results_by_key[(op, tok_budget)] = {str(r["question_id"]): r for r in entries}
                 summary = _summarize_point(
                     operating_point=op,
@@ -1541,15 +1605,19 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--output",
+        "--output-json",
+        dest="output",
         type=str,
         default="",
-        help="Optional output JSON report path",
+        help="Optional output JSON report path (alias: --output-json)",
     )
     parser.add_argument(
         "--markdown-output",
+        "--output-md",
+        dest="markdown_output",
         type=str,
         default="",
-        help="Optional output Markdown summary path",
+        help="Optional output Markdown summary path (alias: --output-md)",
     )
     return parser
 

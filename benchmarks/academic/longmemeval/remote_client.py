@@ -29,11 +29,11 @@ import os
 import re
 import threading
 import time
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import httpx
 
@@ -48,10 +48,43 @@ DEFAULT_OUTBOX_WAIT_SECONDS = 2.5
 DEFAULT_OUTBOX_POLL_TIMEOUT = 15.0
 DEFAULT_OUTBOX_POLL_INTERVAL = 0.5
 
-_RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
+_IDEMPOTENT_RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
+# Non-idempotent writes (archivist_store) MUST NOT retry 408/500/502/503/504 because the
+# server may have already committed a new UUID to Postgres+outbox before the failure.
+# Only 429 (pre-dispatch rate limit) is safe to retry automatically.
+_NON_IDEMPOTENT_RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({429})
+_HEALTH_SOFT_UNAVAILABLE_STATUS_CODES: frozenset[int] = frozenset(
+    {301, 302, 303, 307, 308, 401, 403, 404}
+)
+_PRE_DISPATCH_CONNECT_ERRORS: tuple[type[Exception], ...] = (
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+)
 _PROM_METRIC_LINE_RE = re.compile(
     r"^(?P<name>[a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{[^}]*\})?\s+(?P<value>[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|[+-]?[Ii]nf|[Nn]a[Nn])(?:\s+\S+)?$"
 )
+_BEARER_REDACT_RE = re.compile(r"(?i)\bBearer\s+[^\s,\"';]+")
+_COOKIE_REDACT_RE = re.compile(
+    r"(?i)\b(set-cookie|cookie|x-api-key|authorization)\s*[:=]\s*[^\r\n;,]+"
+)
+
+
+def _sanitize_error_snippet(
+    text: str,
+    *,
+    secrets: Sequence[str] = (),
+    max_len: int = 160,
+) -> str:
+    """Scrub secrets, bearer tokens, and cookie headers from an upstream error snippet."""
+    cleaned = (text or "").replace("\r", " ").replace("\n", " ").strip()
+    for secret in secrets:
+        if secret:
+            cleaned = cleaned.replace(secret, "[REDACTED]")
+    cleaned = _BEARER_REDACT_RE.sub("Bearer [REDACTED]", cleaned)
+    cleaned = _COOKIE_REDACT_RE.sub(r"\1=[REDACTED]", cleaned)
+    if len(cleaned) > max_len:
+        return cleaned[: max(0, max_len - 3)] + "..."
+    return cleaned
 
 
 class RemoteMcpError(RuntimeError):
@@ -95,14 +128,19 @@ def normalize_archivist_url(url: str) -> str:
         )
     host = (parsed.hostname or "").lower()
     if not host:
-        raise ValueError(f"Invalid Archivist URL (missing host): {raw!r}")
+        # Never echo raw input here: it may contain embedded user:pass@ credentials.
+        raise ValueError("Invalid Archivist URL: missing hostname")
     port = parsed.port
     netloc = f"[{host}]" if ":" in host else host
     if port is not None and not (
         (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
     ):
         netloc = f"{netloc}:{port}"
-    path = (parsed.path or "").rstrip("/")
+    raw_path = parsed.path or ""
+    decoded_segments = [unquote(seg) for seg in raw_path.split("/") if seg]
+    if any(seg in (".", "..") or ".." in seg for seg in decoded_segments):
+        raise ValueError("Invalid Archivist URL: path traversal ('..') segments are not allowed")
+    path = raw_path.rstrip("/")
     if path.endswith("/mcp"):
         path = path[: -len("/mcp")]
     return f"{scheme}://{netloc}{path}"
@@ -239,13 +277,23 @@ class RemoteArchivistConfig:
                         }
                     else:
                         subsystems_clean[str(name)] = {"healthy": bool(entry)}
-            prov["health"] = {
-                "status": str(health_snapshot.get("status") or "unknown"),
+            resolved_status = str(
+                health_snapshot.get("health_status") or health_snapshot.get("status") or "unknown"
+            )
+            prov["health_status"] = resolved_status
+            health_entry: dict[str, Any] = {
+                "status": str(health_snapshot.get("status") or resolved_status),
+                "health_status": resolved_status,
                 "service": str(health_snapshot.get("service") or "archivist"),
                 "version": str(health_snapshot.get("version") or "unknown"),
                 "subsystems": subsystems_clean,
                 "timestamp": str(health_snapshot.get("timestamp") or ""),
             }
+            if "http_status" in health_snapshot:
+                health_entry["http_status"] = int(health_snapshot["http_status"])
+            if health_snapshot.get("detail"):
+                health_entry["detail"] = str(health_snapshot["detail"])
+            prov["health"] = health_entry
         return prov
 
 
@@ -459,8 +507,16 @@ def unpack_mcp_tool_result(
         and not parsed.get("deleted")
         and not parsed.get("forgotten")
     )
-    if (is_error or has_error_field) and raise_on_error:
-        detail = parsed.get("error") or parsed.get("message") or raw_text or "unknown tool error"
+    store_rejected = tool_name == "archivist_store" and parsed.get("stored") is False
+    if (is_error or has_error_field or store_rejected) and raise_on_error:
+        raw_detail = (
+            parsed.get("error")
+            or parsed.get("message")
+            or parsed.get("reason")
+            or raw_text
+            or "unknown tool error"
+        )
+        detail = _sanitize_error_snippet(str(raw_detail), max_len=240)
         raise McpToolError(f"MCP tool '{tool_name}' failed: {detail}")
     return parsed
 
@@ -548,8 +604,18 @@ def format_remote_retrieval(
         file_path = str(
             row.get("file_path") or src_extra.get("file_path") or prov.get("file_path") or ""
         ).strip()
+        parent_id = str(
+            row.get("parent_id")
+            or row.get("source_memory_id")
+            or src_extra.get("parent_id")
+            or src_extra.get("source_memory_id")
+            or prov.get("parent_id")
+            or prov.get("source_memory_id")
+            or ""
+        ).strip()
         session_id = str(
             memory_id_to_session_id.get(mid, "")
+            or (memory_id_to_session_id.get(parent_id, "") if parent_id else "")
             or row.get("session_id")
             or prov.get("session_id")
             or ""
@@ -557,6 +623,7 @@ def format_remote_retrieval(
         normalized_sources.append(
             {
                 "id": mid,
+                "parent_id": parent_id,
                 "text": text,
                 "tier_text": text,
                 "score": float(row.get("score") or 0.0),
@@ -566,11 +633,14 @@ def format_remote_retrieval(
             }
         )
 
-    # Enforce --max-tokens budget strictly on the formatted context passed to the Answer LLM.
+    # Enforce --max-tokens budget strictly on the formatted context passed to the Answer LLM,
+    # accounting for "\n\n" block separators so actual_tokens never exceeds budget.
     parts: list[str] = []
-    used_tokens = 0
     seen_texts: set[str] = set()
     budget = max(1, int(max_tokens))
+
+    def _joined_tokens(candidate_parts: list[str]) -> int:
+        return count_tokens("\n\n".join(candidate_parts)) if candidate_parts else 0
 
     for idx, src in enumerate(normalized_sources, 1):
         body = str(src.get("text") or "").strip()
@@ -579,10 +649,8 @@ def format_remote_retrieval(
         date_str = str(src.get("date") or "").strip()
         header = f"[Memory {idx}" + (f" | date={date_str}" if date_str else "") + "]"
         block = f"{header}\n{body}"
-        block_tokens = count_tokens(block)
-        if used_tokens + block_tokens <= budget:
+        if _joined_tokens([*parts, block]) <= budget:
             parts.append(block)
-            used_tokens += block_tokens
             seen_texts.add(body)
         elif not parts:
             # Never drop the top hit completely if a single memory exceeds max_tokens.
@@ -590,24 +658,32 @@ def format_remote_retrieval(
             clipped_body = _truncate_text_to_tokens(body, max(1, budget - header_tok))
             if clipped_body:
                 clipped_block = f"{header}\n{clipped_body}"
-                parts.append(clipped_block)
-                used_tokens = count_tokens(clipped_block)
-                seen_texts.add(clipped_body)
+                if count_tokens(clipped_block) > budget:
+                    clipped_block = _truncate_text_to_tokens(clipped_block, budget)
+                if clipped_block:
+                    parts.append(clipped_block)
+                    seen_texts.add(clipped_body)
             break
         else:
-            remaining = budget - used_tokens
+            sep_prefix = ("\n\n".join(parts) + "\n\n") if parts else ""
+            used_with_sep = count_tokens(sep_prefix)
+            remaining = budget - used_with_sep
             if remaining >= 48:
                 header_tok = count_tokens(header + "\n")
                 clipped_body = _truncate_text_to_tokens(body, max(1, remaining - header_tok))
                 if clipped_body:
                     clipped_block = f"{header}\n{clipped_body}"
-                    parts.append(clipped_block)
-                    used_tokens += count_tokens(clipped_block)
+                    while clipped_body and _joined_tokens([*parts, clipped_block]) > budget:
+                        step = max(16, len(clipped_body) // 10)
+                        clipped_body = clipped_body[: max(0, len(clipped_body) - step)].rstrip()
+                        clipped_block = f"{header}\n{clipped_body}"
+                    if clipped_body and _joined_tokens([*parts, clipped_block]) <= budget:
+                        parts.append(clipped_block)
             break
 
     # Optionally append concise graph facts from archivist_get_context if budget permits.
     raw_graph_facts = raw_result.get("graph_facts")
-    if isinstance(raw_graph_facts, list) and raw_graph_facts and used_tokens < budget:
+    if isinstance(raw_graph_facts, list) and raw_graph_facts and _joined_tokens(parts) < budget:
         fact_lines: list[str] = []
         for gf in raw_graph_facts:
             ftext = str(gf or "").strip()
@@ -616,11 +692,10 @@ def format_remote_retrieval(
             if any(ftext in st for st in seen_texts):
                 continue
             candidate = f"- {ftext}"
-            cand_tok = count_tokens(candidate)
-            if used_tokens + cand_tok + (6 if not fact_lines else 0) > budget:
+            gf_block = "[Knowledge Graph Facts]\n" + "\n".join([*fact_lines, candidate])
+            if _joined_tokens([*parts, gf_block]) > budget:
                 break
             fact_lines.append(candidate)
-            used_tokens += cand_tok
             seen_texts.add(ftext)
         if fact_lines:
             parts.append("[Knowledge Graph Facts]\n" + "\n".join(fact_lines))
@@ -681,7 +756,11 @@ class RemoteMcpSession:
 
     def _check_auth_or_session_status(self, resp: httpx.Response, *, is_init: bool) -> None:
         if resp.status_code in (401, 403):
-            www_auth = resp.headers.get("www-authenticate", "").strip()
+            www_auth = _sanitize_error_snippet(
+                resp.headers.get("www-authenticate", ""),
+                secrets=(self.config.api_key,),
+                max_len=180,
+            )
             hint = f" (WWW-Authenticate: {www_auth})" if www_auth else ""
             raise McpAuthError(
                 f"Remote Archivist MCP authentication failed with HTTP {resp.status_code} "
@@ -692,8 +771,9 @@ class RemoteMcpSession:
                 f"MCP session expired or unknown (HTTP 404 on {self.config.mcp_url})"
             )
         if not is_init and resp.status_code == 400 and _is_session_error_text(resp.text):
+            snippet = _sanitize_error_snippet(resp.text, secrets=(self.config.api_key,))
             raise McpSessionExpiredError(
-                f"MCP session rejected (HTTP 400 on {self.config.mcp_url}): {resp.text[:160]}"
+                f"MCP session rejected (HTTP 400 on {self.config.mcp_url}): {snippet}"
             )
 
     async def _post_rpc(
@@ -702,9 +782,15 @@ class RemoteMcpSession:
         *,
         is_notification: bool = False,
         is_init: bool = False,
+        idempotent: bool = True,
     ) -> tuple[dict[str, Any], httpx.Headers]:
         expected_id = payload.get("id") if isinstance(payload.get("id"), int) else None
         last_err: Exception | None = None
+        retryable_statuses = (
+            _IDEMPOTENT_RETRYABLE_STATUS_CODES
+            if idempotent
+            else _NON_IDEMPOTENT_RETRYABLE_STATUS_CODES
+        )
 
         for attempt in range(1, self.config.max_retries + 1):
             try:
@@ -715,10 +801,7 @@ class RemoteMcpSession:
                 )
                 self._check_auth_or_session_status(resp, is_init=is_init)
 
-                if (
-                    resp.status_code in _RETRYABLE_STATUS_CODES
-                    and attempt < self.config.max_retries
-                ):
+                if resp.status_code in retryable_statuses and attempt < self.config.max_retries:
                     delay = _parse_retry_after(
                         resp, self.config.retry_base_delay_s * (2 ** (attempt - 1))
                     )
@@ -738,9 +821,17 @@ class RemoteMcpSession:
                     return {}, resp.headers
 
                 if resp.status_code >= 400:
+                    snippet = _sanitize_error_snippet(
+                        resp.text, secrets=(self.config.api_key,), max_len=200
+                    )
+                    mut_note = (
+                        " (non-idempotent write not retried to avoid orphaning committed memory)"
+                        if not idempotent and resp.status_code in _IDEMPOTENT_RETRYABLE_STATUS_CODES
+                        else ""
+                    )
                     raise McpProtocolError(
-                        f"Remote MCP HTTP {resp.status_code} on {self.config.mcp_url}: "
-                        f"{resp.text[:240]}"
+                        f"Remote MCP HTTP {resp.status_code} on {self.config.mcp_url}"
+                        f"{mut_note}: {snippet}"
                     )
 
                 result = parse_mcp_response_body(
@@ -754,6 +845,13 @@ class RemoteMcpSession:
                 raise
             except (httpx.TransportError, httpx.TimeoutException) as exc:
                 last_err = exc
+                can_retry = idempotent or isinstance(exc, _PRE_DISPATCH_CONNECT_ERRORS)
+                if not can_retry:
+                    raise RemoteMcpError(
+                        f"Non-idempotent MCP {payload.get('method', 'rpc')} to "
+                        f"{self.config.mcp_url} failed with ambiguous post-send "
+                        f"{type(exc).__name__} (not retried to avoid orphaning committed memory)"
+                    ) from exc
                 if attempt < self.config.max_retries:
                     delay = self.config.retry_base_delay_s * (2 ** (attempt - 1))
                     logger.warning(
@@ -786,7 +884,7 @@ class RemoteMcpSession:
                 "clientInfo": {"name": "archivist-longmemeval", "version": "1.0"},
             },
         }
-        result, headers = await self._post_rpc(init_payload, is_init=True)
+        result, headers = await self._post_rpc(init_payload, is_init=True, idempotent=True)
         sid = headers.get("mcp-session-id")
         with self._lock:
             self._session_id = sid.strip() if sid else None
@@ -796,10 +894,42 @@ class RemoteMcpSession:
             "jsonrpc": "2.0",
             "method": "notifications/initialized",
         }
-        await self._post_rpc(notif_payload, is_notification=True)
+        await self._post_rpc(notif_payload, is_notification=True, idempotent=True)
         with self._lock:
             self._initialized = True
         return result
+
+    async def list_tools(self) -> list[dict[str, Any]]:
+        """Invoke ``tools/list`` as an idempotent MCP connectivity/auth verification."""
+        if not self._initialized:
+            await self.initialize()
+
+        for session_attempt in range(2):
+            payload = {
+                "jsonrpc": "2.0",
+                "id": self._next_id(),
+                "method": "tools/list",
+                "params": {},
+            }
+            try:
+                rpc_result, headers = await self._post_rpc(payload, idempotent=True)
+                new_sid = headers.get("mcp-session-id")
+                if new_sid:
+                    with self._lock:
+                        self._session_id = new_sid.strip()
+                raw_tools = rpc_result.get("tools")
+                return (
+                    [t for t in raw_tools if isinstance(t, dict)]
+                    if isinstance(raw_tools, list)
+                    else []
+                )
+            except McpSessionExpiredError:
+                if session_attempt == 0:
+                    await self.initialize()
+                    continue
+                raise
+
+        raise RemoteMcpError("MCP tools/list failed after session re-initialization")
 
     async def call_tool(
         self,
@@ -807,6 +937,7 @@ class RemoteMcpSession:
         arguments: dict[str, Any],
         *,
         raise_on_error: bool = True,
+        idempotent: bool = True,
     ) -> dict[str, Any]:
         """Invoke an MCP tool with automatic session initialization & expiry recovery."""
         if not self._initialized:
@@ -820,7 +951,7 @@ class RemoteMcpSession:
                 "params": {"name": name, "arguments": arguments},
             }
             try:
-                rpc_result, headers = await self._post_rpc(payload)
+                rpc_result, headers = await self._post_rpc(payload, idempotent=idempotent)
                 new_sid = headers.get("mcp-session-id")
                 if new_sid:
                     with self._lock:
@@ -849,7 +980,7 @@ class RemoteMcpSession:
         force_skip_conflict_check: bool = True,
         retention_class: str = "standard",
     ) -> dict[str, Any]:
-        """Call ``archivist_store`` matching ``src/archivist/app/handlers/tools_storage.py``."""
+        """Call non-idempotent ``archivist_store`` and require explicit persistence confirmation."""
         args: dict[str, Any] = {
             "text": text,
             "agent_id": agent_id,
@@ -860,7 +991,19 @@ class RemoteMcpSession:
         }
         if source_trace:
             args["source_trace"] = source_trace
-        return await self.call_tool("archivist_store", args)
+        res = await self.call_tool("archivist_store", args, idempotent=False)
+        mid = str(res.get("memory_id") or "").strip()
+        if res.get("stored") is not True or not mid:
+            detail = _sanitize_error_snippet(
+                str(res.get("error") or res.get("reason") or res.get("message") or res),
+                secrets=(self.config.api_key,),
+                max_len=160,
+            )
+            raise McpToolError(
+                f"MCP tool 'archivist_store' did not confirm persistence "
+                f"(stored={res.get('stored')!r}, memory_id={mid!r}): {detail}"
+            )
+        return res
 
     async def get_context(
         self,
@@ -1008,15 +1151,75 @@ class RemoteArchivistClient:
             await sess.aclose()
 
     async def check_health(self) -> dict[str, Any]:
-        """Fetch unauthenticated ``GET {archivist_url}/health`` for honest provenance."""
+        """Soft/best-effort unauthenticated ``GET {archivist_url}/health`` preflight.
+
+        - Fails fast ONLY on true TCP connect errors (``ConnectError`` / ``ConnectTimeout``)
+          or an explicit JSON payload reporting ``status == "unhealthy"``.
+        - Treats ``401``/``403``/``404``/``3xx`` redirects (e.g. Traefik/OAuth ingress
+          exposing only ``/mcp``) or non-JSON responses as soft provenance
+          (``health_status="unavailable_or_protected"``) so MCP ``initialize`` +
+          ``tools/list`` serves as the authoritative connectivity/auth gate.
+        """
         client = self._get_client()
-        last_err: Exception | None = None
+        last_connect_err: Exception | None = None
         for attempt in range(1, self.config.max_retries + 1):
             try:
-                # Strictly unauthenticated: never send Authorization to /health.
-                resp = await client.get(self.config.health_url)
+                # Strictly unauthenticated and never follow SSO redirects.
+                resp = await client.get(self.config.health_url, follow_redirects=False)
+                if resp.status_code in _HEALTH_SOFT_UNAVAILABLE_STATUS_CODES:
+                    logger.warning(
+                        "Remote Archivist /health returned HTTP %d at %s — "
+                        "recording health_status='unavailable_or_protected' and "
+                        "continuing to MCP preflight.",
+                        resp.status_code,
+                        self.config.health_url,
+                    )
+                    return {
+                        "status": "unavailable_or_protected",
+                        "health_status": "unavailable_or_protected",
+                        "http_status": resp.status_code,
+                        "detail": f"GET /health returned HTTP {resp.status_code}",
+                    }
+                if resp.status_code in (200, 503):
+                    try:
+                        data = resp.json()
+                    except ValueError:
+                        if resp.status_code == 503 and attempt < self.config.max_retries:
+                            delay = _parse_retry_after(
+                                resp, self.config.retry_base_delay_s * (2 ** (attempt - 1))
+                            )
+                            await asyncio.sleep(delay)
+                            continue
+                        logger.warning(
+                            "Remote Archivist /health returned non-JSON body (HTTP %d) at %s — "
+                            "recording health_status='unavailable_or_protected'.",
+                            resp.status_code,
+                            self.config.health_url,
+                        )
+                        return {
+                            "status": "unavailable_or_protected",
+                            "health_status": "unavailable_or_protected",
+                            "http_status": resp.status_code,
+                            "detail": "GET /health returned non-JSON response",
+                        }
+                    if not isinstance(data, dict):
+                        return {
+                            "status": "unavailable_or_protected",
+                            "health_status": "unavailable_or_protected",
+                            "http_status": resp.status_code,
+                            "detail": "GET /health returned non-object JSON payload",
+                        }
+                    status_str = str(data.get("status") or "").strip().lower()
+                    if status_str == "unhealthy":
+                        raise RemoteMcpError(
+                            f"Remote Archivist /health reported status='unhealthy' "
+                            f"at {self.config.health_url}"
+                        )
+                    enriched = dict(data)
+                    enriched.setdefault("health_status", str(data.get("status") or "healthy"))
+                    return enriched
                 if (
-                    resp.status_code in _RETRYABLE_STATUS_CODES
+                    resp.status_code in _IDEMPOTENT_RETRYABLE_STATUS_CODES
                     and attempt < self.config.max_retries
                 ):
                     delay = _parse_retry_after(
@@ -1024,23 +1227,48 @@ class RemoteArchivistClient:
                     )
                     await asyncio.sleep(delay)
                     continue
-                if resp.status_code not in (200, 503):
-                    raise RemoteMcpError(
-                        f"Remote Archivist /health returned HTTP {resp.status_code} "
-                        f"at {self.config.health_url}"
-                    )
-                data = resp.json()
-                return data if isinstance(data, dict) else {"status": "unknown", "raw": data}
+                logger.warning(
+                    "Remote Archivist /health returned HTTP %d at %s — "
+                    "continuing with soft provenance.",
+                    resp.status_code,
+                    self.config.health_url,
+                )
+                return {
+                    "status": "unavailable_or_protected",
+                    "health_status": "unavailable_or_protected",
+                    "http_status": resp.status_code,
+                    "detail": f"GET /health returned HTTP {resp.status_code}",
+                }
             except RemoteMcpError:
                 raise
-            except (httpx.TransportError, httpx.TimeoutException, ValueError) as exc:
-                last_err = exc
+            except _PRE_DISPATCH_CONNECT_ERRORS as exc:
+                last_connect_err = exc
                 if attempt < self.config.max_retries:
                     await asyncio.sleep(self.config.retry_base_delay_s * (2 ** (attempt - 1)))
                     continue
+                raise RemoteMcpError(
+                    f"Failed to connect to Remote Archivist at {self.config.health_url}: "
+                    f"{type(exc).__name__}"
+                ) from exc
+            except (httpx.TransportError, httpx.TimeoutException) as exc:
+                if attempt < self.config.max_retries:
+                    await asyncio.sleep(self.config.retry_base_delay_s * (2 ** (attempt - 1)))
+                    continue
+                logger.warning(
+                    "Remote Archivist /health probe failed (%s) at %s — "
+                    "recording health_status='unavailable_or_protected' and "
+                    "continuing to MCP preflight.",
+                    type(exc).__name__,
+                    self.config.health_url,
+                )
+                return {
+                    "status": "unavailable_or_protected",
+                    "health_status": "unavailable_or_protected",
+                    "detail": f"GET /health probe error: {type(exc).__name__}",
+                }
         raise RemoteMcpError(
-            f"Failed to reach Remote Archivist /health at {self.config.health_url}: {last_err}"
-        ) from last_err
+            f"Failed to connect to Remote Archivist at {self.config.health_url}: {last_connect_err}"
+        ) from last_connect_err
 
     async def scrape_outbox_metrics(self) -> OutboxMetricsSnapshot | None:
         """Best-effort authenticated scrape of ``GET {archivist_url}/metrics``."""
@@ -1065,9 +1293,17 @@ class RemoteArchivistClient:
     ) -> dict[str, Any]:
         """Wait for async Qdrant outbox drain before retrieval.
 
-        Combines an initial settle/fallback wait (``outbox_wait_seconds``) with
-        best-effort ``/metrics`` polling (``archivist_outbox_pending`` and
-        ``archivist_outbox_lag_seconds`` == 0) up to ``outbox_poll_timeout``.
+        Combines an initial settle/fallback wait (``outbox_wait_seconds``, default
+        ``2.5s`` to cover ``OUTBOX_DRAIN_INTERVAL=2s``) with best-effort ``/metrics``
+        polling (``archivist_outbox_pending`` and ``archivist_outbox_lag_seconds`` == 0)
+        up to ``outbox_poll_timeout``.
+
+        Note on gauge staleness: Archivist refreshes ``archivist_outbox_pending`` and
+        ``archivist_outbox_lag_seconds`` on ``METRICS_COLLECT_INTERVAL_SECONDS``
+        (default 60s, minimum 5s). If a background metrics tick latches ``pending > 0``
+        mid-ingest, polling may wait up to ``outbox_poll_timeout`` (default 15s) before
+        proceeding; meanwhile ``outbox_wait_seconds`` ensures the 2s outbox drain cycle
+        still completes even when a stale ``0.0`` reading is exposed.
         """
         eff_wait = (
             self.config.outbox_wait_seconds if wait_seconds is None else max(0.0, wait_seconds)

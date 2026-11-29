@@ -12,6 +12,7 @@ import httpx
 import pytest
 from benchmarks.academic.longmemeval.dual_pareto import (
     _build_parser,
+    _evaluate_single_question_remote_mcp,
     generate_synthetic_longmemeval_s,
     render_dual_pareto_markdown,
     run_dual_pareto,
@@ -21,13 +22,17 @@ from benchmarks.academic.longmemeval.remote_client import (
     MCP_PROTOCOL_VERSION,
     McpAuthError,
     McpProtocolError,
+    McpToolError,
     RemoteArchivistClient,
     RemoteArchivistConfig,
+    RemoteMcpError,
     format_remote_retrieval,
     normalize_archivist_url,
     parse_mcp_response_body,
     parse_outbox_metrics,
+    unpack_mcp_tool_result,
 )
+from benchmarks.cache import SpendTracker
 from benchmarks.stats import wilson_ci
 
 pytestmark = [pytest.mark.unit]
@@ -175,9 +180,30 @@ def _make_mock_archivist_server(
                     state["sessions"][sid]["initialized"] = True
                 return httpx.Response(202)
 
-            if method == "tools/call":
+            if method == "tools/list":
                 with lock:
-                    if state["transient_503_left"] > 0:
+                    state["tools_list_calls"] = state.get("tools_list_calls", 0) + 1
+                return _rpc_response(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "tools": [
+                                {"name": "archivist_store"},
+                                {"name": "archivist_get_context"},
+                                {"name": "archivist_search"},
+                                {"name": "archivist_delete"},
+                            ]
+                        },
+                    }
+                )
+
+            if method == "tools/call":
+                params = body["params"]
+                tname = params["name"]
+                targs = params["arguments"]
+                with lock:
+                    if tname != "archivist_store" and state["transient_503_left"] > 0:
                         state["transient_503_left"] -= 1
                         return httpx.Response(503, headers={"Retry-After": "0.01"}, text="busy")
                     state["tool_call_count"] += 1
@@ -190,10 +216,6 @@ def _make_mock_archivist_server(
                         state["expired_once"] = True
                         state["sessions"].pop(sid, None)
                         return httpx.Response(404, json={"error": "session expired"})
-
-                params = body["params"]
-                tname = params["name"]
-                targs = params["arguments"]
 
                 if tname == "archivist_store":
                     with lock:
@@ -456,6 +478,14 @@ def test_mcp_streamable_http_json_and_sse_framing_401_and_session_reinit() -> No
                     text="second memory", agent_id="longmemeval-bench", namespace="lme-test-q0000"
                 )
                 assert out2["stored"] is True
+                # Idempotent read triggers transient 503 -> retries and succeeds cleanly.
+                ret = await sess.get_context(
+                    agent_id="longmemeval-bench",
+                    task_description="first memory",
+                    namespace="lme-test-q0000",
+                    max_tokens=4000,
+                )
+                assert ret["memories"]
                 second_sid = sess.session_id
                 assert second_sid == "sess-0002"
                 return first_sid, second_sid
@@ -994,3 +1024,460 @@ def test_remote_client_transport_retries_and_protocol_error_edges() -> None:
     assert health["version"] == "3.0.1"
     assert state["health_n"] == 2
     assert state["post_n"] >= 3
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Pre-merge audit regression tests (CRIT-1, HIGH-1..3, MIN-1..6)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def test_crit1_concurrent_failure_completes_sibling_cleanup_before_client_close(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """CRIT-1: sibling workers finish shielded finally: cleanup BEFORE remote_client.aclose()."""
+    items = generate_synthetic_longmemeval_s(4)
+    data_file = tmp_path / "lme_crit1.json"
+    data_file.write_text(json.dumps(items), encoding="utf-8")
+
+    remote_transport, remote_state = _make_mock_archivist_server(
+        expected_api_key="crit1-key",
+        metrics_sequence=[(0.0, 0.0)],
+    )
+
+    llm_arrived = asyncio.Event()
+    llm_count = {"n": 0}
+
+    async def llm_handler(request: httpx.Request) -> httpx.Response:
+        llm_count["n"] += 1
+        my_idx = llm_count["n"]
+        # Wait until all 4 concurrent workers have finished storing their memories and reached LLM!
+        if my_idx == 4:
+            llm_arrived.set()
+        else:
+            await asyncio.wait_for(llm_arrived.wait(), timeout=5.0)
+        if my_idx == 1:
+            return httpx.Response(500, json={"error": "simulated llm crash"})
+        # Siblings sleep briefly so cancellation arrives while in-flight.
+        await asyncio.sleep(0.5)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 2},
+            },
+        )
+
+    rcfg = RemoteArchivistConfig.resolve(
+        archivist_url="http://127.0.0.1:3100",
+        archivist_api_key="crit1-key",
+        outbox_wait_seconds=0.0,
+        outbox_poll_timeout=0.0,
+        retry_base_delay_s=0.01,
+    )
+    ep_cfg = EvalEndpointConfig.resolve(
+        base_url="http://127.0.0.1:11434/v1",
+        model="Qwen/Qwen3.6-35B-A3B",
+        judge_model="Qwen/Qwen3.6-35B-A3B",
+        concurrency=4,
+        max_retries=1,
+        retry_base_delay_s=0.01,
+    )
+
+    with caplog.at_level("WARNING"), pytest.raises(RuntimeError):
+        asyncio.run(
+            run_dual_pareto(
+                data_file=str(data_file),
+                operating_points=None,
+                max_tokens_sweep=(4000,),
+                remote_config=rcfg,
+                endpoint_config=ep_cfg,
+                cache_dir=tmp_path / "cache",
+                checkpoint_dir=tmp_path / "ckpt",
+                transport=httpx.MockTransport(llm_handler),
+                remote_transport=remote_transport,
+                run_id="crit1",
+            )
+        )
+
+    # All 4 questions stored 2 sessions each (8 total), and ALL 8 were cleanly deleted!
+    assert len(remote_state["store_calls"]) == 8
+    assert len(remote_state["deleted_calls"]) == 8
+    assert remote_state["memories"] == {}
+    assert "client has been closed" not in caplog.text.lower()
+
+
+@pytest.mark.parametrize(
+    ("health_status", "health_body", "health_headers"),
+    [
+        (401, "unauthorized", {}),
+        (403, "forbidden", {}),
+        (404, "404 page not found", {}),
+        (302, "", {"Location": "https://auth.ibhacked.us/oauth2/start"}),
+        (200, "<html><body>Google SSO Login</body></html>", {"Content-Type": "text/html"}),
+    ],
+)
+def test_high1_health_protected_or_missing_proceeds_to_mcp_preflight(
+    tmp_path: Path,
+    health_status: int,
+    health_body: str,
+    health_headers: dict[str, str],
+) -> None:
+    """HIGH-1: public Traefik ingress returning 401/403/404/302/HTML on /health still runs MCP."""
+    items = generate_synthetic_longmemeval_s(1)
+    data_file = tmp_path / "lme_high1.json"
+    data_file.write_text(json.dumps(items), encoding="utf-8")
+
+    base_transport, state = _make_mock_archivist_server(
+        expected_api_key="public-ingress-key",
+        metrics_status=404,
+    )
+
+    def wrapped_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/health"):
+            return httpx.Response(health_status, text=health_body, headers=health_headers)
+        return base_transport.handler(request)  # type: ignore[return-value]
+
+    def llm_handler(request: httpx.Request) -> httpx.Response:
+        assert "public-ingress-key" not in request.headers.get("authorization", "")
+        body = json.loads(request.content.decode("utf-8"))
+        user_msg = body["messages"][-1]["content"]
+        reply = "yes" if "answer yes or no" in user_msg.lower() else "emerald-falcon-0001"
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": reply}}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 4},
+            },
+        )
+
+    llm_transport = httpx.MockTransport(llm_handler)
+    rcfg = RemoteArchivistConfig.resolve(
+        archivist_url="https://mcp-archivist.ibhacked.us/mcp",
+        archivist_api_key="public-ingress-key",
+        outbox_wait_seconds=0.0,
+        outbox_poll_timeout=0.0,
+    )
+    ep_cfg = EvalEndpointConfig.resolve(
+        base_url="http://127.0.0.1:11434/v1",
+        model="Qwen/Qwen3.6-35B-A3B",
+        judge_model="Qwen/Qwen3.6-35B-A3B",
+        concurrency=1,
+    )
+
+    report = asyncio.run(
+        run_dual_pareto(
+            data_file=str(data_file),
+            operating_points=None,
+            max_tokens_sweep=(4000,),
+            remote_config=rcfg,
+            endpoint_config=ep_cfg,
+            cache_dir=tmp_path / "cache",
+            checkpoint_dir=tmp_path / "ckpt",
+            transport=llm_transport,
+            remote_transport=httpx.MockTransport(wrapped_handler),
+            run_id="high1",
+        )
+    )
+
+    assert report["provenance"]["remote_archivist"]["health_status"] == "unavailable_or_protected"
+    assert state.get("tools_list_calls", 0) >= 1
+    assert state["memories"] == {}
+    assert report["cleanup"]["cleanup_failures"] == 0
+
+
+def test_high1_health_fails_fast_on_tcp_connect_error_or_explicit_unhealthy() -> None:
+    """HIGH-1 contrast: true TCP ConnectError or explicit 200 status='unhealthy' still fail fast."""
+    cfg = RemoteArchivistConfig.resolve(
+        archivist_url="http://127.0.0.1:3100",
+        max_retries=2,
+        retry_base_delay_s=0.01,
+    )
+
+    def connect_fail(_req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused")
+
+    async def _run_connect_fail() -> None:
+        async with RemoteArchivistClient(cfg, transport=httpx.MockTransport(connect_fail)) as c:
+            await c.check_health()
+
+    with pytest.raises(RemoteMcpError, match="Failed to connect"):
+        asyncio.run(_run_connect_fail())
+
+    def unhealthy_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"status": "unhealthy", "service": "archivist"})
+
+    async def _run_unhealthy() -> None:
+        async with RemoteArchivistClient(
+            cfg, transport=httpx.MockTransport(unhealthy_handler)
+        ) as c:
+            await c.check_health()
+
+    with pytest.raises(RemoteMcpError, match="unhealthy"):
+        asyncio.run(_run_unhealthy())
+
+
+def test_high2_cancelled_error_mid_cleanup_still_deletes_all_memories() -> None:
+    """HIGH-2: double CancelledError (ingest cancel + mid-delete cancel) still leaves 0 orphans."""
+    item = {
+        "question_id": "q-cancel-1",
+        "question": "What happened?",
+        "answer": "alpha",
+        "question_type": "single-session-user",
+        "haystack_sessions": [[{"role": "user", "content": f"Session fact {i}"}] for i in range(5)],
+        "haystack_dates": ["2024/06/01"] * 5,
+        "haystack_session_ids": [f"s-{i}" for i in range(5)],
+        "answer_session_ids": ["s-0"],
+    }
+
+    base_transport, state = _make_mock_archivist_server(
+        expected_api_key="cancel-key",
+        metrics_sequence=[(0.0, 0.0)],
+    )
+    ingest_done = asyncio.Event()
+    delete_started = asyncio.Event()
+    proceed_delete = asyncio.Event()
+
+    async def async_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/mcp" and request.method == "POST":
+            body = json.loads(request.content.decode("utf-8"))
+            if body.get("method") == "tools/call":
+                tname = body["params"]["name"]
+                if tname == "archivist_get_context":
+                    ingest_done.set()
+                    await asyncio.sleep(5.0)
+                elif tname == "archivist_delete" and not delete_started.is_set():
+                    delete_started.set()
+                    await proceed_delete.wait()
+        return base_transport.handler(request)  # type: ignore[return-value]
+
+    async def _run() -> None:
+        rcfg = RemoteArchivistConfig.resolve(
+            archivist_url="http://127.0.0.1:3100",
+            archivist_api_key="cancel-key",
+            outbox_wait_seconds=0.0,
+            outbox_poll_timeout=0.0,
+        )
+        async with RemoteArchivistClient(
+            rcfg, transport=httpx.MockTransport(async_handler)
+        ) as client:
+            task = asyncio.create_task(
+                _evaluate_single_question_remote_mcp(
+                    item=item,
+                    question_index=0,
+                    run_id="high2",
+                    max_tokens=4000,
+                    search_limit=10,
+                    dry_run=True,
+                    eval_client=None,
+                    spend_tracker=SpendTracker(),
+                    remote_client=client,
+                    remote_config=rcfg,
+                )
+            )
+            # 1. Wait until all 5 stores complete and retrieval starts, then cancel!
+            await asyncio.wait_for(ingest_done.wait(), timeout=5.0)
+            task.cancel()
+            # 2. Wait until delete #1 is in flight, then inject a SECOND CancelledError mid-cleanup!
+            await asyncio.wait_for(delete_started.wait(), timeout=5.0)
+            task.cancel()
+            await asyncio.sleep(0.02)
+            proceed_delete.set()
+
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(_run())
+    assert len(state["store_calls"]) == 5
+    assert len(state["deleted_calls"]) == 5
+    assert state["memories"] == {}
+
+
+def test_high3_non_idempotent_store_never_retries_ambiguous_504_or_read_timeout(
+    tmp_path: Path,
+) -> None:
+    """HIGH-3: archivist_store never retries ambiguous 504/ReadTimeout, preventing silent orphans."""
+    base_transport, state = _make_mock_archivist_server(
+        expected_api_key="high3-key",
+        metrics_sequence=[(0.0, 0.0)],
+    )
+    attempts = {"store_504": 0, "store_timeout": 0, "store_429": 0, "search_504": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/mcp" and request.method == "POST":
+            body = json.loads(request.content.decode("utf-8"))
+            if body.get("method") == "tools/call":
+                tname = body["params"]["name"]
+                targs = body["params"]["arguments"]
+                if tname == "archivist_store":
+                    txt = targs.get("text", "")
+                    if "TRIGGER_504" in txt:
+                        attempts["store_504"] += 1
+                        return httpx.Response(504, text="gateway timeout after commit")
+                    if "TRIGGER_READ_TIMEOUT" in txt:
+                        attempts["store_timeout"] += 1
+                        raise httpx.ReadTimeout("read timed out after commit")
+                    if "TRIGGER_429" in txt:
+                        attempts["store_429"] += 1
+                        if attempts["store_429"] == 1:
+                            return httpx.Response(
+                                429, headers={"Retry-After": "0.01"}, text="rate limited"
+                            )
+                elif tname == "archivist_search":
+                    attempts["search_504"] += 1
+                    if attempts["search_504"] == 1:
+                        return httpx.Response(504, text="transient search timeout")
+        return base_transport.handler(request)  # type: ignore[return-value]
+
+    rcfg = RemoteArchivistConfig.resolve(
+        archivist_url="http://127.0.0.1:3100",
+        archivist_api_key="high3-key",
+        max_retries=3,
+        retry_base_delay_s=0.01,
+    )
+
+    async def _run() -> None:
+        async with RemoteArchivistClient(rcfg, transport=httpx.MockTransport(handler)) as client:
+            async with client.session() as sess:
+                # 1. HTTP 504 on archivist_store MUST NOT retry (exact 1 attempt)
+                with pytest.raises(McpProtocolError, match="non-idempotent write not retried"):
+                    await sess.store(
+                        text="TRIGGER_504",
+                        agent_id="longmemeval-bench",
+                        namespace="lme-high3",
+                    )
+                assert attempts["store_504"] == 1
+
+                # 2. ReadTimeout on archivist_store MUST NOT retry (exact 1 attempt)
+                with pytest.raises(RemoteMcpError, match="ambiguous post-send ReadTimeout"):
+                    await sess.store(
+                        text="TRIGGER_READ_TIMEOUT",
+                        agent_id="longmemeval-bench",
+                        namespace="lme-high3",
+                    )
+                assert attempts["store_timeout"] == 1
+
+                # 3. Pre-dispatch 429 on archivist_store IS safely retried
+                ok = await sess.store(
+                    text="TRIGGER_429",
+                    agent_id="longmemeval-bench",
+                    namespace="lme-high3",
+                )
+                assert ok["stored"] is True
+                assert attempts["store_429"] == 2
+
+                # 4. Idempotent archivist_search DOES retry HTTP 504
+                sr = await sess.search(
+                    query="TRIGGER_429",
+                    agent_id="longmemeval-bench",
+                    namespace="lme-high3",
+                )
+                assert attempts["search_504"] == 2
+                assert sr["memories"]
+
+    asyncio.run(_run())
+
+
+def test_min1_to_min6_regressions() -> None:
+    """Verify all 6 minor audit findings (CLI aliases, URL/error redaction, store validation, wilson_ci, micro-chunks/budget)."""
+    # MIN-1: --output-json / --output-md aliases map to args.output / args.markdown_output
+    parser = _build_parser()
+    args = parser.parse_args(
+        [
+            "--archivist-url",
+            "http://127.0.0.1:3100",
+            "--output-json",
+            "results/out.json",
+            "--output-md",
+            "results/out.md",
+        ]
+    )
+    assert args.output == "results/out.json"
+    assert args.markdown_output == "results/out.md"
+
+    # MIN-2: missing-host error never echoes embedded credentials; '..' traversal rejected
+    with pytest.raises(ValueError) as exc_info:
+        normalize_archivist_url("http://user:TOPSECRET_PASSWORD@")
+    assert "TOPSECRET_PASSWORD" not in str(exc_info.value)
+
+    with pytest.raises(ValueError, match="path traversal"):
+        normalize_archivist_url("https://mcp-archivist.ibhacked.us/a/../mcp")
+    with pytest.raises(ValueError, match="path traversal"):
+        normalize_archivist_url("https://mcp-archivist.ibhacked.us/%2e%2e/mcp")
+
+    # MIN-3: 4xx/5xx upstream error text scrubs api_key, Bearer tokens, and Set-Cookie
+    secret_key = "super-secret-k8s-token-xyz"
+    rcfg = RemoteArchivistConfig.resolve(
+        archivist_url="http://127.0.0.1:3100",
+        archivist_api_key=secret_key,
+        max_retries=1,
+    )
+
+    def leaky_proxy(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            text=f"echoed Authorization: Bearer {secret_key}; Set-Cookie: sid=abc123; raw={secret_key}",
+        )
+
+    async def _run_leaky() -> None:
+        async with RemoteArchivistClient(
+            rcfg, transport=httpx.MockTransport(leaky_proxy)
+        ) as client:
+            async with client.session():
+                pass
+
+    with pytest.raises(McpProtocolError) as err_info:
+        asyncio.run(_run_leaky())
+    err_msg = str(err_info.value)
+    assert secret_key not in err_msg
+    assert "abc123" not in err_msg
+    assert "[REDACTED]" in err_msg
+
+    # MIN-4: stored=False without 'error' key raises McpToolError (never silently dropped)
+    with pytest.raises(McpToolError, match="archivist_store"):
+        unpack_mcp_tool_result(
+            "archivist_store",
+            {
+                "content": [{"type": "text", "text": '{"stored": false, "conflict": true}'}],
+                "isError": False,
+            },
+        )
+
+    # MIN-5: wilson_ci validates bounds before n==0 short-circuit and rejects z <= 0
+    assert wilson_ci(0, 0) == (0.0, 0.0)
+    with pytest.raises(ValueError):
+        wilson_ci(5, 0)
+    with pytest.raises(ValueError):
+        wilson_ci(-1, 0)
+    with pytest.raises(ValueError):
+        wilson_ci(1, 2, z=-1.0)
+    with pytest.raises(ValueError):
+        wilson_ci(1, 2, z=0.0)
+
+    # MIN-6: micro-chunk parent_id maps back to exact session_id AND strict <= max_tokens with \n\n
+    raw = {
+        "memories": [
+            {
+                "id": "micro-chunk-01",
+                "parent_id": "parent-mem-1",
+                "text": "Confirmed codename is sapphire-owl. " * 15,
+                "score": 0.95,
+            },
+            {
+                "id": "micro-chunk-02",
+                "provenance": {"source_memory_id": "parent-mem-2"},
+                "text": "Background filler context text. " * 15,
+                "score": 0.80,
+            },
+        ],
+        "graph_facts": ["codename -> sapphire-owl"],
+    }
+    ctx_text, sources, actual_toks = format_remote_retrieval(
+        raw,
+        max_tokens=120,
+        memory_id_to_session_id={"parent-mem-1": "sess-ev-1", "parent-mem-2": "sess-ev-2"},
+    )
+    assert sources[0]["session_id"] == "sess-ev-1"
+    assert sources[1]["session_id"] == "sess-ev-2"
+    assert actual_toks <= 120
+    assert ctx_text

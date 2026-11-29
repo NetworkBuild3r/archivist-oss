@@ -132,10 +132,12 @@ def wilson_ci(
     """
     if n < 0:
         raise ValueError(f"n must be >= 0, got {n}")
-    if n == 0:
-        return (0.0, 0.0)
     if successes < 0 or successes > n:
         raise ValueError(f"successes must be in [0, {n}], got {successes}")
+    if z <= 0:
+        raise ValueError(f"z must be > 0, got {z}")
+    if n == 0:
+        return (0.0, 0.0)
     p_hat = successes / n
     z2 = z * z
     denom = 1.0 + z2 / n
