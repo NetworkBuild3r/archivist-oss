@@ -904,3 +904,46 @@ async def test_soft_delete_enqueues_tombstone_when_upsert_is_processing(outbox_p
     payload = json.loads(rows[0]["payload"])
     assert payload["ids"] == [mid]
     assert payload["payload"] == {"deleted": True}
+
+
+async def test_outbox_helper_edge_cases_and_metrics_disabled(outbox_pool, monkeypatch):
+    """Cover _upsert_payload_matches_memory variants, empty memory_id, and METRICS_ENABLED=False."""
+    import archivist.core.config as _cfg
+    import archivist.core.metrics as m
+    from archivist.storage.outbox import (
+        _upsert_payload_matches_memory,
+        cancel_pending_outbox_upserts,
+    )
+
+    assert _upsert_payload_matches_memory("", "m1") is False
+    assert _upsert_payload_matches_memory("{}", "") is False
+    assert _upsert_payload_matches_memory("{not-json-m1", "m1") is False
+    assert _upsert_payload_matches_memory(12345, "m1") is False
+    assert _upsert_payload_matches_memory({"points": [{"id": "m1"}]}, "m1") is True
+    assert (
+        _upsert_payload_matches_memory(
+            {"points": ["skip", {"id": "child", "payload": {"parent_id": "m1"}}]}, "m1"
+        )
+        is True
+    )
+    assert _upsert_payload_matches_memory({"points": [{"id": "other"}]}, "m1") is False
+
+    assert await cancel_pending_outbox_upserts("") == (0, False)
+
+    # Metrics disabled short-circuits without touching gauges.
+    monkeypatch.setattr(_cfg, "METRICS_ENABLED", False)
+    m.gauge_set(m.OUTBOX_PENDING, 7.0)
+    await m.refresh_outbox_gauges_async()
+    assert m._gauges[m.OUTBOX_PENDING] == 7.0
+
+    # Metrics enabled handles naive and invalid timestamps cleanly.
+    monkeypatch.setattr(_cfg, "METRICS_ENABLED", True)
+    async with outbox_pool.write() as c:
+        await c.execute(
+            """INSERT INTO outbox (id, event_type, payload, status, retry_count, last_attempt, created_at)
+               VALUES ('naive-ts', 'qdrant_delete', '{}', 'pending', 0, NULL, '2026-01-01T00:00:00'),
+                      ('bad-ts', 'qdrant_delete', '{}', 'pending', 0, NULL, 'not-a-timestamp')"""
+        )
+    await m.refresh_outbox_gauges_async()
+    assert m._gauges[m.OUTBOX_PENDING] == 2.0
+    assert m._gauges[m.OUTBOX_LAG_SECONDS] > 0.0
