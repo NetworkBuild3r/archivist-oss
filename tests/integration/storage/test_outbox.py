@@ -931,8 +931,9 @@ async def test_outbox_helper_edge_cases_and_metrics_disabled(outbox_pool, monkey
     assert await cancel_pending_outbox_upserts("") == (0, False)
 
     # Metrics disabled short-circuits without touching gauges.
-    monkeypatch.setattr(_cfg, "METRICS_ENABLED", False)
+    monkeypatch.setattr(_cfg, "METRICS_ENABLED", True)
     m.gauge_set(m.OUTBOX_PENDING, 7.0)
+    monkeypatch.setattr(_cfg, "METRICS_ENABLED", False)
     await m.refresh_outbox_gauges_async()
     assert m._gauges[m.OUTBOX_PENDING] == 7.0
 
