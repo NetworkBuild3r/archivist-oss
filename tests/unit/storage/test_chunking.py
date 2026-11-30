@@ -167,3 +167,56 @@ class TestRlmRetrieverNoShadow:
             line.strip() for line in source.splitlines() if line.strip() == "import metrics as m"
         ]
         assert len(import_lines) <= 1
+
+
+class TestExtractStorePassageChunks:
+    """Long-memory parent-child passage chunking for archivist_store (INIT-031/SPEC-001)."""
+
+    def test_short_memory_returns_empty(self):
+        from archivist.utils.chunking import extract_store_passage_chunks
+
+        short = "User prefers dark mode and drinks oat milk lattes."
+        assert extract_store_passage_chunks(short, threshold=1400) == []
+
+    def test_long_memory_produces_overlapping_chunks_with_heading(self):
+        from archivist.utils.chunking import extract_store_passage_chunks
+
+        header = "# Session s-42 — 2023/05/20"
+        paras = [f"Paragraph {i}: " + ("general conversation context " * 18) for i in range(12)]
+        paras[9] = (
+            "User: My daily commute to work is 45 minutes each way by train.\n"
+            "Assistant: That gives you time to read or listen to podcasts."
+        )
+        doc = header + "\n\n" + "\n\n".join(paras)
+        assert len(doc) > 5000
+
+        chunks = extract_store_passage_chunks(
+            doc, threshold=1400, chunk_size=1200, overlap=200, max_chunks=24
+        )
+        assert len(chunks) >= 3
+        assert len(chunks) <= 24
+        # Every chunk stays safely under _MAX_EMBED_CHARS (2400) and carries the header
+        for ch in chunks:
+            assert len(ch) <= 2200
+            assert ch.startswith(header)
+        # Deep tail needle past char 2400 is present in at least one child chunk
+        assert any("45 minutes each way" in ch for ch in chunks)
+
+    def test_oversized_single_paragraph_is_split_bounded(self):
+        from archivist.utils.chunking import extract_store_passage_chunks
+
+        giant_para = "word " * 1200  # ~6000 chars with no blank lines
+        chunks = extract_store_passage_chunks(
+            giant_para, threshold=1400, chunk_size=1000, overlap=150, max_chunks=24
+        )
+        assert len(chunks) >= 4
+        assert all(len(ch) <= 1800 for ch in chunks)
+
+    def test_respects_max_chunks_cap(self):
+        from archivist.utils.chunking import extract_store_passage_chunks
+
+        doc = "\n\n".join(f"Section {i}: " + ("abc def ghi " * 60) for i in range(40))
+        chunks = extract_store_passage_chunks(
+            doc, threshold=1400, chunk_size=1000, overlap=100, max_chunks=6
+        )
+        assert len(chunks) == 6

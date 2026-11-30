@@ -82,9 +82,11 @@ from archivist.storage.graph_needles import (
 from archivist.storage.graph_points import (
     delete_hotness,
     delete_memory_points,
+    fetch_parent_chunks_batch,
     log_delete_failure,
     lookup_memory_points,
     register_memory_points_batch,
+    resolve_parent_ids_batch,
 )
 from archivist.storage.graph_schema import (
     _BATCH_CHUNK,
@@ -143,6 +145,7 @@ __all__ = [
     "delete_memory_points",
     "delete_needle_tokens_batch",
     "delete_needle_tokens_by_memory",
+    "fetch_parent_chunks_batch",
     "get_curator_state",
     "get_db",
     "get_entity_by_id",
@@ -158,6 +161,7 @@ __all__ = [
     "lookup_needle_tokens",
     "register_memory_points_batch",
     "register_needle_tokens",
+    "resolve_parent_ids_batch",
     "schema_guard",
     "search_entities",
     "search_entities_bulk",

@@ -164,3 +164,87 @@ async def log_delete_failure(memory_id: str, qdrant_ids: list[str], error: str) 
             memory_id,
             e,
         )
+
+
+async def resolve_parent_ids_batch(qdrant_ids: list[str]) -> dict[str, str]:
+    """Map child ``qdrant_id`` values to their parent ``memory_id`` in one query.
+
+    INIT-031/SPEC-002: used before vector+BM25 RRF fusion to collapse child
+    passage/micro-chunk hits back to their canonical parent memory ID.
+    Only returns rows where ``qdrant_id != memory_id`` (actual child points).
+    """
+    unique_ids = list(dict.fromkeys(qid for qid in qdrant_ids if qid))
+    if not unique_ids:
+        return {}
+    from archivist.storage.sqlite_pool import pool
+
+    mapping: dict[str, str] = {}
+    try:
+        async with pool.read() as conn:
+            for i in range(0, len(unique_ids), _BATCH_CHUNK):
+                batch = unique_ids[i : i + _BATCH_CHUNK]
+                placeholders = ",".join("?" for _ in batch)
+                rows = await (
+                    await conn.execute(
+                        f"SELECT qdrant_id, memory_id FROM memory_points "
+                        f"WHERE qdrant_id IN ({placeholders}) AND memory_id != qdrant_id",
+                        tuple(batch),
+                    )
+                ).fetchall()
+                for r in rows:
+                    row = dict(r)
+                    qid = str(row.get("qdrant_id") or "")
+                    mid = str(row.get("memory_id") or "")
+                    if qid and mid:
+                        mapping[qid] = mid
+    except Exception as e:
+        logger.warning("resolve_parent_ids_batch failed: %s", e)
+    return mapping
+
+
+async def fetch_parent_chunks_batch(
+    parent_ids: list[str],
+    *,
+    namespace: str = "",
+) -> dict[str, dict]:
+    """Hydrate non-suppressed parent chunk rows from ``memory_chunks`` in one query.
+
+    INIT-031/SPEC-002: strictly excludes suppressed rows and filters by *namespace*
+    when provided (fail-closed tenant/namespace isolation).
+    """
+    unique_ids = list(dict.fromkeys(pid for pid in parent_ids if pid))
+    if not unique_ids:
+        return {}
+    from archivist.storage.sqlite_pool import pool
+
+    parents: dict[str, dict] = {}
+    try:
+        async with pool.read() as conn:
+            for i in range(0, len(unique_ids), _BATCH_CHUNK):
+                batch = unique_ids[i : i + _BATCH_CHUNK]
+                placeholders = ",".join("?" for _ in batch)
+                params: list[object] = list(batch)
+                ns_clause = ""
+                if namespace:
+                    ns_clause = " AND namespace = ?"
+                    params.append(namespace)
+                rows = await (
+                    await conn.execute(
+                        f"SELECT qdrant_id, text, file_path, date, agent_id, namespace, "
+                        f"memory_type, actor_id, actor_type, importance, tier_label, "
+                        f"source, subject, confidence, sensitivity, purpose, statement_kind "
+                        f"FROM memory_chunks "
+                        f"WHERE qdrant_id IN ({placeholders}) "
+                        f"AND COALESCE(is_suppressed, 0) = 0 "
+                        f"AND COALESCE(is_excluded, 0) = 0{ns_clause}",
+                        tuple(params),
+                    )
+                ).fetchall()
+                for r in rows:
+                    row = dict(r)
+                    qid = str(row.get("qdrant_id") or "")
+                    if qid:
+                        parents[qid] = row
+    except Exception as e:
+        logger.warning("fetch_parent_chunks_batch failed: %s", e)
+    return parents

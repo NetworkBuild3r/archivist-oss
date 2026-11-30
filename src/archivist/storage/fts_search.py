@@ -298,9 +298,11 @@ async def search_bm25(
         if or_hits:
             rankings.append(or_hits)
 
-    # On small indices OR already returns every match (< limit); when OR saturates
-    # the limit, run high-precision AND/phrase modes to surface exact multi-term matches.
-    _run_extra_modes = len(or_hits) >= limit
+    # Run high-precision AND/phrase modes whenever OR returns multiple hits
+    # (INIT-031/SPEC-002): even in small namespaces (~50 memories) where OR
+    # returns < limit, AND + phrase RRF fusion lifts sessions matching all
+    # query terms above broad single-term OR matches.
+    _run_extra_modes = len(or_hits) >= 2
 
     if _run_extra_modes:
         and_q = _fts5_and_query(query)
@@ -412,23 +414,42 @@ def merge_vector_and_bm25(
         return sorted(out, key=lambda x: x["score"], reverse=True)
 
     vector_id_scores: dict[str, float] = {}
+    matched_passages: dict[str, str] = {}
+    bm25_ranks: dict[str, int] = {}
+    for rank, r in enumerate(bm25_results, start=1):
+        rid = r.get("id") or r.get("qdrant_id", "")
+        if rid and rid not in bm25_ranks:
+            bm25_ranks[rid] = rank
+        mp = r.get("matched_passage")
+        if rid and mp:
+            matched_passages[rid] = str(mp)
     for r in vector_results:
         rid = r.get("id") or r.get("qdrant_id", "")
         if rid:
             vector_id_scores[rid] = r.get("score", 0)
+            mp = r.get("matched_passage")
+            if mp:
+                matched_passages[rid] = str(mp)
 
     rankings = [vector_results, bm25_results]
     merged = rrf_merge(rankings, k=20)
 
-    vector_top_ids = {(r.get("id") or r.get("qdrant_id", "")) for r in vector_results[:8]}
+    # Preserve vector-priority rescue above retrieval threshold while genuinely
+    # incorporating BM25 rank agreement (INIT-031): previously max(rrf, vec+0.5)
+    # completely ignored BM25 among top vector hits because rrf <= 0.10 << 0.5.
+    vector_top_ids = {(r.get("id") or r.get("qdrant_id", "")) for r in vector_results[:12]}
     for r in merged:
         rid = r.get("id") or r.get("qdrant_id", "")
         r["vector_score"] = vector_id_scores.get(rid, 0)
         r["score"] = r["rrf_score"]
         if rid in vector_top_ids:
-            r["score"] = max(r["score"], r["vector_score"] + 0.5)
+            bm25_rank = bm25_ranks.get(rid)
+            bm25_bonus = (2.0 / (20 + bm25_rank)) if bm25_rank is not None else 0.0
+            r["score"] = max(r["score"], r["vector_score"] + 0.5 + bm25_bonus)
         if "bm25_score" not in r:
             r["bm25_score"] = 0
+        if rid in matched_passages and not r.get("matched_passage"):
+            r["matched_passage"] = matched_passages[rid]
 
     merged.sort(key=lambda x: x["score"], reverse=True)
     return merged[:20]
