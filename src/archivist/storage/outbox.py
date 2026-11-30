@@ -155,6 +155,13 @@ class OutboxProcessor:
     def __init__(self, vector_backend: Any) -> None:
         self._backend = vector_backend
         self._drain_cycle: int = 0
+        self._last_claimed: int = 0
+        self._wakeup: asyncio.Event | None = None
+
+    def notify_enqueued(self) -> None:
+        """Wake ``drain_loop()`` immediately when new outbox rows commit."""
+        if self._wakeup is not None:
+            self._wakeup.set()
 
     # ------------------------------------------------------------------
     # Public API
@@ -217,10 +224,13 @@ class OutboxProcessor:
             rows: list[Any] = list(await cursor.fetchall())
 
             if not rows:
+                self._last_claimed = 0
                 elapsed_ms = (time.monotonic() - t0) * 1000
                 m.observe(m.OUTBOX_DRAIN_DURATION, elapsed_ms)
+                await m.refresh_outbox_gauges_async()
                 return 0
 
+            self._last_claimed = len(rows)
             # Claim the batch atomically — set status='processing'.
             ids = [r[0] for r in rows]
             placeholders = ",".join("?" * len(ids))
@@ -287,6 +297,7 @@ class OutboxProcessor:
 
         elapsed_ms = (time.monotonic() - t0) * 1000
         m.observe(m.OUTBOX_DRAIN_DURATION, elapsed_ms)
+        await m.refresh_outbox_gauges_async()
 
         if applied or dead_count:
             logger.info(
@@ -303,19 +314,23 @@ class OutboxProcessor:
         return applied
 
     async def drain_loop(self) -> None:
-        """Run ``drain()`` forever on a ``OUTBOX_DRAIN_INTERVAL``-second tick.
+        """Run ``drain()`` forever, waking immediately on enqueue or on fallback tick.
 
         Designed to be started as an ``asyncio.create_task`` during app
         startup.  Logs but does not re-raise exceptions so the loop never
         silently dies.
         """
-        from archivist.core.config import OUTBOX_DRAIN_INTERVAL
+        from archivist.core.config import OUTBOX_BATCH_SIZE, OUTBOX_DRAIN_INTERVAL
+
+        if self._wakeup is None:
+            self._wakeup = asyncio.Event()
 
         logger.info(
             "OutboxProcessor drain loop started",
             extra={"interval_seconds": OUTBOX_DRAIN_INTERVAL},
         )
         while True:
+            self._wakeup.clear()
             try:
                 await self.drain()
             except Exception as exc:
@@ -324,7 +339,18 @@ class OutboxProcessor:
                     extra={"error": str(exc)},
                     exc_info=True,
                 )
-            await asyncio.sleep(OUTBOX_DRAIN_INTERVAL)
+            if self._last_claimed >= OUTBOX_BATCH_SIZE:
+                # Full batch drained — continue immediately without sleeping
+                # OUTBOX_DRAIN_INTERVAL so burst writes catch up fast.
+                await asyncio.sleep(0)
+                continue
+            try:
+                await asyncio.wait_for(self._wakeup.wait(), timeout=OUTBOX_DRAIN_INTERVAL)
+                # Brief coalesce window so concurrent burst writes batch together
+                # instead of contending one-by-one on the SQLite write lock.
+                await asyncio.sleep(0.05)
+            except TimeoutError:
+                pass
 
     async def _sweep_orphaned_processing(self) -> int:
         """Reset events stuck in 'processing' past the orphan timeout to 'pending'.
@@ -717,3 +743,134 @@ def set_processor(processor: OutboxProcessor) -> None:
     """Register the module-level singleton.  Called once from ``app/main.py``."""
     global _processor
     _processor = processor
+
+
+def notify_outbox_enqueued() -> None:
+    """Wake the module-level ``OutboxProcessor`` singleton (no-op if unset)."""
+    if _processor is not None:
+        _processor.notify_enqueued()
+
+
+def _upsert_payload_matches_memory(payload_raw: Any, memory_id: str) -> bool:
+    """Return True if a ``qdrant_upsert`` outbox payload belongs to *memory_id*."""
+    if not memory_id or not payload_raw:
+        return False
+    if isinstance(payload_raw, str):
+        if memory_id not in payload_raw:
+            return False
+        try:
+            parsed = json.loads(payload_raw)
+        except (json.JSONDecodeError, TypeError):
+            return False
+    elif isinstance(payload_raw, dict):
+        parsed = payload_raw
+    else:
+        return False
+
+    if parsed.get("memory_id") == memory_id:
+        return True
+    for pt in parsed.get("points") or ():
+        if not isinstance(pt, dict):
+            continue
+        if pt.get("id") == memory_id:
+            return True
+        pt_payload = pt.get("payload")
+        if isinstance(pt_payload, dict) and pt_payload.get("parent_id") == memory_id:
+            return True
+    return False
+
+
+async def cancel_pending_outbox_upserts(memory_id: str) -> tuple[int, bool]:
+    """Cancel ``pending`` Qdrant upserts for *memory_id* and detect in-flight ones.
+
+    Used by ``soft_delete_memory`` so a rapid ``store -> delete`` never:
+      1. Fails with a spurious Qdrant HTTP 404 when the point has not been
+         flushed from the outbox yet, or
+      2. Resurrects a soft-deleted memory when the outbox drains later.
+
+    Best-effort when the DB pool is not initialized (e.g. mocked unit tests):
+    returns ``(0, False)`` cleanly.
+
+    Returns:
+        ``(cancelled_pending_count, has_processing_upsert)``
+    """
+    if not memory_id:
+        return 0, False
+
+    try:
+        from archivist.storage.sqlite_pool import pool
+
+        async with pool.read() as conn:
+            rows = await conn.fetchall(
+                """
+                SELECT id, status, payload
+                FROM outbox
+                WHERE event_type = ?
+                  AND status IN ('pending', 'processing')
+                """,
+                (EventType.QDRANT_UPSERT.value,),
+            )
+    except Exception as exc:
+        logger.debug("outbox.cancel_pending_outbox_upserts read skipped: %s", exc)
+        return 0, False
+
+    matched_pending: list[str] = []
+    matched_processing: list[str] = []
+    for row in rows:
+        if not _upsert_payload_matches_memory(row["payload"], memory_id):
+            continue
+        if row["status"] == "pending":
+            matched_pending.append(str(row["id"]))
+        elif row["status"] == "processing":
+            matched_processing.append(str(row["id"]))
+
+    if not matched_pending and not matched_processing:
+        return 0, False
+
+    cancelled = 0
+    has_processing = bool(matched_processing)
+    if matched_pending:
+        now_iso = datetime.now(UTC).isoformat()
+        placeholders = ",".join("?" * len(matched_pending))
+        try:
+            async with pool.write() as conn:
+                cursor = await conn.execute(
+                    f"""
+                    UPDATE outbox
+                    SET status = 'applied',
+                        last_attempt = ?,
+                        error = 'cancelled by soft_delete'
+                    WHERE id IN ({placeholders})
+                      AND status = 'pending'
+                    """,
+                    [now_iso, *matched_pending],
+                )
+                cancelled = cursor.rowcount or 0
+                if cancelled < len(matched_pending):
+                    # A previously pending row may have transitioned to
+                    # 'processing' between read and write — re-check atomically.
+                    check_rows = await conn.fetchall(
+                        f"SELECT status FROM outbox WHERE id IN ({placeholders})",
+                        matched_pending,
+                    )
+                    if any(r["status"] == "processing" for r in check_rows):
+                        has_processing = True
+        except Exception as exc:
+            logger.warning(
+                "outbox.cancel_pending_outbox_upserts write failed for %s: %s",
+                memory_id,
+                exc,
+            )
+
+    if cancelled:
+        logger.info(
+            "outbox.cancelled_pending_upserts",
+            extra={
+                "memory_id": memory_id,
+                "cancelled": cancelled,
+                "has_processing": has_processing,
+            },
+        )
+        await m.refresh_outbox_gauges_async()
+
+    return cancelled, has_processing

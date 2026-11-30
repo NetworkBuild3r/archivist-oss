@@ -1,5 +1,6 @@
 """Immutable audit logging for all memory operations."""
 
+import asyncio
 import json
 import logging
 import uuid
@@ -28,6 +29,12 @@ _ensure_audit_schema = schema_guard("""
 """)
 
 
+async def _ensure_audit_schema_async() -> None:
+    """Run ``_ensure_audit_schema`` off the event loop when not yet applied."""
+    if not getattr(_ensure_audit_schema, "applied", False):
+        await asyncio.to_thread(_ensure_audit_schema)
+
+
 async def log_memory_event(
     agent_id: str,
     action: str,
@@ -40,7 +47,7 @@ async def log_memory_event(
     """Append an immutable entry to the audit log."""
     from archivist.storage.sqlite_pool import pool
 
-    _ensure_audit_schema()
+    await _ensure_audit_schema_async()
     entry_id = str(uuid.uuid4())
     now = datetime.now(UTC).isoformat()
     meta_json = json.dumps(metadata or {})
@@ -70,7 +77,7 @@ async def get_audit_trail(memory_id: str, limit: int = 50) -> list[dict]:
     """Query audit log for a specific memory ID."""
     from archivist.storage.sqlite_pool import pool
 
-    _ensure_audit_schema()
+    await _ensure_audit_schema_async()
     async with pool.read() as conn:
         rows = await conn.fetchall(
             "SELECT * FROM audit_log WHERE memory_id = ? ORDER BY timestamp DESC LIMIT ?",
@@ -83,7 +90,7 @@ async def get_agent_activity(agent_id: str, limit: int = 50) -> list[dict]:
     """Query audit log for agent activity."""
     from archivist.storage.sqlite_pool import pool
 
-    _ensure_audit_schema()
+    await _ensure_audit_schema_async()
     async with pool.read() as conn:
         if agent_id:
             rows = await conn.fetchall(

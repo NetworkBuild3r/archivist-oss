@@ -173,6 +173,13 @@ async def _qdrant_delete(
     return result
 
 
+def _is_not_found(exc: Exception) -> bool:
+    """Return True when *exc* is a Qdrant HTTP 404 Not Found response."""
+    if isinstance(exc, UnexpectedResponse):
+        return exc.status_code == 404
+    return False
+
+
 def _qdrant_set_payload(
     client,
     col: str,
@@ -182,16 +189,26 @@ def _qdrant_set_payload(
     memory_id: str,
     failed_steps: list[str],
     retries: int = 1,
+    allow_not_found: bool = False,
 ) -> bool:
     """Set *payload* on Qdrant points matching *selector*.
 
     Transient errors are retried up to *retries* times (0.5 s back-off).
     Returns ``True`` on success.  On failure the *step_name* is appended to
     *failed_steps* and ``False`` is returned.
+
+    When *allow_not_found* is ``True``, a Qdrant HTTP 404 (point not yet
+    flushed from the outbox or already removed) is treated as a clean no-op
+    instead of a failure.
     """
 
     def _do_set():
-        client.set_payload(collection_name=col, payload=payload, points=selector)
+        try:
+            client.set_payload(collection_name=col, payload=payload, points=selector)
+        except Exception as exc:
+            if allow_not_found and _is_not_found(exc):
+                return True
+            raise
         return True
 
     result = retry_call(

@@ -455,7 +455,7 @@ async def _delete_entity_facts_for_memory(
     Returns count of soft-deactivated facts.
     """
 
-    async def _run(c: aiosqlite.Connection) -> int:
+    async def _run(c: Any) -> int:
         try:
             cur = await c.execute(
                 "UPDATE facts SET is_active = 0 WHERE memory_id = ? AND is_active = 1",
@@ -624,6 +624,13 @@ async def soft_delete_memory(memory_id: str, namespace: str) -> dict:
     failed_steps: list[str] = []
     deleted_payload = {"deleted": True}
 
+    # 1. Cancel any pending outbox upserts for this memory_id so the outbox
+    # worker cannot resurrect a soft-deleted memory and so a Qdrant 404 (for a
+    # point that had not yet been flushed from outbox) is handled cleanly.
+    from archivist.storage.outbox import cancel_pending_outbox_upserts
+
+    cancelled_outbox, has_inflight_outbox = await cancel_pending_outbox_upserts(memory_id)
+
     # 1a. Mark primary point as deleted in Qdrant.
     await asyncio.to_thread(
         _qdrant_set_payload,
@@ -634,9 +641,31 @@ async def soft_delete_memory(memory_id: str, namespace: str) -> dict:
         "soft_delete_primary",
         memory_id,
         failed_steps,
+        allow_not_found=bool(cancelled_outbox or has_inflight_outbox),
     )
     if "soft_delete_primary" in failed_steps:
         raise RuntimeError(f"soft_delete_memory: primary Qdrant set_payload failed for {memory_id}")
+
+    # If an upsert for this memory_id was mid-flight ('processing') in the outbox
+    # worker when soft_delete ran, enqueue a follow-up set_payload tombstone so
+    # the point is marked deleted immediately after the in-flight upsert lands.
+    if has_inflight_outbox:
+        try:
+            from archivist.storage.transaction import MemoryTransaction
+
+            async with MemoryTransaction() as txn:
+                txn.enqueue_qdrant_set_payload(
+                    collection=col,
+                    payload=deleted_payload,
+                    ids=[memory_id],
+                    memory_id=memory_id,
+                )
+        except Exception as _ob_err:
+            logger.debug(
+                "soft_delete.inflight_tombstone_enqueue failed for %s: %s",
+                memory_id,
+                _ob_err,
+            )
 
     # 1b. Mark child points (micro-chunks + reverse HyDE) as deleted.
     await asyncio.to_thread(

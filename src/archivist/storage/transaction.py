@@ -83,8 +83,8 @@ class MemoryTransaction:
             enabled = OUTBOX_ENABLED
         self._enabled = enabled
         self._events: list[OutboxEvent] = []
-        self.conn: aiosqlite.Connection | None = None
-        self._write_ctx = None  # the pool.write() async context manager
+        self.conn: Any = None
+        self._write_ctx: Any = None  # the pool.write() async context manager
 
     # ------------------------------------------------------------------
     # Async context manager
@@ -103,10 +103,12 @@ class MemoryTransaction:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> bool | None:
+        enqueued_count = 0
         if exc_type is None and self._enabled and self._events:
             # Flush all accumulated outbox rows atomically with the transaction.
             try:
                 await self._flush_events()
+                enqueued_count = len(self._events)
             except Exception as flush_err:
                 # If flushing fails, roll back everything via __aexit__(exc).
                 logger.error("MemoryTransaction._flush_events failed: %s", flush_err)
@@ -114,7 +116,19 @@ class MemoryTransaction:
                 raise
 
         # Delegate commit (or rollback on exception) to pool.write().
-        return await self._write_ctx.__aexit__(exc_type, exc_val, exc_tb)
+        exit_result = await self._write_ctx.__aexit__(exc_type, exc_val, exc_tb)
+
+        if exc_type is None and enqueued_count > 0:
+            # Wake the background OutboxProcessor immediately and refresh
+            # archivist_outbox_pending / lag gauges so /metrics never serves a
+            # stale 0 between periodic storage-gauge ticks.
+            from archivist.core import metrics as m
+            from archivist.storage.outbox import notify_outbox_enqueued
+
+            notify_outbox_enqueued()
+            await m.refresh_outbox_gauges_async()
+
+        return exit_result
 
     # ------------------------------------------------------------------
     # SQL shims (execute on the held connection without re-acquiring lock)
@@ -176,7 +190,7 @@ class MemoryTransaction:
         if self.conn is None:
             raise RuntimeError("MemoryTransaction.fetchall called outside async with block")
         cursor = await self.conn.execute(sql, params)
-        return await cursor.fetchall()
+        return list(await cursor.fetchall())
 
     # ------------------------------------------------------------------
     # Graph-helper shims (run on the held connection, no extra lock)
@@ -271,7 +285,8 @@ class MemoryTransaction:
             raise RuntimeError("MemoryTransaction.upsert_entity called outside async with block")
         from archivist.storage.graph import upsert_entity as _upsert_entity
 
-        return await _upsert_entity(*args, **kwargs, conn=self.conn)
+        kwargs["conn"] = self.conn
+        return await _upsert_entity(*args, **kwargs)
 
     async def add_fact(self, *args: Any, **kwargs: Any) -> int:
         """Insert a fact using the transaction's open connection.
@@ -286,7 +301,8 @@ class MemoryTransaction:
             raise RuntimeError("MemoryTransaction.add_fact called outside async with block")
         from archivist.storage.graph import add_fact as _add_fact
 
-        return await _add_fact(*args, **kwargs, conn=self.conn)
+        kwargs["conn"] = self.conn
+        return await _add_fact(*args, **kwargs)
 
     # ------------------------------------------------------------------
     # Outbox event enqueue helpers

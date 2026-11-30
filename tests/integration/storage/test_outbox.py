@@ -690,3 +690,217 @@ async def test_mid_drain_crash_recovery_via_sweep(outbox_pool, monkeypatch):
         cur = await c.execute("SELECT status FROM outbox WHERE id='crash-event'")
         row = await cur.fetchone()
     assert row[0] == "applied"
+
+
+async def test_outbox_gauges_update_live_on_enqueue_processing_and_drain(outbox_pool, monkeypatch):
+    """archivist_outbox_pending reflects pending + processing live without waiting for 30s tick."""
+    import archivist.core.config as _cfg
+    import archivist.core.metrics as m
+    from archivist.storage.outbox import OutboxProcessor
+    from archivist.storage.transaction import MemoryTransaction
+
+    monkeypatch.setattr(_cfg, "OUTBOX_MAX_RETRIES", 5)
+    monkeypatch.setattr(_cfg, "OUTBOX_BATCH_SIZE", 50)
+    monkeypatch.setattr(_cfg, "OUTBOX_ORPHAN_SWEEP_EVERY_N", 1000)
+    monkeypatch.setattr(_cfg, "METRICS_ENABLED", True)
+
+    m.gauge_set(m.OUTBOX_PENDING, 0.0)
+    m.gauge_set(m.OUTBOX_LAG_SECONDS, 0.0)
+
+    # 1. Enqueue immediately updates archivist_outbox_pending > 0.
+    async with MemoryTransaction(enabled=True) as txn:
+        txn.enqueue_qdrant_delete("col", ["live-id-1"], memory_id="mlive1")
+
+    assert m._gauges[m.OUTBOX_PENDING] == 1.0
+    assert m._gauges[m.OUTBOX_LAG_SECONDS] >= 0.0
+
+    # 2. A row currently 'processing' is ALSO counted in archivist_outbox_pending.
+    async with outbox_pool.write() as c:
+        await c.execute("UPDATE outbox SET status='processing' WHERE status='pending'")
+    await m.refresh_outbox_gauges_async()
+    assert m._gauges[m.OUTBOX_PENDING] == 1.0
+
+    # Reset back to pending and drain -> gauge snaps immediately to 0.0.
+    async with outbox_pool.write() as c:
+        await c.execute("UPDATE outbox SET status='pending' WHERE status='processing'")
+
+    mock_backend = MagicMock()
+    mock_backend.delete = AsyncMock(return_value=None)
+    processor = OutboxProcessor(mock_backend)
+    assert await processor.drain() == 1
+    assert m._gauges[m.OUTBOX_PENDING] == 0.0
+    assert m._gauges[m.OUTBOX_LAG_SECONDS] == 0.0
+
+
+async def test_outbox_drain_loop_wakes_immediately_on_enqueue(outbox_pool, monkeypatch):
+    """MemoryTransaction commit wakes OutboxProcessor.drain_loop without waiting OUTBOX_DRAIN_INTERVAL."""
+    import asyncio
+    import time
+
+    import archivist.core.config as _cfg
+    from archivist.storage.outbox import OutboxProcessor, set_processor
+    from archivist.storage.transaction import MemoryTransaction
+
+    monkeypatch.setattr(_cfg, "OUTBOX_DRAIN_INTERVAL", 30)
+    monkeypatch.setattr(_cfg, "OUTBOX_BATCH_SIZE", 50)
+    monkeypatch.setattr(_cfg, "OUTBOX_MAX_RETRIES", 5)
+    monkeypatch.setattr(_cfg, "OUTBOX_ORPHAN_SWEEP_EVERY_N", 1000)
+
+    applied_event = asyncio.Event()
+
+    async def _fake_delete(_col, _ids):
+        applied_event.set()
+
+    mock_backend = MagicMock()
+    mock_backend.delete = AsyncMock(side_effect=_fake_delete)
+    processor = OutboxProcessor(mock_backend)
+    set_processor(processor)
+
+    loop_task = asyncio.create_task(processor.drain_loop())
+    try:
+        # Let drain_loop settle into its wait().
+        await asyncio.sleep(0.05)
+
+        t0 = time.monotonic()
+        async with MemoryTransaction(enabled=True) as txn:
+            txn.enqueue_qdrant_delete("col", ["wake-1"], memory_id="mwake1")
+
+        # Must wake and apply far faster than the 30s OUTBOX_DRAIN_INTERVAL.
+        await asyncio.wait_for(applied_event.wait(), timeout=2.0)
+        assert (time.monotonic() - t0) < 2.0
+    finally:
+        loop_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await loop_task
+        set_processor(None)  # type: ignore[arg-type]
+
+
+async def test_soft_delete_cancels_pending_outbox_upsert_and_handles_qdrant_404(
+    outbox_pool, monkeypatch
+):
+    """Rapid store -> soft_delete cancels pending outbox upsert and handles Qdrant 404 cleanly."""
+    from unittest.mock import patch
+
+    from qdrant_client.http.exceptions import UnexpectedResponse
+    from qdrant_client.models import PointStruct
+
+    import archivist.core.config as _cfg
+    import archivist.core.metrics as m
+    from archivist.lifecycle.memory_lifecycle import soft_delete_memory
+    from archivist.storage.outbox import OutboxProcessor
+    from archivist.storage.transaction import MemoryTransaction
+
+    monkeypatch.setattr(_cfg, "OUTBOX_ENABLED", True)
+    monkeypatch.setattr(_cfg, "METRICS_ENABLED", True)
+    monkeypatch.setattr(_cfg, "OUTBOX_BATCH_SIZE", 50)
+    monkeypatch.setattr(_cfg, "OUTBOX_MAX_RETRIES", 5)
+    monkeypatch.setattr(_cfg, "OUTBOX_ORPHAN_SWEEP_EVERY_N", 1000)
+
+    mid = "11111111-1111-1111-1111-111111111111"
+    async with MemoryTransaction(enabled=True) as txn:
+        txn.enqueue_qdrant_upsert(
+            "test-coll",
+            [PointStruct(id=mid, vector=[0.1, 0.2], payload={"text": "hello", "namespace": "ns"})],
+            memory_id=mid,
+        )
+
+    assert m._gauges[m.OUTBOX_PENDING] == 1.0
+
+    # Qdrant returns 404 because the outbox worker has not flushed the point yet.
+    not_found = UnexpectedResponse(
+        status_code=404,
+        reason_phrase="Not Found",
+        content=b'{"status":{"error":"Not found"}}',
+        headers={},
+    )
+    mock_client = MagicMock()
+
+    def _set_payload_side_effect(*, collection_name, payload, points):
+        if points == [mid]:
+            raise not_found
+        return None
+
+    mock_client.set_payload.side_effect = _set_payload_side_effect
+
+    with (
+        patch("archivist.lifecycle.memory_lifecycle.qdrant_client", return_value=mock_client),
+        patch("archivist.lifecycle.memory_lifecycle.collection_for", return_value="test-coll"),
+        patch("archivist.lifecycle.memory_lifecycle.curator_queue") as mock_cq,
+        patch("archivist.lifecycle.memory_lifecycle.log_memory_event", new_callable=AsyncMock),
+        patch(
+            "archivist.lifecycle.memory_lifecycle.set_fts_excluded_batch", new_callable=AsyncMock
+        ),
+    ):
+        mock_cq.enqueue = AsyncMock(return_value="op-cancel")
+        res = await soft_delete_memory(mid, "ns")
+
+    assert res["status"] == "soft_delete_initiated"
+    assert m._gauges[m.OUTBOX_PENDING] == 0.0
+
+    # Outbox worker must NOT resurrect the cancelled memory when it drains later.
+    mock_backend = MagicMock()
+    mock_backend.upsert = AsyncMock(return_value=None)
+    processor = OutboxProcessor(mock_backend)
+    assert await processor.drain() == 0
+    mock_backend.upsert.assert_not_called()
+
+
+async def test_soft_delete_enqueues_tombstone_when_upsert_is_processing(outbox_pool, monkeypatch):
+    """If an upsert is mid-flight ('processing'), soft_delete tolerates 404 and enqueues deleted=True."""
+    from unittest.mock import patch
+
+    from qdrant_client.http.exceptions import UnexpectedResponse
+    from qdrant_client.models import PointStruct
+
+    import archivist.core.config as _cfg
+    from archivist.lifecycle.memory_lifecycle import soft_delete_memory
+    from archivist.storage.transaction import MemoryTransaction
+
+    monkeypatch.setattr(_cfg, "OUTBOX_ENABLED", True)
+
+    mid = "22222222-2222-2222-2222-222222222222"
+    async with MemoryTransaction(enabled=True) as txn:
+        txn.enqueue_qdrant_upsert(
+            "test-coll",
+            [PointStruct(id=mid, vector=[0.1, 0.2], payload={"text": "in-flight"})],
+            memory_id=mid,
+        )
+
+    # Simulate OutboxProcessor having claimed the row ('processing').
+    async with outbox_pool.write() as c:
+        await c.execute("UPDATE outbox SET status='processing' WHERE status='pending'")
+
+    not_found = UnexpectedResponse(
+        status_code=404,
+        reason_phrase="Not Found",
+        content=b'{"status":{"error":"Not found"}}',
+        headers={},
+    )
+    mock_client = MagicMock()
+    mock_client.set_payload.side_effect = lambda **kw: (
+        (_ for _ in ()).throw(not_found) if kw.get("points") == [mid] else None
+    )
+
+    with (
+        patch("archivist.lifecycle.memory_lifecycle.qdrant_client", return_value=mock_client),
+        patch("archivist.lifecycle.memory_lifecycle.collection_for", return_value="test-coll"),
+        patch("archivist.lifecycle.memory_lifecycle.curator_queue") as mock_cq,
+        patch("archivist.lifecycle.memory_lifecycle.log_memory_event", new_callable=AsyncMock),
+        patch(
+            "archivist.lifecycle.memory_lifecycle.set_fts_excluded_batch", new_callable=AsyncMock
+        ),
+    ):
+        mock_cq.enqueue = AsyncMock(return_value="op-inflight")
+        res = await soft_delete_memory(mid, "ns")
+
+    assert res["status"] == "soft_delete_initiated"
+
+    # Verify a follow-up QDRANT_SET_PAYLOAD tombstone was enqueued.
+    async with outbox_pool.read() as c:
+        rows = await c.fetchall(
+            "SELECT event_type, payload FROM outbox WHERE status='pending' AND event_type='qdrant_set_payload'"
+        )
+    assert len(rows) == 1
+    payload = json.loads(rows[0]["payload"])
+    assert payload["ids"] == [mid]
+    assert payload["payload"] == {"deleted": True}

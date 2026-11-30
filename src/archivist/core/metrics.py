@@ -272,6 +272,62 @@ def collect_storage_gauges_tick() -> None:
         logger.debug("metrics pg pool size: %s", e)
 
 
+async def refresh_outbox_gauges_async() -> None:
+    """Refresh ``archivist_outbox_pending``, ``dead``, and ``lag_seconds`` immediately.
+
+    Called by ``MemoryTransaction.__aexit__`` on enqueue, ``OutboxProcessor.drain``
+    after each drain cycle, ``cancel_pending_outbox_upserts`` on soft-delete, and
+    the periodic ``run_storage_gauges_loop``.
+
+    Counts BOTH ``'pending'`` and ``'processing'`` rows as in-flight pending work so
+    callers scraping ``/metrics`` never observe a false ``0`` while a claimed batch
+    is still being upserted into Qdrant. Uses ``idx_outbox_status(status, created_at)``
+    directly without scanning ``'applied'`` history.
+    """
+    if not _metrics_enabled():
+        return
+
+    try:
+        from archivist.storage.sqlite_pool import pool
+
+        async with pool.read() as conn:
+            rows = await conn.fetchall(
+                """
+                SELECT status, COUNT(*) AS cnt, MIN(created_at) AS oldest_ts
+                FROM outbox
+                WHERE status IN ('pending', 'processing', 'dead')
+                GROUP BY status
+                """
+            )
+    except Exception as e:
+        logger.debug("metrics refresh_outbox_gauges_async: %s", e)
+        return
+
+    status_counts: dict[str, int] = {}
+    oldest_candidates: list[datetime] = []
+    for r in rows:
+        st = r["status"]
+        status_counts[st] = int(r["cnt"] or 0)
+        if st in ("pending", "processing") and r["oldest_ts"]:
+            try:
+                dt = datetime.fromisoformat(str(r["oldest_ts"]))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=UTC)
+                oldest_candidates.append(dt)
+            except ValueError:
+                pass
+
+    in_flight = status_counts.get("pending", 0) + status_counts.get("processing", 0)
+    gauge_set(OUTBOX_PENDING, float(in_flight))
+    gauge_set(OUTBOX_DEAD, float(status_counts.get("dead", 0)))
+
+    if oldest_candidates:
+        lag = (datetime.now(UTC) - min(oldest_candidates)).total_seconds()
+        gauge_set(OUTBOX_LAG_SECONDS, max(0.0, lag))
+    else:
+        gauge_set(OUTBOX_LAG_SECONDS, 0.0)
+
+
 async def _collect_db_gauges_async() -> None:
     """Collect outbox and memory-count gauges via the async pool.
 
@@ -281,37 +337,13 @@ async def _collect_db_gauges_async() -> None:
     if not _metrics_enabled():
         return
 
+    await refresh_outbox_gauges_async()
+
     try:
         from archivist.core.config import GRAPH_BACKEND
         from archivist.storage.sqlite_pool import pool
 
         async with pool.read() as conn:
-            # Outbox pending/dead counts and oldest-pending lag.
-            try:
-                rows = await conn.fetchall(
-                    "SELECT status, COUNT(*) as cnt FROM outbox GROUP BY status"
-                )
-                status_counts: dict[str, int] = {r["status"]: r["cnt"] for r in rows}
-                gauge_set(OUTBOX_PENDING, float(status_counts.get("pending", 0)))
-                gauge_set(OUTBOX_DEAD, float(status_counts.get("dead", 0)))
-
-                oldest_row = await conn.fetchone(
-                    "SELECT MIN(created_at) as ts FROM outbox WHERE status = 'pending'"
-                )
-                if oldest_row and oldest_row["ts"]:
-                    try:
-                        oldest_dt = datetime.fromisoformat(str(oldest_row["ts"]))
-                        if oldest_dt.tzinfo is None:
-                            oldest_dt = oldest_dt.replace(tzinfo=UTC)
-                        lag = (datetime.now(UTC) - oldest_dt).total_seconds()
-                        gauge_set(OUTBOX_LAG_SECONDS, max(0.0, lag))
-                    except ValueError:
-                        pass
-                else:
-                    gauge_set(OUTBOX_LAG_SECONDS, 0.0)
-            except Exception as e:
-                logger.debug("metrics outbox gauges (async): %s", e)
-
             # Per-namespace live memory count — Postgres path only
             # (SQLite path is handled synchronously in collect_storage_gauges_tick).
             if (GRAPH_BACKEND or "sqlite").lower() == "postgres":
