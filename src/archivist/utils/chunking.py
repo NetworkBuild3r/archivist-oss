@@ -98,6 +98,65 @@ def chunk_text(text: str, size: int = 800, overlap: int = 100) -> list[str]:
     return chunks if chunks else [text.strip()] if text.strip() else []
 
 
+def extract_store_passage_chunks(
+    text: str,
+    *,
+    threshold: int = 1400,
+    chunk_size: int = 1200,
+    overlap: int = 200,
+    max_chunks: int = 24,
+) -> list[str]:
+    """Split a long ``archivist_store`` memory into overlapping child passage chunks.
+
+    INIT-031/SPEC-001: embedding calls truncate at ``_MAX_EMBED_CHARS`` (2,400),
+    leaving facts buried deep inside multi-KB documents invisible to dense
+    vector search and diluted in BM25 length normalization.  For documents
+    exceeding *threshold* characters, this returns overlapping passage chunks
+    (each <= *chunk_size* target, preserving any leading markdown heading for
+    session/date provenance) ready for single-batch child embedding.
+
+    Short documents (``len(text) <= threshold``) return ``[]`` so they incur
+    zero extra embeddings.
+    """
+    cleaned = (text or "").strip()
+    if len(cleaned) <= threshold or chunk_size <= 0 or max_chunks <= 0:
+        return []
+
+    # Preserve leading markdown heading (e.g. session date/title) across child chunks.
+    lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    lead_heading = lines[0] if lines and _HEADING_RE.match(lines[0]) else ""
+
+    raw_chunks = chunk_text(cleaned, size=chunk_size, overlap=overlap)
+    # Guard against single oversized paragraphs (> chunk_size * 1.4) with no blank lines
+    # by splitting on character windows so every chunk stays well under _MAX_EMBED_CHARS.
+    bounded: list[str] = []
+    hard_limit = max(chunk_size, int(chunk_size * 1.4))
+    for ch in raw_chunks:
+        if len(ch) <= hard_limit:
+            bounded.append(ch)
+            continue
+        start = 0
+        step = max(200, chunk_size - min(overlap, chunk_size // 2))
+        while start < len(ch):
+            piece = ch[start : start + chunk_size].strip()
+            if piece:
+                bounded.append(piece)
+            if start + chunk_size >= len(ch):
+                break
+            start += step
+
+    if len(bounded) <= 1:
+        return []
+
+    out: list[str] = []
+    for ch in bounded[:max_chunks]:
+        if lead_heading and not ch.startswith(lead_heading):
+            out.append(f"{lead_heading}\n{ch}")
+        else:
+            out.append(ch)
+    return out
+
+
 _HEADING_RE = re.compile(r"^(#{1,6}\s.+)$", re.MULTILINE)
 _FENCE_RE = re.compile(r"^```", re.MULTILINE)
 _HR_RE = re.compile(r"^(?:---+|\*\*\*+|___+)\s*$", re.MULTILINE)

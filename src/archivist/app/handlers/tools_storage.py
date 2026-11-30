@@ -45,7 +45,7 @@ from archivist.storage.graph import (
 )
 from archivist.storage.qdrant import qdrant_client
 from archivist.storage.transaction import MemoryTransaction
-from archivist.utils.chunking import _extract_needle_micro_chunks
+from archivist.utils.chunking import _extract_needle_micro_chunks, extract_store_passage_chunks
 from archivist.utils.text_utils import compute_memory_checksum
 from archivist.write.conflict_detection import (
     _query_similar,
@@ -1099,24 +1099,44 @@ async def _handle_store_inner(
 
     _coll = ensure_collection(namespace)
 
+    from archivist.core.config import (
+        BM25_ENABLED,
+        MAX_MICRO_CHUNKS_PER_MEMORY,
+        MAX_PASSAGE_CHUNKS_PER_MEMORY,
+        PASSAGE_CHUNK_OVERLAP,
+        PASSAGE_CHUNK_SIZE,
+        PASSAGE_CHUNK_THRESHOLD,
+    )
+
+    # Generate child chunks for Qdrant + FTS5 recall:
+    # - Long memories (> PASSAGE_CHUNK_THRESHOLD): overlapping passage chunks so
+    #   content past _MAX_EMBED_CHARS (2,400) is fully embedded & BM25-indexed
+    #   (INIT-031/SPEC-001).
+    # - Short memories: high-specificity needle micro-chunks (IPs, crons, UUIDs).
+    _passage_chunks = extract_store_passage_chunks(
+        text,
+        threshold=PASSAGE_CHUNK_THRESHOLD,
+        chunk_size=PASSAGE_CHUNK_SIZE,
+        overlap=PASSAGE_CHUNK_OVERLAP,
+        max_chunks=MAX_PASSAGE_CHUNKS_PER_MEMORY,
+    )
+    if _passage_chunks:
+        payload["is_parent"] = True
+        _micro_chunks = _passage_chunks
+        _child_chunk_type = "passage"
+    else:
+        _micro_chunks = _extract_needle_micro_chunks(text)[:MAX_MICRO_CHUNKS_PER_MEMORY]
+        _child_chunk_type = "needle"
+
     if _primary_embed_deferred:
         # Dict form with empty vector — drain fills before PointStruct upsert.
         _primary_point: Any = {"id": pid, "vector": [], "payload": payload}
     else:
         _primary_point = PointStruct(id=pid, vector=vec, payload=payload)
 
-    from archivist.core.config import BM25_ENABLED
-
-    # Generate micro-chunks for high-specificity tokens (IPs, crons, UUIDs, etc.)
-    # Embedding must happen before the transaction unless embed-defer is on
-    # (INIT-005/SPEC-005 — micro embeds also block ack when sync).
-    _micro_chunks = _extract_needle_micro_chunks(text)
     _micro_points: list[Any] = []
     _micro_embed_inputs_by_id: dict[str, str] = {}
     if _micro_chunks:
-        from archivist.core.config import MAX_MICRO_CHUNKS_PER_MEMORY
-
-        _micro_chunks = _micro_chunks[:MAX_MICRO_CHUNKS_PER_MEMORY]
         _micro_embed_inputs = _micro_chunks
         if CONTEXTUAL_AUGMENTATION_ENABLED:
             _micro_embed_inputs = [
@@ -1150,10 +1170,16 @@ async def _handle_store_inner(
                 "thought_type": thought_type,
                 "parent_id": pid,
                 "is_parent": False,
+                "chunk_type": _child_chunk_type,
                 "actor_id": actor_id,
                 "actor_type": actor_type,
                 "confidence": confidence,
                 "source_trace": source_trace.to_dict(),
+                "source": prov_source,
+                "subject": prov_subject,
+                "purpose": prov_purpose,
+                "sensitivity": prov_sensitivity,
+                "statement_kind": prov_statement_kind,
             }
             if retention in ("durable", "permanent"):
                 pass

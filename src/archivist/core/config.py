@@ -260,6 +260,14 @@ class ArchivistSettings(BaseSettings):
 
     # ── Micro-chunk limits (v1.10) ────────────────────────────────────────────
     max_micro_chunks_per_memory: int = Field(default=5, ge=1)
+    # ── Store passage chunking (INIT-031/SPEC-001) ────────────────────────────
+    # Long memories stored via archivist_store exceed _MAX_EMBED_CHARS (2400);
+    # split them into overlapping passage child chunks embedded in one batch so
+    # facts deep inside multi-KB memories are fully searchable in vector + BM25.
+    passage_chunk_threshold: int = Field(default=1400, ge=200)
+    passage_chunk_size: int = Field(default=1200, ge=200)
+    passage_chunk_overlap: int = Field(default=200, ge=0)
+    max_passage_chunks_per_memory: int = Field(default=24, ge=1)
 
     # ── HNSW tuning (v1.10) ──────────────────────────────────────────────────
     qdrant_hnsw_m: int = Field(default=32, ge=4)
@@ -939,6 +947,10 @@ RERANKER_MODEL = _settings.reranker_model
 RERANKER_TOP_K = _settings.reranker_top_k
 
 MAX_MICRO_CHUNKS_PER_MEMORY = _settings.max_micro_chunks_per_memory
+PASSAGE_CHUNK_THRESHOLD = _settings.passage_chunk_threshold
+PASSAGE_CHUNK_SIZE = _settings.passage_chunk_size
+PASSAGE_CHUNK_OVERLAP = _settings.passage_chunk_overlap
+MAX_PASSAGE_CHUNKS_PER_MEMORY = _settings.max_passage_chunks_per_memory
 
 QDRANT_HNSW_M = _settings.qdrant_hnsw_m
 QDRANT_HNSW_EF_CONSTRUCT = _settings.qdrant_hnsw_ef_construct

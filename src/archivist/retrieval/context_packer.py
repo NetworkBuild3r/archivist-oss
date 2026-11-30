@@ -201,28 +201,33 @@ def _pack_adaptive(
     """
     l0_cap = int(max_tokens * l0_budget_share)
     naive_total = _naive_l2_tokens(results)
+    l1_floor_k = max(min_full, 5)
 
-    # Pass 1: include L0 (or best available below L0) for all results.
+    # Pass 1: allocate L0 for the top l1_floor_k results first (deferring tail
+    # L0 allocation until Pass 3a so tail headlines cannot starve Rank #1 out of
+    # full L2 by a few dozen tokens; INIT-031/SPEC-003).
     slots: list[dict] = []
     budget = 0
-    for r in results:
-        text = _best_tier_text(r, "l0", query=query)
-        toks = count_tokens(text)
-        if budget + toks <= l0_cap or len(slots) < min_full:
-            slots.append({"result": r, "tier": "l0", "text": text, "tokens": toks})
-            budget += toks
-        else:
-            slots.append({"result": r, "tier": None, "text": "", "tokens": 0})
+    l0_used = 0
+    for idx, r in enumerate(results):
+        if idx < l1_floor_k:
+            text = _best_tier_text(r, "l0", query=query)
+            toks = count_tokens(text)
+            if budget + toks <= l0_cap or len(slots) < min_full:
+                slots.append({"result": r, "tier": "l0", "text": text, "tokens": toks})
+                budget += toks
+                l0_used += toks
+                continue
+        slots.append({"result": r, "tier": None, "text": "", "tokens": 0})
 
     remaining_cap = max_tokens - budget
 
-    # Pass 2: fair top-K L1 floor (INIT-030/SPEC-001).
-    # Give the top results a query-centered L1 floor before any single oversized
-    # L2 item can exhaust the budget, while keeping the floor lean enough (~1/3
-    # of budget across all top-K) that Pass 3 / Pass 3b can still expand rank #1
-    # to full L2 or a wide rank-weighted passage.
-    l1_floor_k = max(min_full, 5)
-    l1_floor_cap = max(160, min(500, max_tokens // (l1_floor_k * 3)))
+    # Pass 2: fair top-K L1 floor (INIT-030/SPEC-001, tuned in INIT-031/SPEC-003).
+    # Give the top results a query- and passage-anchored L1 floor before any
+    # single oversized L2 item can exhaust the budget, while keeping the floor
+    # compact (~1/4 of budget across all top-K, e.g. ~200 tok at 4,000 max_tokens)
+    # so Pass 3 can upgrade a ~2,800-token Rank #1 session to full L2 cleanly.
+    l1_floor_cap = max(160, min(400, max_tokens // (l1_floor_k * 4)))
     l1_upgraded = 0
     for slot in slots:
         if remaining_cap <= 0 or l1_upgraded >= l1_floor_k:
@@ -230,8 +235,11 @@ def _pack_adaptive(
         if slot["tier"] != "l0":
             continue
         raw_l2 = select_tier(slot["result"], "l2")
-        if query and raw_l2 and count_tokens(raw_l2) > l1_floor_cap:
-            l1_text = extract_l1_query_window(raw_l2, query, max_tokens=l1_floor_cap)
+        anchor_hint = str(slot["result"].get("matched_passage") or "")
+        if (query or anchor_hint) and raw_l2 and count_tokens(raw_l2) > l1_floor_cap:
+            l1_text = extract_l1_query_window(
+                raw_l2, query, max_tokens=l1_floor_cap, anchor_hint=anchor_hint
+            )
         else:
             l1_text = _best_tier_text(slot["result"], "l1", query=query)
         l1_toks = count_tokens(l1_text)
@@ -245,19 +253,46 @@ def _pack_adaptive(
             l1_upgraded += 1
 
     # Pass 3: upgrade top-min_full results to full L2 when remaining budget permits.
+    # Guard against rank inversion (INIT-031): if a higher-ranked slot (#1) is
+    # oversized and cannot fit full L2, do not let a slightly smaller lower-ranked
+    # slot (#2/#3) monopolize remaining_cap with a giant full L2 — leave the pool
+    # for Pass 3b's rank-weighted 3:2:1 expansion (still allowing compact <=2x floor
+    # memories at #2/#3 to take full L2).
     top_slots = [slot for slot in slots if slot["tier"] in ("l1", "l0")][:min_full]
+    skipped_oversized_top = False
     for slot in top_slots:
         if remaining_cap <= 0:
             break
         l2_text = _best_tier_text(slot["result"], "l2", query=query)
         l2_toks = count_tokens(l2_text)
         delta = l2_toks - slot["tokens"]
+        if skipped_oversized_top and l2_toks > l1_floor_cap * 2:
+            continue
         if delta <= remaining_cap:
             slot["tier"] = "l2"
             slot["text"] = l2_text
             slot["tokens"] = l2_toks
             budget += delta
             remaining_cap -= delta
+        else:
+            skipped_oversized_top = True
+
+    # Pass 3a: allocate L0 coverage for tail results (#6+) while l0_cap and
+    # remaining_cap allow, after top-K L1 floor + top-min_full L2 upgrades.
+    for slot in slots:
+        if remaining_cap <= 0:
+            break
+        if slot["tier"] is not None:
+            continue
+        text = _best_tier_text(slot["result"], "l0", query=query)
+        toks = count_tokens(text)
+        if toks <= remaining_cap and l0_used + toks <= l0_cap:
+            slot["tier"] = "l0"
+            slot["text"] = text
+            slot["tokens"] = toks
+            budget += toks
+            remaining_cap -= toks
+            l0_used += toks
 
     # Pass 3b: proportional query-window expansion for oversized top-min_full slots.
     # If a top-min_full document is too large for full L2 (e.g. a 3,200-token session),
@@ -284,7 +319,10 @@ def _pack_adaptive(
             if share <= 0:
                 continue
             target_toks = slot["tokens"] + share
-            expanded_text = extract_l1_query_window(l2_text, query, max_tokens=target_toks)
+            anchor_hint = str(slot["result"].get("matched_passage") or "")
+            expanded_text = extract_l1_query_window(
+                l2_text, query, max_tokens=target_toks, anchor_hint=anchor_hint
+            )
             expanded_toks = count_tokens(expanded_text)
             delta = expanded_toks - slot["tokens"]
             if delta > 0 and delta <= remaining_cap:

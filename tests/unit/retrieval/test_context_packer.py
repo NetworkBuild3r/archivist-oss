@@ -398,15 +398,15 @@ class TestFairAdaptivePacking:
         from archivist.utils.tokenizer import count_tokens
 
         filler = "Background chatter about unrelated chores and weekend plans. "
-        # ~3,200 tokens per session so full L2 exceeds remaining_cap and triggers Pass 3b
+        # ~3,600 tokens per session so full L2 exceeds remaining_cap and triggers Pass 3b
         big_sessions = [
             _make_result(
                 score=0.95 - i * 0.05,
                 text=(
                     f"# Session {i + 1} — 2023/09/0{i + 1}\n\n"
-                    + (filler * 180)
+                    + (filler * 220)
                     + f"Important project milestone alpha_{i + 1} budget target.\n"
-                    + (filler * 180)
+                    + (filler * 220)
                 ),
             )
             for i in range(8)

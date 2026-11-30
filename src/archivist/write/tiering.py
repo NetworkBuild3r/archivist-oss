@@ -193,11 +193,29 @@ def _window_around_single_segment(segment: str, terms: set[str], max_tokens: int
     return " ".join(words[left : right + 1])
 
 
-def extract_l1_query_window(text: str, query: str, max_tokens: int = 300) -> str:
+def _strip_leading_heading(text: str) -> str:
+    """Drop a prepended markdown heading line from a passage snippet for anchor matching."""
+    lines = (text or "").strip().splitlines()
+    if len(lines) >= 2 and _HEADING_PREFIX_RE.match(lines[0].strip()):
+        return "\n".join(lines[1:]).strip()
+    return (text or "").strip()
+
+
+def extract_l1_query_window(
+    text: str,
+    query: str,
+    max_tokens: int = 300,
+    anchor_hint: str = "",
+) -> str:
     """Extract a deterministic BM25/term-centered L1 snippet around query terms.
 
-    When *query* is empty or has no term overlap with *text*, returns leading
-    sentences up to *max_tokens*. Performs zero network or LLM calls.
+    When *anchor_hint* (e.g. a semantically matched child passage snippet from
+    INIT-031/SPEC-002) is supplied, segments overlapping *anchor_hint* receive a
+    strong anchor boost so semantic-only vector hits still center on the
+    relevant passage even with zero lexical overlap against *query*.
+
+    When both *query* and *anchor_hint* have no overlap with *text*, returns
+    leading sentences up to *max_tokens*. Performs zero network or LLM calls.
     """
     cleaned = (text or "").strip()
     if not cleaned or max_tokens <= 0:
@@ -210,10 +228,14 @@ def extract_l1_query_window(text: str, query: str, max_tokens: int = 300) -> str
         return _truncate_to_tokens(cleaned, max_tokens)
 
     q_terms = _extract_query_terms(query)
-    if len(segments) == 1:
-        return _window_around_single_segment(segments[0], set(q_terms), max_tokens)
+    anchor_body = _strip_leading_heading(anchor_hint) if anchor_hint else ""
+    anchor_terms = set(_extract_query_terms(anchor_body)) if anchor_body else set()
+    anchor_lower = anchor_body.lower()
 
-    if not q_terms:
+    if len(segments) == 1:
+        return _window_around_single_segment(segments[0], set(q_terms) | anchor_terms, max_tokens)
+
+    if not q_terms and not anchor_terms:
         chosen: list[str] = []
         used = 0
         for seg in segments:
@@ -237,7 +259,7 @@ def extract_l1_query_window(text: str, query: str, max_tokens: int = 300) -> str
 
     query_lower = (query or "").strip().lower()
     scores: list[float] = []
-    for seg, toks in zip(segments, seg_tokens_list):
+    for idx, (seg, toks) in enumerate(zip(segments, seg_tokens_list)):
         if not toks:
             scores.append(0.0)
             continue
@@ -249,13 +271,23 @@ def extract_l1_query_window(text: str, query: str, max_tokens: int = 300) -> str
         for term, tf in tf_counts.items():
             idf = math.log(1.0 + (n_segs / (1.0 + df.get(term, 0))))
             score += idf * (tf / (tf + 1.2))
-        if len(query_lower) >= 4 and query_lower in seg.lower():
+        seg_lower = seg.lower()
+        if len(query_lower) >= 4 and query_lower in seg_lower:
             score += 2.0
+        # INIT-031/SPEC-003: semantic passage anchor boost (skip leading header line).
+        if anchor_lower and not (idx == 0 and _HEADING_PREFIX_RE.match(seg)):
+            if len(seg_lower) >= 15 and seg_lower in anchor_lower:
+                score += 3.5
+            elif anchor_terms:
+                seg_set = set(toks)
+                overlap = len(seg_set & anchor_terms)
+                if overlap >= 2:
+                    score += 2.0 * (overlap / max(len(seg_set), 1))
         scores.append(score)
 
     best_idx = max(range(n_segs), key=lambda i: scores[i])
     if scores[best_idx] <= 0.0:
-        # No query terms matched — return leading sentences.
+        # No query terms or anchor hint matched — return leading sentences.
         return extract_l1_query_window(cleaned, "", max_tokens=max_tokens)
 
     anchor_toks = count_tokens(segments[best_idx])
@@ -344,7 +376,7 @@ def extract_l1_query_window(text: str, query: str, max_tokens: int = 300) -> str
     # (score >= 0.5 * best) instead of filling the budget with zero-score
     # adjacent boilerplate.
     windows: list[tuple[int, int]]
-    if avail_tokens >= 200:
+    if avail_tokens >= 140:
         primary_budget = max(anchor_toks, int(avail_tokens * 0.60))
         state1 = _expand_window(best_idx, primary_budget)
         l1, r1, used1, _, _ = state1
@@ -431,5 +463,10 @@ def select_tier(hit: dict, tier: str = "l2", query: str = "") -> str:
     if tier == "l0":
         return hit.get("l0") or extract_l0_deterministic(full_text, max_tokens=L0_MAX_TOKENS)
     if tier == "l1":
-        return hit.get("l1") or extract_l1_query_window(full_text, query, max_tokens=L1_MAX_TOKENS)
+        return hit.get("l1") or extract_l1_query_window(
+            full_text,
+            query,
+            max_tokens=L1_MAX_TOKENS,
+            anchor_hint=str(hit.get("matched_passage") or ""),
+        )
     return full_text

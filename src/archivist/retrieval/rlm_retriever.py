@@ -609,6 +609,7 @@ async def search_vectors(
                 "team": p.get("team", ""),
                 "namespace": p.get("namespace", ""),
                 "chunk_index": p.get("chunk_index", 0),
+                "chunk_type": p.get("chunk_type", ""),
                 "parent_id": p.get("parent_id"),
                 "is_parent": p.get("is_parent", False),
                 "parent_text": p.get("parent_text", ""),
@@ -1690,6 +1691,18 @@ async def recursive_retrieve(
         coarse = []
 
     _stage_timings["vector_ms"] = round((time.monotonic() - _t_vec) * 1000, 1)
+
+    # Collapse child passage/micro-chunk hits back to canonical parent memories
+    # BEFORE vector+BM25 RRF fusion (INIT-031/SPEC-002) so vector child hits and
+    # BM25 parent/child hits fuse on the same parent ID and vector_results[:8]
+    # covers 8 distinct parents while preserving matched_passage for L1 anchoring.
+    from archivist.retrieval.memory_fusion import collapse_children_to_parents
+
+    if coarse:
+        coarse = await collapse_children_to_parents(coarse, namespace=namespace)
+    if bm25_hits:
+        bm25_hits = await collapse_children_to_parents(bm25_hits, namespace=namespace)
+
     n_coarse = len(coarse)
 
     n_bm25 = len(bm25_hits)
