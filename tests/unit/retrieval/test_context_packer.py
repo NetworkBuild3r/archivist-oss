@@ -237,10 +237,15 @@ class TestDeterministicTierExtraction:
             l1 = extract_l1_query_window(doc, query=f"Specific fact key_{i}")
             assert l0 and l1
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        # Target < 2ms on standard hardware; 25ms ceiling on uninstrumented runs,
-        # relaxed to 120ms when coverage branch-tracing is active under xdist.
-        under_cov = sys.gettrace() is not None or bool(os.environ.get("COVERAGE_FILE"))
-        ceiling_ms = 120.0 if under_cov else 25.0
+        # Target < 2ms/doc on standard hardware; 25ms ceiling on local sequential runs,
+        # relaxed to 120ms under CI / xdist parallel CPU contention or coverage tracing.
+        contended = (
+            sys.gettrace() is not None
+            or bool(os.environ.get("COVERAGE_FILE"))
+            or bool(os.environ.get("CI"))
+            or bool(os.environ.get("PYTEST_XDIST_WORKER"))
+        )
+        ceiling_ms = 120.0 if contended else 25.0
         assert elapsed_ms < ceiling_ms, f"Deterministic tiering too slow: {elapsed_ms:.2f}ms"
 
     def test_single_segment_small_budget_retains_anchor_token(self):
