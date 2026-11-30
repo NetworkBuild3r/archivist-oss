@@ -136,12 +136,15 @@ class TestSearchableLagInstrumentation:
         assert m.STORE_EMBED_MS != m.STORE_CONFLICT_MS
 
     def test_outbox_lag_gauge_set_in_async_collector(self):
-        """Hook is testable: async gauge collector writes OUTBOX_LAG_SECONDS."""
+        """Hook is testable: async gauge collector delegates to refresh_outbox_gauges_async."""
         import archivist.core.metrics as m
 
-        source = inspect.getsource(m._collect_db_gauges_async)
-        assert "OUTBOX_LAG_SECONDS" in source
-        assert "gauge_set" in source
+        collector_src = inspect.getsource(m._collect_db_gauges_async)
+        assert "refresh_outbox_gauges_async" in collector_src
+
+        refresher_src = inspect.getsource(m.refresh_outbox_gauges_async)
+        assert "OUTBOX_LAG_SECONDS" in refresher_src
+        assert "gauge_set" in refresher_src
 
 
 class TestRetrievalPipelineLog:
