@@ -412,3 +412,92 @@ class TestFtsSuppressWhere:
         clauses, _params = _build_fts_where("", "", "", "")
         assert "mc.is_suppressed = 0" in clauses
         assert "mc.is_excluded = 0" in clauses
+
+
+class TestSuppressChildChunkCascade:
+    """INIT-030/SPEC-003: suppress/unsuppress must cascade to child micro-chunks (SEC-001 safe)."""
+
+    async def test_suppress_and_unsuppress_cascade_to_child_chunks_in_same_namespace(
+        self, async_pool
+    ):
+        from archivist.lifecycle.correct import (
+            get_lifecycle_state,
+            suppress_memory,
+            unsuppress_memory,
+        )
+        from archivist.storage.graph import register_memory_points_batch
+
+        await _seed_chunk("parent-1", "ns-a", "parent text")
+        await _seed_chunk("child-1", "ns-a", "child micro chunk 1")
+        await _seed_chunk("child-2", "ns-a", "child micro chunk 2")
+        await _seed_chunk("other-ns-child", "ns-other", "unrelated tenant chunk")
+        await register_memory_points_batch(
+            [
+                {"memory_id": "parent-1", "qdrant_id": "parent-1", "point_type": "primary"},
+                {"memory_id": "parent-1", "qdrant_id": "child-1", "point_type": "micro_chunk"},
+                {"memory_id": "parent-1", "qdrant_id": "child-2", "point_type": "micro_chunk"},
+                {
+                    "memory_id": "parent-1",
+                    "qdrant_id": "other-ns-child",
+                    "point_type": "micro_chunk",
+                },
+            ]
+        )
+
+        fake_client = _qdrant_client()
+        with (
+            patch("archivist.lifecycle.correct.qdrant_client", return_value=fake_client),
+            patch("archivist.lifecycle.correct.collection_for", return_value="col"),
+            patch("archivist.lifecycle.correct.log_memory_event", new_callable=AsyncMock),
+        ):
+            res = await suppress_memory("parent-1", "ns-a", reason="hide entire memory")
+
+        assert res["status"] == "suppressed"
+        assert res["rows_updated"] == 3  # parent + 2 same-namespace children (not ns-other)
+        assert (await get_lifecycle_state("parent-1", "ns-a"))["is_suppressed"] == 1
+        assert (await get_lifecycle_state("child-1", "ns-a"))["is_suppressed"] == 1
+        assert (await get_lifecycle_state("child-2", "ns-a"))["is_suppressed"] == 1
+        # SEC-001: other namespace untouched even if registered under same memory_id
+        assert (await get_lifecycle_state("other-ns-child", "ns-other"))["is_suppressed"] == 0
+
+        # Verify Qdrant primary call passed explicit parent + child point IDs
+        first_call = fake_client.set_payload.call_args_list[0]
+        points_arg = first_call.kwargs.get("points")
+        assert set(points_arg) >= {"parent-1", "child-1", "child-2"}
+
+        # Unsuppress must restore parent + same-namespace children
+        with (
+            patch("archivist.lifecycle.correct.qdrant_client", return_value=fake_client),
+            patch("archivist.lifecycle.correct.collection_for", return_value="col"),
+            patch("archivist.lifecycle.correct.log_memory_event", new_callable=AsyncMock),
+        ):
+            unres = await unsuppress_memory("parent-1", "ns-a", reason="restore")
+
+        assert unres["rows_updated"] == 3
+        assert (await get_lifecycle_state("parent-1", "ns-a"))["is_suppressed"] == 0
+        assert (await get_lifecycle_state("child-1", "ns-a"))["is_suppressed"] == 0
+        assert (await get_lifecycle_state("child-2", "ns-a"))["is_suppressed"] == 0
+
+    async def test_wrong_namespace_suppress_does_not_touch_child_chunks(self, async_pool):
+        """SEC-001: wrong-namespace suppress fails closed before resolving or mutating children."""
+        from archivist.lifecycle.correct import get_lifecycle_state, suppress_memory
+        from archivist.storage.graph import register_memory_points_batch
+
+        await _seed_chunk("parent-sec", "ns-a", "parent text")
+        await _seed_chunk("child-sec", "ns-a", "child text")
+        await register_memory_points_batch(
+            [
+                {"memory_id": "parent-sec", "qdrant_id": "parent-sec", "point_type": "primary"},
+                {"memory_id": "parent-sec", "qdrant_id": "child-sec", "point_type": "micro_chunk"},
+            ]
+        )
+        qdrant_spy = AsyncMock(return_value=[])
+        with (
+            patch("archivist.lifecycle.correct._best_effort_qdrant_payload", qdrant_spy),
+            patch("archivist.lifecycle.correct.log_memory_event", new_callable=AsyncMock),
+        ):
+            res = await suppress_memory("parent-sec", "ns-wrong")
+
+        assert res["rows_updated"] == 0
+        qdrant_spy.assert_not_awaited()
+        assert (await get_lifecycle_state("child-sec", "ns-a"))["is_suppressed"] == 0

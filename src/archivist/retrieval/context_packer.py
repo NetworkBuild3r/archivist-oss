@@ -23,7 +23,7 @@ import logging
 from dataclasses import dataclass, field
 
 from archivist.utils.tokenizer import count_tokens
-from archivist.write.tiering import select_tier
+from archivist.write.tiering import extract_l1_query_window, select_tier
 
 logger = logging.getLogger("archivist.context_packer")
 
@@ -191,7 +191,14 @@ def _pack_adaptive(
     min_full: int,
     query: str = "",
 ) -> PackedContext:
-    """3-pass adaptive packing: L0 → L1 upgrade → L2 upgrade for top-K."""
+    """4-pass adaptive packing: L0 coverage → top-K L1 floor → top-K L2 → tail L1.
+
+    INIT-030/SPEC-001: upgrading the top ``max(min_full, 5)`` results to
+    query-centered L1 *before* expanding any single result to full L2 prevents
+    one large multi-kilobyte parent session at rank #1 from consuming ~85% of
+    ``max_tokens`` and starving ranks #2–#5 down to one-sentence L0 headlines.
+    Short memories still expand to full L2 in Pass 3 whenever budget remains.
+    """
     l0_cap = int(max_tokens * l0_budget_share)
     naive_total = _naive_l2_tokens(results)
 
@@ -209,14 +216,39 @@ def _pack_adaptive(
 
     remaining_cap = max_tokens - budget
 
-    # Pass 2: upgrade top-min_full results to L2 FIRST so tail L1 upgrades
-    # cannot starve the SPEC-001 top-K full-context contract.
-    upgraded = 0
+    # Pass 2: fair top-K L1 floor (INIT-030/SPEC-001).
+    # Give the top results a query-centered L1 floor before any single oversized
+    # L2 item can exhaust the budget, while keeping the floor lean enough (~1/3
+    # of budget across all top-K) that Pass 3 / Pass 3b can still expand rank #1
+    # to full L2 or a wide rank-weighted passage.
+    l1_floor_k = max(min_full, 5)
+    l1_floor_cap = max(160, min(500, max_tokens // (l1_floor_k * 3)))
+    l1_upgraded = 0
     for slot in slots:
-        if upgraded >= min_full:
+        if remaining_cap <= 0 or l1_upgraded >= l1_floor_k:
             break
-        if slot["tier"] not in ("l1", "l0"):
+        if slot["tier"] != "l0":
             continue
+        raw_l2 = select_tier(slot["result"], "l2")
+        if query and raw_l2 and count_tokens(raw_l2) > l1_floor_cap:
+            l1_text = extract_l1_query_window(raw_l2, query, max_tokens=l1_floor_cap)
+        else:
+            l1_text = _best_tier_text(slot["result"], "l1", query=query)
+        l1_toks = count_tokens(l1_text)
+        delta = l1_toks - slot["tokens"]
+        if delta <= remaining_cap:
+            slot["tier"] = "l1"
+            slot["text"] = l1_text
+            slot["tokens"] = l1_toks
+            budget += delta
+            remaining_cap -= delta
+            l1_upgraded += 1
+
+    # Pass 3: upgrade top-min_full results to full L2 when remaining budget permits.
+    top_slots = [slot for slot in slots if slot["tier"] in ("l1", "l0")][:min_full]
+    for slot in top_slots:
+        if remaining_cap <= 0:
+            break
         l2_text = _best_tier_text(slot["result"], "l2", query=query)
         l2_toks = count_tokens(l2_text)
         delta = l2_toks - slot["tokens"]
@@ -226,9 +258,44 @@ def _pack_adaptive(
             slot["tokens"] = l2_toks
             budget += delta
             remaining_cap -= delta
-            upgraded += 1
 
-    # Pass 3: upgrade remaining L0 slots to L1 in score order while budget allows.
+    # Pass 3b: proportional query-window expansion for oversized top-min_full slots.
+    # If a top-min_full document is too large for full L2 (e.g. a 3,200-token session),
+    # spend remaining_cap widening its centered L1 window (rank-weighted 3:2:1) rather
+    # than abandoning rank #1 at a narrow 500-token snippet and spending leftover budget
+    # on lower-ranked tail distractors.
+    truncated_top = [slot for slot in top_slots if slot["tier"] == "l1"]
+    if truncated_top and remaining_cap > 0 and query:
+        n_trunc = len(truncated_top)
+        weights = [n_trunc - i for i in range(n_trunc)]
+        total_weight = sum(weights)
+        pool = remaining_cap
+        for idx, (slot, w) in enumerate(zip(truncated_top, weights)):
+            if remaining_cap <= 0:
+                break
+            l2_text = select_tier(slot["result"], "l2")
+            if not l2_text:
+                continue
+            share = (
+                remaining_cap
+                if idx == n_trunc - 1
+                else min(remaining_cap, int(pool * (w / total_weight)))
+            )
+            if share <= 0:
+                continue
+            target_toks = slot["tokens"] + share
+            expanded_text = extract_l1_query_window(l2_text, query, max_tokens=target_toks)
+            expanded_toks = count_tokens(expanded_text)
+            delta = expanded_toks - slot["tokens"]
+            if delta > 0 and delta <= remaining_cap:
+                slot["text"] = expanded_text
+                slot["tokens"] = expanded_toks
+                if expanded_text == l2_text.strip():
+                    slot["tier"] = "l2"
+                budget += delta
+                remaining_cap -= delta
+
+    # Pass 4: upgrade remaining tail L0 slots to L1 in score order while budget allows.
     for slot in slots:
         if remaining_cap <= 0:
             break

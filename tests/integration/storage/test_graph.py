@@ -114,6 +114,76 @@ class TestSearchEntities:
         results = await search_entities("")
         assert isinstance(results, list)
 
+    async def test_extract_entity_mentions_uses_single_bulk_query_and_preserves_rules(
+        self, async_pool
+    ):
+        """INIT-030/SPEC-002: multi-word query executes 1 entity query, not O(N) round-trips."""
+        from contextlib import asynccontextmanager
+
+        from archivist.storage.graph import add_entity_alias, upsert_entity
+        from archivist.storage.graph_retrieval import extract_entity_mentions
+        from archivist.storage.sqlite_pool import pool
+
+        eid_argo = await upsert_entity("Argo CD", "tool", namespace="ns-bulk")
+        await upsert_entity("Wells Fargo", "org", namespace="ns-bulk")
+        await upsert_entity("Wells Fargo", "org", namespace="ns-other")
+        await add_entity_alias(eid_argo, "gitops-deployer")
+
+        exec_count = 0
+        orig_read = pool.read
+
+        class _CountingConnProxy:
+            def __init__(self, inner):
+                self._inner = inner
+
+            async def execute(self, sql, *args, **kwargs):
+                nonlocal exec_count
+                if "FROM entities" in sql:
+                    exec_count += 1
+                return await self._inner.execute(sql, *args, **kwargs)
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        @asynccontextmanager
+        async def _counting_read():
+            async with orig_read() as conn:
+                yield _CountingConnProxy(conn)
+
+        query = (
+            "Please remind me how Argo CD and Wells Fargo interact with our "
+            "deployment pipeline and mortgage workflow today"
+        )
+        orig_attr = pool.read
+        pool.read = _counting_read
+        try:
+            entities = await extract_entity_mentions(query, namespace="ns-bulk")
+        finally:
+            pool.read = orig_attr
+
+        names = [e["name"] for e in entities]
+        assert "Argo CD" in names
+        assert "Wells Fargo" in names
+        assert all(e["namespace"] == "ns-bulk" for e in entities)
+        # 18-word query (~45 N-grams) must execute in at most 2 bulk queries (1 per 40 phrases),
+        # never 40+ sequential round-trips.
+        assert exec_count <= 2, f"Expected bulk entity lookup (<=2 queries), got {exec_count}"
+
+        # Short/medium 10-word query must execute in strictly 1 DB query
+        exec_count = 0
+        pool.read = _counting_read
+        try:
+            entities2 = await extract_entity_mentions(
+                "Check gitops-deployer status for Wells Fargo cluster", namespace="ns-bulk"
+            )
+        finally:
+            pool.read = orig_attr
+
+        assert exec_count == 1, f"Expected strictly 1 SQL query, got {exec_count}"
+        names2 = [e["name"] for e in entities2]
+        assert "Argo CD" in names2
+        assert "Wells Fargo" in names2
+
 
 class TestCuratorState:
     async def test_set_and_get(self, async_pool):

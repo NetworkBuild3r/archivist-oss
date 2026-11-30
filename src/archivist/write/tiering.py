@@ -262,6 +262,16 @@ def extract_l1_query_window(text: str, query: str, max_tokens: int = 300) -> str
     if anchor_toks > max_tokens:
         return _window_around_single_segment(segments[best_idx], q_unique, max_tokens)
 
+    # INIT-030/SPEC-001: preserve a leading markdown heading (e.g. session date/title)
+    # when the query-centered window starts mid-document so temporal ordering is kept.
+    lead_heading = ""
+    heading_reserve = 0
+    if best_idx > 0 and _HEADING_PREFIX_RE.match(segments[0]):
+        h_toks = count_tokens(segments[0])
+        if h_toks + 1 <= max_tokens // 4 and anchor_toks + h_toks + 1 <= max_tokens:
+            lead_heading = segments[0]
+            heading_reserve = h_toks + 1
+
     # Expand a contiguous window around the highest-scoring anchor sentence
     # in O(N) using cached per-segment token counts rather than re-tokenizing
     # the growing joined prefix on every step.
@@ -274,37 +284,109 @@ def extract_l1_query_window(text: str, query: str, max_tokens: int = 300) -> str
             seg_tok_cache[idx] = cached
         return cached
 
-    left = best_idx
-    right = best_idx
-    used_tokens = anchor_toks
-    while True:
-        expanded = False
-        can_right = right + 1 < n_segs
-        can_left = left - 1 >= 0
-        # Prefer expanding toward the higher-scoring neighbor.
-        neighbors: list[tuple[float, str]] = []
-        if can_right:
-            neighbors.append((scores[right + 1], "right"))
-        if can_left:
-            neighbors.append((scores[left - 1], "left"))
-        neighbors.sort(key=lambda item: item[0], reverse=True)
+    def _expand_window(
+        anchor: int,
+        budget: int,
+        min_idx: int = 0,
+        max_idx: int = n_segs - 1,
+        start_state: tuple[int, int, int, int, int] | None = None,
+    ) -> tuple[int, int, int, int, int]:
+        """Expand a balanced left/right window around *anchor* within *budget* tokens."""
+        if start_state is not None:
+            left, right, used, left_tokens, right_tokens = start_state
+        else:
+            a_toks = _seg_tokens(anchor)
+            if a_toks > budget:
+                return anchor, anchor, a_toks, 0, 0
+            left = anchor
+            right = anchor
+            left_tokens = 0
+            right_tokens = 0
+            used = a_toks
+        while True:
+            expanded = False
+            can_right = right + 1 <= max_idx
+            can_left = left - 1 >= min_idx
+            # Prefer the higher-scoring neighbor; on ties (e.g. both 0.0), expand
+            # whichever side has fewer tokens so the window stays genuinely centered
+            # around the query anchor rather than skewing 100% right.
+            neighbors: list[tuple[float, int, str]] = []
+            if can_right:
+                neighbors.append((scores[right + 1], -right_tokens, "right"))
+            if can_left:
+                neighbors.append((scores[left - 1], -left_tokens, "left"))
+            neighbors.sort(key=lambda item: (item[0], item[1]), reverse=True)
 
-        for _, direction in neighbors:
-            next_idx = right + 1 if direction == "right" else left - 1
-            # +1 token headroom for the joining space between segments.
-            added = _seg_tokens(next_idx) + 1
-            if used_tokens + added <= max_tokens:
-                if direction == "right":
-                    right = next_idx
-                else:
-                    left = next_idx
-                used_tokens += added
-                expanded = True
+            for _, _, direction in neighbors:
+                next_idx = right + 1 if direction == "right" else left - 1
+                # +1 token headroom for the joining space between segments.
+                added = _seg_tokens(next_idx) + 1
+                if used + added <= budget:
+                    if direction == "right":
+                        right = next_idx
+                        right_tokens += added
+                    else:
+                        left = next_idx
+                        left_tokens += added
+                    used += added
+                    expanded = True
+                    break
+            if not expanded:
                 break
-        if not expanded:
-            break
+        return left, right, used, left_tokens, right_tokens
 
-    return _truncate_to_tokens(" ".join(segments[left : right + 1]), max_tokens)
+    avail_tokens = max_tokens - heading_reserve
+
+    # Multi-anchor passage extraction (INIT-030/SPEC-001): in long documents
+    # where query terms appear in two distant regions (e.g., an early user
+    # statement and a later assistant recap), allocate ~60% of the window to
+    # the primary anchor and ~40% to a strong distant secondary anchor
+    # (score >= 0.5 * best) instead of filling the budget with zero-score
+    # adjacent boilerplate.
+    windows: list[tuple[int, int]]
+    if avail_tokens >= 200:
+        primary_budget = max(anchor_toks, int(avail_tokens * 0.60))
+        state1 = _expand_window(best_idx, primary_budget)
+        l1, r1, used1, _, _ = state1
+        threshold = scores[best_idx] * 0.5
+        best_second = -1
+        best_second_score = 0.0
+        for idx, sc in enumerate(scores):
+            if l1 <= idx <= r1:
+                continue
+            if sc >= threshold and sc > best_second_score:
+                best_second = idx
+                best_second_score = sc
+        rem_for_second = avail_tokens - used1 - 2  # reserve 2 tokens for "\n...\n"
+        if best_second >= 0 and rem_for_second >= _seg_tokens(best_second):
+            if best_second < l1:
+                l2, r2, _, _, _ = _expand_window(
+                    best_second, rem_for_second, min_idx=0, max_idx=l1 - 1
+                )
+            else:
+                l2, r2, _, _, _ = _expand_window(
+                    best_second, rem_for_second, min_idx=r1 + 1, max_idx=n_segs - 1
+                )
+            windows = sorted([(l1, r1), (l2, r2)], key=lambda span: span[0])
+        else:
+            l_full, r_full, _, _, _ = _expand_window(best_idx, avail_tokens, start_state=state1)
+            windows = [(l_full, r_full)]
+    else:
+        l_full, r_full, _, _, _ = _expand_window(best_idx, avail_tokens)
+        windows = [(l_full, r_full)]
+
+    # Merge contiguous/adjacent spans cleanly; join distant spans with "\n...\n".
+    merged: list[tuple[int, int]] = []
+    for span in windows:
+        if merged and span[0] <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], span[1]))
+        else:
+            merged.append(span)
+
+    body = "\n...\n".join(" ".join(segments[lo : hi + 1]) for lo, hi in merged)
+    if lead_heading and merged[0][0] > 0:
+        return _truncate_to_tokens(f"{lead_heading}\n{body}", max_tokens)
+    return _truncate_to_tokens(body, max_tokens)
 
 
 async def generate_tiers(text: str) -> dict:

@@ -1633,12 +1633,30 @@ async def recursive_retrieve(
             limit=vector_limit,
         )
 
-    all_tasks = vec_tasks + [_bm25_async(), _literal_async()]
-    all_results = await asyncio.gather(*all_tasks)
+    async def _graph_async() -> tuple[list[dict], list[dict], float]:
+        """Run knowledge-graph entity + context lookup concurrently with vector/BM25 (INIT-030/SPEC-002)."""
+        _t_g = time.monotonic()
+        if not GRAPH_RETRIEVAL_ENABLED:
+            return [], [], 0.0
+        entities = await extract_entity_mentions(query, namespace=namespace)
+        graph_items: list[dict] = []
+        if entities:
+            graph_items = await graph_context_for_entities(
+                [e["id"] for e in entities],
+                depth=MULTI_HOP_DEPTH,
+                namespace=namespace,
+            )
+        return entities, graph_items, round((time.monotonic() - _t_g) * 1000, 1)
 
-    vec_results = list(all_results[: len(vec_tasks)])
-    bm25_hits = all_results[len(vec_tasks)]
-    literal_hits = all_results[len(vec_tasks) + 1]
+    vec_results_tuple, bm25_hits, literal_hits, graph_bundle = await asyncio.gather(
+        asyncio.gather(*vec_tasks),
+        _bm25_async(),
+        _literal_async(),
+        _graph_async(),
+    )
+
+    vec_results: list[list[dict]] = list(vec_results_tuple)
+    detected_entities, _graph_items, _graph_elapsed_ms = graph_bundle
 
     # If topic-filtered primary returned too few, retry without topic filter
     if detected_topic and len(vec_results[0]) < ADAPTIVE_VECTOR_MIN_RESULTS and _cached_query_vec:
@@ -1687,23 +1705,12 @@ async def recursive_retrieve(
         [r.get("file_path", "?") for r in coarse[:3]],
     )
 
-    # Stage 1a: Graph augmentation (v0.5)
-    detected_entities: list[dict] = []
-    _t_graph = time.monotonic()
-    if GRAPH_RETRIEVAL_ENABLED:
-        entities = await extract_entity_mentions(query, namespace=namespace)
-        detected_entities = entities
-        n_graph_entities = len(entities)
-        if entities:
-            graph_items = await graph_context_for_entities(
-                [e["id"] for e in entities],
-                depth=MULTI_HOP_DEPTH,
-                namespace=namespace,
-            )
-            n_graph_items = len(graph_items)
-            if graph_items and not RERANKER_ENABLED:
-                coarse = merge_graph_context_into_results(coarse, graph_items)
-    _stage_timings["graph_ms"] = round((time.monotonic() - _t_graph) * 1000, 1)
+    # Stage 1a: Merge concurrent graph augmentation results (v0.5 / INIT-030/SPEC-002)
+    n_graph_entities = len(detected_entities)
+    n_graph_items = len(_graph_items)
+    if _graph_items and not RERANKER_ENABLED:
+        coarse = merge_graph_context_into_results(coarse, _graph_items)
+    _stage_timings["graph_ms"] = _graph_elapsed_ms
 
     # Late HyDE pass — strictly opt-in behind HYDE_READ_ENABLED (default False in v3)
     if (

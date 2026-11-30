@@ -305,6 +305,87 @@ async def search_entities(query: str, limit: int = 10, namespace: str = "") -> l
         return [dict(r) for r in await cur.fetchall()]
 
 
+_BULK_ENTITY_PHRASE_BATCH = 40
+
+
+async def search_entities_bulk(
+    phrases: list[str] | tuple[str, ...],
+    *,
+    limit_per_phrase: int = 3,
+    namespace: str = "",
+) -> dict[str, list[dict]]:
+    """Bulk-search entities for multiple candidate phrases in minimal DB round-trips.
+
+    INIT-030/SPEC-002: replaces O(N) sequential ``search_entities()`` calls in
+    ``extract_entity_mentions()`` with a single parameterized SQL query (batched
+    at 40 phrases only for unusually long queries) that works identically on
+    both SQLite and PostgreSQL.
+    """
+    unique_phrases: list[str] = []
+    seen_p: set[str] = set()
+    for raw in phrases:
+        p = (raw or "").strip()
+        if len(p) < 2 or p in seen_p:
+            continue
+        seen_p.add(p)
+        unique_phrases.append(p)
+
+    if not unique_phrases:
+        return {}
+
+    from archivist.storage.sqlite_pool import pool
+
+    collate = "" if _is_postgres() else " COLLATE NOCASE"
+    matched: dict[str, list[dict]] = {p: [] for p in unique_phrases}
+
+    async with pool.read() as conn:
+        for start in range(0, len(unique_phrases), _BULK_ENTITY_PHRASE_BATCH):
+            batch = unique_phrases[start : start + _BULK_ENTITY_PHRASE_BATCH]
+            or_clauses: list[str] = []
+            params: list[Any] = []
+            phrase_specs: list[tuple[str, str, str]] = []
+            for p in batch:
+                norm_p = _normalize(p)
+                phrase_specs.append((p, p.lower(), norm_p))
+                if norm_p:
+                    or_clauses.append(f"(name LIKE ?{collate} OR aliases LIKE ?{collate})")
+                    params.extend([f"%{p}%", f"%{norm_p}%"])
+                else:
+                    or_clauses.append(f"name LIKE ?{collate}")
+                    params.append(f"%{p}%")
+
+            where_expr = " OR ".join(or_clauses)
+            row_limit = max(50, len(batch) * max(1, limit_per_phrase) * 3)
+            if namespace:
+                sql = (
+                    f"SELECT * FROM entities "
+                    f"WHERE ({where_expr}) AND namespace = ? "
+                    f"ORDER BY mention_count DESC LIMIT ?"
+                )
+                params.extend([namespace, row_limit])
+            else:
+                sql = (
+                    f"SELECT * FROM entities "
+                    f"WHERE ({where_expr}) "
+                    f"ORDER BY mention_count DESC LIMIT ?"
+                )
+                params.append(row_limit)
+
+            cur = await conn.execute(sql, tuple(params))
+            rows = [dict(r) for r in await cur.fetchall()]
+            for row in rows:
+                name_low = str(row.get("name") or "").lower()
+                aliases_low = str(row.get("aliases") or "").lower()
+                for orig_p, p_low, norm_p in phrase_specs:
+                    bucket = matched[orig_p]
+                    if len(bucket) >= limit_per_phrase:
+                        continue
+                    if p_low in name_low or (norm_p and norm_p in aliases_low):
+                        bucket.append(row)
+
+    return matched
+
+
 async def add_entity_alias(entity_id: int, alias: str):
     """Add an alias to an entity (idempotent)."""
     import json as _json

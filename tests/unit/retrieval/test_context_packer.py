@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import pytest
+
 from archivist.retrieval.context_packer import PackedContext, pack_context
+
+pytestmark = pytest.mark.unit
 
 
 def _make_result(score: float, l0: str = "", l1: str = "", text: str = "") -> dict:
@@ -214,6 +218,8 @@ class TestDeterministicTierExtraction:
         assert len(l1) < len(result["text"])
 
     def test_deterministic_extraction_performance_20_results_under_10ms(self):
+        import os
+        import sys
         import time
 
         from archivist.write.tiering import extract_l0_deterministic, extract_l1_query_window
@@ -231,8 +237,16 @@ class TestDeterministicTierExtraction:
             l1 = extract_l1_query_window(doc, query=f"Specific fact key_{i}")
             assert l0 and l1
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        # Target < 2ms on standard hardware; generous 25ms ceiling avoids CI flake
-        assert elapsed_ms < 25.0, f"Deterministic tiering too slow: {elapsed_ms:.2f}ms"
+        # Target < 2ms/doc on standard hardware; 25ms ceiling on local sequential runs,
+        # relaxed to 120ms under CI / xdist parallel CPU contention or coverage tracing.
+        contended = (
+            sys.gettrace() is not None
+            or bool(os.environ.get("COVERAGE_FILE"))
+            or bool(os.environ.get("CI"))
+            or bool(os.environ.get("PYTEST_XDIST_WORKER"))
+        )
+        ceiling_ms = 120.0 if contended else 25.0
+        assert elapsed_ms < ceiling_ms, f"Deterministic tiering too slow: {elapsed_ms:.2f}ms"
 
     def test_single_segment_small_budget_retains_anchor_token(self):
         """AUDIT-MIN-3: small max_tokens must not slice off the matching anchor token."""
@@ -279,3 +293,152 @@ class TestDeterministicTierExtraction:
         top3_tiers = [s["_packed_tier"] for s in pc.sources[:3]]
         assert top3_tiers.count("l2") >= 2, f"Expected top-3 L2 upgrades, got {top3_tiers}"
         assert pc.total_tokens <= 450
+
+
+class TestFairAdaptivePacking:
+    """INIT-030/SPEC-001: oversized rank-1 sessions must not starve ranks #2-#5 to L0."""
+
+    def test_large_rank1_session_does_not_starve_ranks_2_to_5_to_l0(self):
+        filler = "Unrelated background conversation about daily logistics and errands. "
+        sessions = [
+            (
+                0.99,
+                "# Session 1 — 2023/08/11\n\n"
+                + (filler * 160)
+                + "I got pre-approved for $350,000 from Wells Fargo.\n"
+                + (filler * 160),
+            ),
+            (
+                0.97,
+                "# Session 2 — 2023/11/30\n\n"
+                + (filler * 160)
+                + "Wells Fargo increased my mortgage pre-approval to $400,000 today.\n"
+                + (filler * 160),
+            ),
+            (
+                0.90,
+                "# Session 3 — 2023/05/30\n\n"
+                + (filler * 160)
+                + "The sunset painting from the flea market is worth triple what I paid.\n"
+                + (filler * 160),
+            ),
+            (
+                0.85,
+                "# Session 4 — 2023/06/03\n\n"
+                + (filler * 160)
+                + "Wells Fargo sent the closing disclosure packet.\n"
+                + (filler * 160),
+            ),
+            (
+                0.80,
+                "# Session 5 — 2023/07/01\n\n"
+                + (filler * 160)
+                + "Reviewed mortgage rates and escrow terms.\n"
+                + (filler * 160),
+            ),
+        ]
+        results = [_make_result(score=s, text=txt) for s, txt in sessions]
+        query = (
+            "What was the amount I was pre-approved for when I got my mortgage from Wells Fargo?"
+        )
+
+        pc = pack_context(results, max_tokens=4000, tier_policy="adaptive", query=query)
+
+        assert pc.total_tokens <= 4000
+        assert len(pc.sources) == 5
+        # Every top-5 session must be upgraded past L0 so ranks #2-#5 keep their evidence
+        for idx, src in enumerate(pc.sources):
+            assert src["_packed_tier"] in ("l1", "l2"), (
+                f"Rank #{idx + 1} starved to {src['_packed_tier']}"
+            )
+        combined = "\n".join(s["tier_text"] for s in pc.sources)
+        assert "$350,000" in combined
+        assert "$400,000" in combined
+
+    def test_extract_l1_query_window_preserves_markdown_heading_with_date(self):
+        from archivist.utils.tokenizer import count_tokens
+        from archivist.write.tiering import extract_l1_query_window
+
+        filler = "Generic conversation filler about weather and cooking recipes. "
+        text = (
+            "# Session 37 (answer_3a6f1e82_2) — 2023/11/30 (Thu) 00:36\n\n"
+            + (filler * 80)
+            + "Wells Fargo updated my mortgage pre-approval to $400,000.\n"
+            + (filler * 80)
+        )
+        out = extract_l1_query_window(
+            text, query="Wells Fargo mortgage pre-approval amount", max_tokens=150
+        )
+        assert "2023/11/30" in out
+        assert "$400,000" in out
+        assert count_tokens(out) <= 150
+
+    def test_extract_l1_query_window_captures_two_distant_high_scoring_regions(self):
+        from archivist.utils.tokenizer import count_tokens
+        from archivist.write.tiering import extract_l1_query_window
+
+        filler = "Unrelated background discussion about gardening and weather. "
+        text = (
+            "# Session 28 — 2023/05/25\n\n"
+            + (filler * 25)
+            + "I bought my new tennis racket from a sports store downtown.\n"
+            + (filler * 160)
+            + "I will focus on improving my game with my new tennis racket this summer.\n"
+            + (filler * 40)
+        )
+        out = extract_l1_query_window(
+            text, query="Where did I buy my new tennis racket from?", max_tokens=400
+        )
+        assert "2023/05/25" in out
+        assert "sports store downtown" in out
+        assert "this summer" in out
+        assert count_tokens(out) <= 400
+
+    def test_proportional_expansion_widens_top_ranks_before_tail_distractors(self):
+        from archivist.utils.tokenizer import count_tokens
+
+        filler = "Background chatter about unrelated chores and weekend plans. "
+        # ~3,200 tokens per session so full L2 exceeds remaining_cap and triggers Pass 3b
+        big_sessions = [
+            _make_result(
+                score=0.95 - i * 0.05,
+                text=(
+                    f"# Session {i + 1} — 2023/09/0{i + 1}\n\n"
+                    + (filler * 180)
+                    + f"Important project milestone alpha_{i + 1} budget target.\n"
+                    + (filler * 180)
+                ),
+            )
+            for i in range(8)
+        ]
+        pc = pack_context(
+            big_sessions,
+            max_tokens=4000,
+            tier_policy="adaptive",
+            query="project milestone budget target",
+        )
+        assert pc.total_tokens <= 4000
+        # Rank #1 should receive a widened Pass 3b window (> 650 tokens) rather than
+        # staying at the ~266-token Pass 2 floor while tail distractors (#6-#8) eat budget.
+        assert count_tokens(pc.sources[0]["tier_text"]) > 650
+        assert pc.sources[0]["_packed_tier"] == "l1"
+        # Ranks #1-#5 must still all be at least L1 (no starvation).
+        for idx in range(5):
+            assert pc.sources[idx]["_packed_tier"] in ("l1", "l2")
+
+    def test_extract_l1_query_window_single_anchor_expands_full_budget(self):
+        from archivist.utils.tokenizer import count_tokens
+        from archivist.write.tiering import extract_l1_query_window
+
+        filler = "Unrelated background discussion about gardening and weather. "
+        text = (
+            "# Session 12 — 2023/06/10\n\n"
+            + (filler * 40)
+            + "Unique rare needle XENON_SINGLE_ANCHOR_99 appears only once here.\n"
+            + (filler * 40)
+        )
+        out = extract_l1_query_window(text, query="XENON_SINGLE_ANCHOR_99", max_tokens=260)
+        assert "XENON_SINGLE_ANCHOR_99" in out
+        assert "2023/06/10" in out
+        assert "\n...\n" not in out
+        assert count_tokens(out) <= 260

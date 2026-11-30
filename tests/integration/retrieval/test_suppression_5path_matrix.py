@@ -393,3 +393,98 @@ async def test_path5_timeline_excludes_suppressed(seeded_5path_env, monkeypatch)
     combined = " ".join(e["text"] for e in entries)
     assert "primary operational runbook" in combined
     assert "retracted obsolete note" not in combined
+
+
+async def test_suppress_cascades_to_child_micro_chunks_in_fts_and_qdrant(
+    async_pool, monkeypatch
+) -> None:
+    """INIT-030/SPEC-003: suppressing a parent hides child micro-chunks from BOTH FTS and Qdrant."""
+    from archivist.lifecycle.correct import suppress_memory, unsuppress_memory
+    from archivist.retrieval.rlm_retriever import search_vectors
+    from archivist.storage.graph import (
+        register_memory_points_batch,
+        search_fts,
+        upsert_fts_chunk,
+    )
+
+    ns = "suppress_child_cascade_ns"
+    parent_id = "cascade-parent-001"
+    child_id = "cascade-child-002"
+    token = "nebula_child_cascade_token"
+
+    await upsert_fts_chunk(
+        qdrant_id=parent_id,
+        text=f"Parent {token} memory header",
+        file_path="explicit/agent",
+        chunk_index=0,
+        agent_id=_AGENT,
+        namespace=ns,
+    )
+    await upsert_fts_chunk(
+        qdrant_id=child_id,
+        text=f"Child {token} micro chunk detail",
+        file_path="explicit/agent",
+        chunk_index=1,
+        agent_id=_AGENT,
+        namespace=ns,
+    )
+    await register_memory_points_batch(
+        [
+            {"memory_id": parent_id, "qdrant_id": parent_id, "point_type": "primary"},
+            {"memory_id": parent_id, "qdrant_id": child_id, "point_type": "micro_chunk"},
+        ]
+    )
+
+    fake_qdrant = _FilterEvaluatingQdrantStub(
+        [
+            _FakePoint(
+                id=parent_id,
+                score=0.95,
+                payload={
+                    "text": f"Parent {token} memory header",
+                    "agent_id": _AGENT,
+                    "namespace": ns,
+                    "is_suppressed": False,
+                    "archived": False,
+                    "deleted": False,
+                },
+            ),
+            _FakePoint(
+                id=child_id,
+                score=0.91,
+                payload={
+                    "text": f"Child {token} micro chunk detail",
+                    "agent_id": _AGENT,
+                    "namespace": ns,
+                    "parent_id": parent_id,
+                    "is_suppressed": False,
+                    "archived": False,
+                    "deleted": False,
+                },
+            ),
+        ]
+    )
+
+    monkeypatch.setattr("archivist.lifecycle.correct.qdrant_client", lambda: fake_qdrant)
+    monkeypatch.setattr("archivist.lifecycle.correct.collection_for", lambda _ns: "test_col")
+    monkeypatch.setattr("archivist.retrieval.rlm_retriever.qdrant_client", lambda: fake_qdrant)
+    monkeypatch.setattr(
+        "archivist.storage.collection_router.collections_for_query", lambda _ns: ["test_col"]
+    )
+
+    await suppress_memory(parent_id, ns, agent_id=_AGENT, reason="cascade test")
+
+    # Both parent AND child micro-chunk must vanish from FTS5 and Qdrant vector search
+    fts_hits = await search_fts(token, namespace=ns)
+    assert fts_hits == []
+    vec_hits = await search_vectors(token, namespace=ns, _query_vec=[0.1, 0.2, 0.3])
+    assert vec_hits == []
+
+    # Unsuppress restores both parent and child across FTS5 and Qdrant
+    await unsuppress_memory(parent_id, ns, agent_id=_AGENT, reason="restore test")
+    fts_restored = {r["qdrant_id"] for r in await search_fts(token, namespace=ns)}
+    vec_restored = {
+        r["id"] for r in await search_vectors(token, namespace=ns, _query_vec=[0.1, 0.2, 0.3])
+    }
+    assert {parent_id, child_id} <= fts_restored
+    assert {parent_id, child_id} <= vec_restored

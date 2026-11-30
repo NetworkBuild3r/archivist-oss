@@ -23,7 +23,10 @@ from archivist.storage.graph import (
     get_entity_relationships,
     get_entity_relationships_bulk,
     search_entities,
+    search_entities_bulk,
 )
+
+_DEFAULT_SEARCH_ENTITIES = search_entities
 
 logger = logging.getLogger("archivist.graph_retrieval")
 
@@ -193,9 +196,7 @@ async def extract_entity_mentions(query: str, namespace: str = "") -> list[dict]
     generic entities are skipped to prevent graph injection dilution (v1.8).
     """
     tokens = query.lower().split()
-    results = []
-    seen: set[int] = set()
-
+    candidates: list[tuple[int, str]] = []
     for n in (3, 2, 1):
         for i in range(len(tokens) - n + 1):
             phrase = " ".join(tokens[i : i + n])
@@ -204,18 +205,39 @@ async def extract_entity_mentions(query: str, namespace: str = "") -> list[dict]
             # Skip single stopwords — they match too many entities
             if n == 1 and phrase in _STOPWORDS:
                 continue
-            found = await search_entities(phrase, limit=3, namespace=namespace)
-            for e in found:
-                if e["id"] in seen:
+            candidates.append((n, phrase))
+
+    if not candidates:
+        return []
+
+    # INIT-030/SPEC-002: single bulk DB lookup instead of O(N) sequential
+    # round-trips per N-gram. Honors monkeypatched ``search_entities`` in unit tests.
+    if search_entities is _DEFAULT_SEARCH_ENTITIES:
+        bulk_hits = await search_entities_bulk(
+            [phrase for _, phrase in candidates],
+            limit_per_phrase=3,
+            namespace=namespace,
+        )
+    else:
+        bulk_hits = {}
+        for _, phrase in candidates:
+            if phrase not in bulk_hits:
+                bulk_hits[phrase] = await search_entities(phrase, limit=3, namespace=namespace)
+
+    results = []
+    seen: set[int] = set()
+    for n, phrase in candidates:
+        for e in bulk_hits.get(phrase, ()):
+            if e["id"] in seen:
+                continue
+            # Specificity guard: skip generic, high-frequency entities
+            # matched by a short single-word phrase (e.g. "production",
+            # "backup"). Exact name matches bypass this check.
+            if n == 1 and e.get("mention_count", 0) > ENTITY_SPECIFICITY_MAX_MENTIONS:
+                if _normalize(e["name"]) != _normalize(phrase):
                     continue
-                # Specificity guard: skip generic, high-frequency entities
-                # matched by a short single-word phrase (e.g. "production",
-                # "backup"). Exact name matches bypass this check.
-                if n == 1 and e.get("mention_count", 0) > ENTITY_SPECIFICITY_MAX_MENTIONS:
-                    if _normalize(e["name"]) != _normalize(phrase):
-                        continue
-                seen.add(e["id"])
-                results.append(e)
+            seen.add(e["id"])
+            results.append(e)
 
     return results
 
