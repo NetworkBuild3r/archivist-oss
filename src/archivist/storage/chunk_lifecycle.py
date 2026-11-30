@@ -7,6 +7,7 @@ Does not hard-delete rows; suppress and supersede only flip durable flags.
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -37,6 +38,34 @@ async def set_chunk_suppressed(
             "UPDATE memory_chunks SET is_suppressed = ?, updated_at = ? "
             "WHERE qdrant_id = ? AND namespace = ?",
             (flag, now, memory_id, namespace),
+        )
+        return int(cur.rowcount or 0)
+
+
+async def set_chunks_suppressed_batch(
+    memory_ids: Sequence[str],
+    namespace: str,
+    *,
+    suppressed: bool = True,
+) -> int:
+    """Set ``is_suppressed`` on multiple ``memory_chunks`` rows in *namespace* (INIT-030/SPEC-003).
+
+    Namespace-scoped — rows in other namespaces are never touched (SEC-001).
+    """
+    unique_ids = list(dict.fromkeys(mid for mid in memory_ids if mid))
+    if not unique_ids or not namespace:
+        return 0
+
+    from archivist.storage.sqlite_pool import pool
+
+    flag = 1 if suppressed else 0
+    now = _now_iso()
+    placeholders = ",".join("?" for _ in unique_ids)
+    async with pool.write() as conn:
+        cur = await conn.execute(
+            f"UPDATE memory_chunks SET is_suppressed = ?, updated_at = ? "
+            f"WHERE qdrant_id IN ({placeholders}) AND namespace = ?",
+            (flag, now, *unique_ids, namespace),
         )
         return int(cur.rowcount or 0)
 

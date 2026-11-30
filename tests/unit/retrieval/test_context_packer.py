@@ -279,3 +279,133 @@ class TestDeterministicTierExtraction:
         top3_tiers = [s["_packed_tier"] for s in pc.sources[:3]]
         assert top3_tiers.count("l2") >= 2, f"Expected top-3 L2 upgrades, got {top3_tiers}"
         assert pc.total_tokens <= 450
+
+
+class TestFairAdaptivePacking:
+    """INIT-030/SPEC-001: oversized rank-1 sessions must not starve ranks #2-#5 to L0."""
+
+    def test_large_rank1_session_does_not_starve_ranks_2_to_5_to_l0(self):
+        filler = "Unrelated background conversation about daily logistics and errands. "
+        sessions = [
+            (
+                0.99,
+                "# Session 1 — 2023/08/11\n\n"
+                + (filler * 160)
+                + "I got pre-approved for $350,000 from Wells Fargo.\n"
+                + (filler * 160),
+            ),
+            (
+                0.97,
+                "# Session 2 — 2023/11/30\n\n"
+                + (filler * 160)
+                + "Wells Fargo increased my mortgage pre-approval to $400,000 today.\n"
+                + (filler * 160),
+            ),
+            (
+                0.90,
+                "# Session 3 — 2023/05/30\n\n"
+                + (filler * 160)
+                + "The sunset painting from the flea market is worth triple what I paid.\n"
+                + (filler * 160),
+            ),
+            (
+                0.85,
+                "# Session 4 — 2023/06/03\n\n"
+                + (filler * 160)
+                + "Wells Fargo sent the closing disclosure packet.\n"
+                + (filler * 160),
+            ),
+            (
+                0.80,
+                "# Session 5 — 2023/07/01\n\n"
+                + (filler * 160)
+                + "Reviewed mortgage rates and escrow terms.\n"
+                + (filler * 160),
+            ),
+        ]
+        results = [_make_result(score=s, text=txt) for s, txt in sessions]
+        query = (
+            "What was the amount I was pre-approved for when I got my mortgage from Wells Fargo?"
+        )
+
+        pc = pack_context(results, max_tokens=4000, tier_policy="adaptive", query=query)
+
+        assert pc.total_tokens <= 4000
+        assert len(pc.sources) == 5
+        # Every top-5 session must be upgraded past L0 so ranks #2-#5 keep their evidence
+        for idx, src in enumerate(pc.sources):
+            assert src["_packed_tier"] in ("l1", "l2"), (
+                f"Rank #{idx + 1} starved to {src['_packed_tier']}"
+            )
+        combined = "\n".join(s["tier_text"] for s in pc.sources)
+        assert "$350,000" in combined
+        assert "$400,000" in combined
+
+    def test_extract_l1_query_window_preserves_markdown_heading_with_date(self):
+        from archivist.utils.tokenizer import count_tokens
+        from archivist.write.tiering import extract_l1_query_window
+
+        filler = "Generic conversation filler about weather and cooking recipes. "
+        text = (
+            "# Session 37 (answer_3a6f1e82_2) — 2023/11/30 (Thu) 00:36\n\n"
+            + (filler * 80)
+            + "Wells Fargo updated my mortgage pre-approval to $400,000.\n"
+            + (filler * 80)
+        )
+        out = extract_l1_query_window(
+            text, query="Wells Fargo mortgage pre-approval amount", max_tokens=150
+        )
+        assert "2023/11/30" in out
+        assert "$400,000" in out
+        assert count_tokens(out) <= 150
+
+    def test_extract_l1_query_window_captures_two_distant_high_scoring_regions(self):
+        from archivist.utils.tokenizer import count_tokens
+        from archivist.write.tiering import extract_l1_query_window
+
+        filler = "Unrelated background discussion about gardening and weather. "
+        text = (
+            "# Session 28 — 2023/05/25\n\n"
+            + (filler * 25)
+            + "I bought my new tennis racket from a sports store downtown.\n"
+            + (filler * 160)
+            + "I will focus on improving my game with my new tennis racket this summer.\n"
+            + (filler * 40)
+        )
+        out = extract_l1_query_window(
+            text, query="Where did I buy my new tennis racket from?", max_tokens=400
+        )
+        assert "2023/05/25" in out
+        assert "sports store downtown" in out
+        assert "this summer" in out
+        assert count_tokens(out) <= 400
+
+    def test_proportional_expansion_widens_top_ranks_before_tail_distractors(self):
+        from archivist.utils.tokenizer import count_tokens
+
+        filler = "Background chatter about unrelated chores and weekend plans. "
+        big_sessions = [
+            _make_result(
+                score=0.95 - i * 0.05,
+                text=(
+                    f"# Session {i + 1} — 2023/09/0{i + 1}\n\n"
+                    + (filler * 140)
+                    + f"Important project milestone alpha_{i + 1} budget target.\n"
+                    + (filler * 140)
+                ),
+            )
+            for i in range(8)
+        ]
+        pc = pack_context(
+            big_sessions,
+            max_tokens=4000,
+            tier_policy="adaptive",
+            query="project milestone budget target",
+        )
+        assert pc.total_tokens <= 4000
+        # Rank #1 should receive a widened window (> 500 tokens) instead of staying
+        # capped at L1_MAX_TOKENS while tail distractors (#6-#8) consume leftover budget.
+        assert count_tokens(pc.sources[0]["tier_text"]) > 650
+        # Ranks #1-#5 must still all be at least L1 (no starvation).
+        for idx in range(5):
+            assert pc.sources[idx]["_packed_tier"] in ("l1", "l2")

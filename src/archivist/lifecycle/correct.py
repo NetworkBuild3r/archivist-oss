@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Sequence
 from typing import Any
 
 from qdrant_client.models import FieldCondition, Filter, MatchValue
@@ -30,11 +31,29 @@ from archivist.storage.chunk_lifecycle import (
     list_superseded_loser_ids,
     set_chunk_supersedes,
     set_chunk_suppressed,
+    set_chunks_suppressed_batch,
 )
 from archivist.storage.collection_router import collection_for
+from archivist.storage.graph import lookup_memory_points
 from archivist.storage.qdrant import qdrant_client
 
 logger = logging.getLogger("archivist.lifecycle.correct")
+
+
+async def _resolve_child_point_ids(memory_id: str) -> list[str]:
+    """Return non-primary child Qdrant point IDs registered for *memory_id* (best-effort)."""
+    try:
+        rows = await lookup_memory_points(memory_id)
+    except Exception as exc:
+        logger.debug("correct.child_lookup skipped for %s: %s", memory_id, exc)
+        return []
+    return list(
+        dict.fromkeys(
+            str(r["qdrant_id"])
+            for r in rows
+            if r.get("qdrant_id") and str(r["qdrant_id"]) != memory_id
+        )
+    )
 
 
 async def _best_effort_qdrant_payload(
@@ -42,21 +61,30 @@ async def _best_effort_qdrant_payload(
     namespace: str,
     payload: dict[str, Any],
     step_name: str,
+    *,
+    extra_point_ids: Sequence[str] | None = None,
 ) -> list[str]:
     """Set Qdrant payload on primary + children; failures are non-fatal."""
     failed: list[str] = []
     col = collection_for(namespace)
     client = qdrant_client()
 
+    point_ids = [memory_id]
+    if extra_point_ids:
+        for pid in extra_point_ids:
+            if pid and pid not in point_ids:
+                point_ids.append(pid)
+
     await asyncio.to_thread(
         _qdrant_set_payload,
         client,
         col,
         payload,
-        [memory_id],
+        point_ids,
         f"{step_name}_primary",
         memory_id,
         failed,
+        allow_not_found=True,
     )
     await asyncio.to_thread(
         _qdrant_set_payload,
@@ -67,6 +95,7 @@ async def _best_effort_qdrant_payload(
         f"{step_name}_micro_chunks",
         memory_id,
         failed,
+        allow_not_found=True,
     )
     await asyncio.to_thread(
         _qdrant_set_payload,
@@ -77,6 +106,7 @@ async def _best_effort_qdrant_payload(
         f"{step_name}_reverse_hyde",
         memory_id,
         failed,
+        allow_not_found=True,
     )
     return failed
 
@@ -98,16 +128,29 @@ async def suppress_memory(
         raise ValueError("memory_id and namespace are required")
 
     rows = await set_chunk_suppressed(memory_id, namespace, suppressed=True)
-    # INIT-003/SPEC-009 (SEC-001): fail closed — never mutate Qdrant unless the
-    # durable namespace-scoped UPDATE matched (prevents cross-tenant recall denial).
+    # INIT-003/SPEC-009 (SEC-001): fail closed — never mutate children or Qdrant
+    # unless the durable namespace-scoped UPDATE matched (prevents cross-tenant
+    # recall denial).
     qdrant_failed: list[str] = []
+    child_ids: list[str] = []
     if rows > 0:
-        qdrant_failed = await _best_effort_qdrant_payload(
-            memory_id,
-            namespace,
-            {"is_suppressed": True},
-            "suppress",
-        )
+        child_ids = await _resolve_child_point_ids(memory_id)
+        if child_ids:
+            rows += await set_chunks_suppressed_batch(child_ids, namespace, suppressed=True)
+            qdrant_failed = await _best_effort_qdrant_payload(
+                memory_id,
+                namespace,
+                {"is_suppressed": True},
+                "suppress",
+                extra_point_ids=child_ids,
+            )
+        else:
+            qdrant_failed = await _best_effort_qdrant_payload(
+                memory_id,
+                namespace,
+                {"is_suppressed": True},
+                "suppress",
+            )
 
     metadata = {
         "status": "suppressed",
@@ -158,15 +201,26 @@ async def unsuppress_memory(
         raise ValueError("memory_id and namespace are required")
 
     rows = await set_chunk_suppressed(memory_id, namespace, suppressed=False)
-    # INIT-003/SPEC-009 (SEC-001): fail closed — skip Qdrant when no durable row.
+    # INIT-003/SPEC-009 (SEC-001): fail closed — skip children & Qdrant when no durable row.
     qdrant_failed: list[str] = []
     if rows > 0:
-        qdrant_failed = await _best_effort_qdrant_payload(
-            memory_id,
-            namespace,
-            {"is_suppressed": False},
-            "unsuppress",
-        )
+        child_ids = await _resolve_child_point_ids(memory_id)
+        if child_ids:
+            rows += await set_chunks_suppressed_batch(child_ids, namespace, suppressed=False)
+            qdrant_failed = await _best_effort_qdrant_payload(
+                memory_id,
+                namespace,
+                {"is_suppressed": False},
+                "unsuppress",
+                extra_point_ids=child_ids,
+            )
+        else:
+            qdrant_failed = await _best_effort_qdrant_payload(
+                memory_id,
+                namespace,
+                {"is_suppressed": False},
+                "unsuppress",
+            )
     await log_memory_event(
         agent_id=agent_id,
         action="unsuppress",
