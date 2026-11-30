@@ -384,14 +384,15 @@ class TestFairAdaptivePacking:
         from archivist.utils.tokenizer import count_tokens
 
         filler = "Background chatter about unrelated chores and weekend plans. "
+        # ~3,200 tokens per session so full L2 exceeds remaining_cap and triggers Pass 3b
         big_sessions = [
             _make_result(
                 score=0.95 - i * 0.05,
                 text=(
                     f"# Session {i + 1} — 2023/09/0{i + 1}\n\n"
-                    + (filler * 140)
+                    + (filler * 180)
                     + f"Important project milestone alpha_{i + 1} budget target.\n"
-                    + (filler * 140)
+                    + (filler * 180)
                 ),
             )
             for i in range(8)
@@ -403,9 +404,27 @@ class TestFairAdaptivePacking:
             query="project milestone budget target",
         )
         assert pc.total_tokens <= 4000
-        # Rank #1 should receive a widened window (> 500 tokens) instead of staying
-        # capped at L1_MAX_TOKENS while tail distractors (#6-#8) consume leftover budget.
+        # Rank #1 should receive a widened Pass 3b window (> 650 tokens) rather than
+        # staying at the ~266-token Pass 2 floor while tail distractors (#6-#8) eat budget.
         assert count_tokens(pc.sources[0]["tier_text"]) > 650
+        assert pc.sources[0]["_packed_tier"] == "l1"
         # Ranks #1-#5 must still all be at least L1 (no starvation).
         for idx in range(5):
             assert pc.sources[idx]["_packed_tier"] in ("l1", "l2")
+
+    def test_extract_l1_query_window_single_anchor_expands_full_budget(self):
+        from archivist.utils.tokenizer import count_tokens
+        from archivist.write.tiering import extract_l1_query_window
+
+        filler = "Unrelated background discussion about gardening and weather. "
+        text = (
+            "# Session 12 — 2023/06/10\n\n"
+            + (filler * 40)
+            + "Unique rare needle XENON_SINGLE_ANCHOR_99 appears only once here.\n"
+            + (filler * 40)
+        )
+        out = extract_l1_query_window(text, query="XENON_SINGLE_ANCHOR_99", max_tokens=260)
+        assert "XENON_SINGLE_ANCHOR_99" in out
+        assert "2023/06/10" in out
+        assert "\n...\n" not in out
+        assert count_tokens(out) <= 260
