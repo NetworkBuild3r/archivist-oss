@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import pytest
+
 from archivist.retrieval.context_packer import PackedContext, pack_context
+
+pytestmark = pytest.mark.unit
 
 
 def _make_result(score: float, l0: str = "", l1: str = "", text: str = "") -> dict:
