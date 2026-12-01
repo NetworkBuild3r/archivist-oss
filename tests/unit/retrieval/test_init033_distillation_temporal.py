@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from archivist.retrieval.context_packer import pack_context
 from archivist.retrieval.temporal_parser import (
     annotate_relative_dates,
@@ -11,6 +13,8 @@ from archivist.retrieval.temporal_parser import (
 from archivist.storage.graph_retrieval import apply_temporal_proximity_boost
 from archivist.utils.tokenizer import count_tokens
 from archivist.write.tiering import extract_l1_query_window
+
+pytestmark = pytest.mark.unit
 
 
 def _make_long_dialogue(
