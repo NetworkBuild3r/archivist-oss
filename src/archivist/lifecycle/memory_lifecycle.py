@@ -630,6 +630,26 @@ async def soft_delete_memory(memory_id: str, namespace: str) -> dict:
     failed_steps: list[str] = []
     deleted_payload = {"deleted": True}
 
+    # 0. Verify Qdrant point namespace ownership before any destructive mutation
+    # or outbox cancellation (INIT-037/SPEC-003, SECFIND-003).
+    try:
+        retrieved = await asyncio.to_thread(
+            client.retrieve,
+            collection_name=col,
+            ids=[memory_id],
+            with_payload=True,
+        )
+    except Exception:
+        retrieved = []
+    if isinstance(retrieved, list) and retrieved:
+        pt_payload = getattr(retrieved[0], "payload", None) or {}
+        if isinstance(pt_payload, dict):
+            pt_ns = str(pt_payload.get("namespace") or "").strip()
+            if pt_ns and pt_ns != namespace:
+                raise PermissionError(
+                    f"Memory '{memory_id}' belongs to namespace '{pt_ns}', not '{namespace}'"
+                )
+
     # 1. Cancel any pending outbox upserts for this memory_id so the outbox
     # worker cannot resurrect a soft-deleted memory and so a Qdrant 404 (for a
     # point that had not yet been flushed from outbox) is handled cleanly.

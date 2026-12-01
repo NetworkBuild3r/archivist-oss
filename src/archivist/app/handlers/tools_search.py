@@ -28,7 +28,16 @@ from archivist.storage.graph import (
 )
 from archivist.storage.graph_retrieval import detect_contradictions, get_entity_brief
 
-from ._common import error_response, require_caller, require_rbac, resolve_caller, success_response
+from ._common import (
+    error_response,
+    filter_retrieval_result_for_caller,
+    is_unrestricted_owner,
+    readable_namespaces_for_caller,
+    require_caller,
+    require_rbac,
+    resolve_caller,
+    success_response,
+)
 
 # ---------------------------------------------------------------------------
 # Tool definitions
@@ -411,8 +420,10 @@ async def _handle_search(arguments: dict) -> list[TextContent]:
             agent_ids = [str(x).strip() for x in raw_ids if str(x).strip()]
 
     caller = resolve_caller(arguments)
+    if err := require_caller(caller):
+        return err
 
-    if namespace and caller:
+    if namespace:
         denied = require_rbac(caller, "read", namespace)
         if denied:
             return denied
@@ -454,6 +465,21 @@ async def _handle_search(arguments: dict) -> list[TextContent]:
                 }
             )
 
+    effective_namespace = namespace
+    if not is_permissive_mode() and not effective_namespace and not is_unrestricted_owner(caller):
+        readable = readable_namespaces_for_caller(caller)
+        if not readable:
+            return error_response(
+                {
+                    "error": "access_denied",
+                    "reason": f"Agent '{caller}' lacks read permission for any namespace",
+                    "caller_agent_id": caller,
+                }
+            )
+        concrete = [ns for ns in readable if not any(ch in ns for ch in "*?[")]
+        if len(readable) == 1 and len(concrete) == 1:
+            effective_namespace = concrete[0]
+
     min_score = arguments.get("min_score")
     threshold = float(min_score) if min_score is not None else None
 
@@ -463,7 +489,7 @@ async def _handle_search(arguments: dict) -> list[TextContent]:
         agent_id="" if agent_ids else agent_id,
         agent_ids=agent_ids,
         team=arguments.get("team", ""),
-        namespace=namespace,
+        namespace=effective_namespace,
         limit=arguments.get("limit", 20),
         refine=arguments.get("refine", False),
         threshold=threshold,
@@ -477,6 +503,7 @@ async def _handle_search(arguments: dict) -> list[TextContent]:
         purpose=(arguments.get("purpose") or ""),
         sensitivity=(arguments.get("sensitivity") or ""),
     )
+    result = filter_retrieval_result_for_caller(caller, result)
     return success_response(result)
 
 

@@ -399,6 +399,45 @@ def _require_namespace(namespace: str) -> list[TextContent] | None:
     return None
 
 
+def _screen_checkpoint_obj(obj: Any, path: str = "payload") -> tuple[Any, list[TextContent] | None]:
+    """Recursively screen checkpoint strings via MemoryFirewall (INIT-037/SPEC-005)."""
+    if obj is None:
+        return None, None
+    from archivist.security.firewall import screen_and_sanitize
+    from archivist.security.trust_tiers import TrustTier
+
+    if isinstance(obj, str):
+        if not obj.strip():
+            return obj, None
+        fw = screen_and_sanitize(obj, trust_tier=TrustTier.T1_AGENT)
+        if fw.quarantined or not fw.allowed:
+            reasons = ", ".join(fw.quarantine_reasons) or "policy_blocked"
+            return None, error_response(
+                {
+                    "error": "firewall_quarantined",
+                    "reason": f"Checkpoint field '{path}' blocked by MemoryFirewall ({reasons})",
+                }
+            )
+        return fw.text, None
+    if isinstance(obj, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in obj.items():
+            clean_v, err = _screen_checkpoint_obj(v, f"{path}.{k}")
+            if err is not None:
+                return None, err
+            cleaned[k] = clean_v
+        return cleaned, None
+    if isinstance(obj, list):
+        cleaned_list: list[Any] = []
+        for idx, item in enumerate(obj):
+            clean_i, err = _screen_checkpoint_obj(item, f"{path}[{idx}]")
+            if err is not None:
+                return None, err
+            cleaned_list.append(clean_i)
+        return cleaned_list, None
+    return obj, None
+
+
 def _map_checkpoint_error(exc: Exception) -> list[TextContent]:
     """Map storage checkpoint errors to stable MCP error shapes (no payload echo)."""
     from archivist.storage import checkpoints as ckpt
@@ -453,9 +492,15 @@ async def _handle_checkpoint_save(arguments: dict) -> list[TextContent]:
         payload = {}
     if err := _validate_payload(payload):
         return err
+    payload, fw_err = _screen_checkpoint_obj(payload, "payload")
+    if fw_err is not None:
+        return fw_err
     metadata = arguments.get("metadata")
     if err := _validate_metadata(metadata):
         return err
+    metadata, fw_err = _screen_checkpoint_obj(metadata, "metadata")
+    if fw_err is not None:
+        return fw_err
 
     parent = (arguments.get("parent_checkpoint_id") or "").strip() or None
     try:
@@ -478,9 +523,9 @@ async def _handle_checkpoint_save(arguments: dict) -> list[TextContent]:
         )
     except ValueError as exc:
         return error_response({"error": "invalid_request", "reason": str(exc)})
-    except Exception as exc:
+    except Exception:
         logger.exception("archivist_checkpoint_save failed")
-        return error_response({"error": str(exc)})
+        return error_response({"error": "internal_error", "message": "Checkpoint save failed"})
 
     return success_response({"checkpoint": _record_to_dict(record)}, default=str)
 
@@ -521,9 +566,9 @@ async def _handle_checkpoint_list(arguments: dict) -> list[TextContent]:
         )
     except ValueError as exc:
         return error_response({"error": "invalid_request", "reason": str(exc)})
-    except Exception as exc:
+    except Exception:
         logger.exception("archivist_checkpoint_list failed")
-        return error_response({"error": str(exc)})
+        return error_response({"error": "internal_error", "message": "Checkpoint list failed"})
 
     return success_response(
         {
@@ -557,9 +602,9 @@ async def _handle_checkpoint_get(arguments: dict) -> list[TextContent]:
         record = await ckpt.get_checkpoint(checkpoint_id, namespace=namespace)
     except ValueError as exc:
         return error_response({"error": "invalid_request", "reason": str(exc)})
-    except Exception as exc:
+    except Exception:
         logger.exception("archivist_checkpoint_get failed")
-        return error_response({"error": str(exc)})
+        return error_response({"error": "internal_error", "message": "Checkpoint get failed"})
 
     if record is None:
         # Same shape for missing vs wrong-namespace (no cross-tenant oracle).
@@ -600,9 +645,9 @@ async def _handle_checkpoint_resume(arguments: dict) -> list[TextContent]:
         record = await ckpt.get_checkpoint(checkpoint_id, namespace=namespace)
     except ValueError as exc:
         return error_response({"error": "invalid_request", "reason": str(exc)})
-    except Exception as exc:
+    except Exception:
         logger.exception("archivist_checkpoint_resume failed")
-        return error_response({"error": str(exc)})
+        return error_response({"error": "internal_error", "message": "Checkpoint resume failed"})
 
     if record is None:
         return error_response(
@@ -731,9 +776,9 @@ async def _handle_checkpoint_replay(arguments: dict) -> list[TextContent]:
                 break
             chain.append(_record_to_dict(record))
             current_id = record.parent_checkpoint_id
-    except Exception as exc:
+    except Exception:
         logger.exception("archivist_checkpoint_replay failed")
-        return error_response({"error": str(exc)})
+        return error_response({"error": "internal_error", "message": "Checkpoint replay failed"})
 
     # Present root → leaf for chronological reconstruction.
     chain_root_to_leaf = list(reversed(chain))
@@ -774,9 +819,15 @@ async def _handle_checkpoint_branch(arguments: dict) -> list[TextContent]:
     if payload is not None:
         if err := _validate_payload(payload):
             return err
+        payload, fw_err = _screen_checkpoint_obj(payload, "payload")
+        if fw_err is not None:
+            return fw_err
     metadata = arguments.get("metadata")
     if err := _validate_metadata(metadata):
         return err
+    metadata, fw_err = _screen_checkpoint_obj(metadata, "metadata")
+    if fw_err is not None:
+        return fw_err
 
     try:
         record = await ckpt.branch_checkpoint(
@@ -795,9 +846,9 @@ async def _handle_checkpoint_branch(arguments: dict) -> list[TextContent]:
         ValueError,
     ) as exc:
         return _map_checkpoint_error(exc)
-    except Exception as exc:
+    except Exception:
         logger.exception("archivist_checkpoint_branch failed")
-        return error_response({"error": str(exc)})
+        return error_response({"error": "internal_error", "message": "Checkpoint branch failed"})
 
     return success_response({"checkpoint": _record_to_dict(record)}, default=str)
 
@@ -825,6 +876,11 @@ async def _handle_checkpoint_interrupt(arguments: dict) -> list[TextContent]:
     if denied := require_rbac(caller, "write", namespace):
         return denied
 
+    if reason is not None:
+        reason, fw_err = _screen_checkpoint_obj(reason, "reason")
+        if fw_err is not None:
+            return fw_err
+
     try:
         record = await ckpt.interrupt_checkpoint(
             checkpoint_id,
@@ -841,9 +897,9 @@ async def _handle_checkpoint_interrupt(arguments: dict) -> list[TextContent]:
         ValueError,
     ) as exc:
         return _map_checkpoint_error(exc)
-    except Exception as exc:
+    except Exception:
         logger.exception("archivist_checkpoint_interrupt failed")
-        return error_response({"error": str(exc)})
+        return error_response({"error": "internal_error", "message": "Checkpoint interrupt failed"})
 
     return success_response({"checkpoint": _record_to_dict(record)}, default=str)
 
@@ -883,9 +939,9 @@ async def _handle_checkpoint_approve(arguments: dict) -> list[TextContent]:
         ValueError,
     ) as exc:
         return _map_checkpoint_error(exc)
-    except Exception as exc:
+    except Exception:
         logger.exception("archivist_checkpoint_approve failed")
-        return error_response({"error": str(exc)})
+        return error_response({"error": "internal_error", "message": "Checkpoint approve failed"})
 
     return success_response({"checkpoint": _record_to_dict(record)}, default=str)
 

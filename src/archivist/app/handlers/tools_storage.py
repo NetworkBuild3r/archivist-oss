@@ -57,7 +57,14 @@ from archivist.write.contextual_augment import augment_chunk
 from archivist.write.indexer import compute_ttl
 from archivist.write.pre_extractor import extract_needle_entities, pre_extract
 
-from ._common import error_response, require_rbac, resolve_actor, success_response
+from ._common import (
+    error_response,
+    require_caller,
+    require_rbac,
+    resolve_actor,
+    resolve_caller,
+    success_response,
+)
 
 # Strong references to background enrichment tasks so they are never GC'd (MIN-7).
 _pending_tasks: set[asyncio.Task] = set()
@@ -1913,7 +1920,14 @@ async def _handle_compress(arguments: dict) -> list[TextContent]:
 
 
 async def _handle_pin(arguments: dict) -> list[TextContent]:
-    agent_id = arguments["agent_id"]
+    from archivist.security.firewall import sanitize_index_label, screen_and_sanitize
+    from archivist.security.trust_tiers import TrustTier
+
+    caller = resolve_caller(arguments)
+    if err := require_caller(caller):
+        return err
+
+    agent_id = (arguments.get("agent_id") or "").strip() or caller
     memory_id = arguments.get("memory_id", "").strip()
     entity_name = arguments.get("entity_name", "").strip()
     reason = arguments.get("reason", "")
@@ -1922,9 +1936,31 @@ async def _handle_pin(arguments: dict) -> list[TextContent]:
     if not memory_id and not entity_name:
         return error_response({"error": "Provide memory_id or entity_name (or both)"})
 
-    denied = require_rbac(agent_id, "write", namespace)
+    denied = require_rbac(caller, "write", namespace)
     if denied:
         return denied
+
+    # INIT-037/SPEC-005 (SECFIND-008): screen entity_name & reason via MemoryFirewall
+    if entity_name:
+        safe_entity = sanitize_index_label(entity_name)
+        if safe_entity is None:
+            return error_response(
+                {
+                    "error": "firewall_quarantined",
+                    "reason": "entity_name blocked by MemoryFirewall",
+                }
+            )
+        entity_name = safe_entity
+    if reason:
+        fw_reason = screen_and_sanitize(str(reason), trust_tier=TrustTier.T1_AGENT)
+        if fw_reason.quarantined or not fw_reason.allowed:
+            return error_response(
+                {
+                    "error": "firewall_quarantined",
+                    "reason": "reason blocked by MemoryFirewall",
+                }
+            )
+        reason = fw_reason.text
 
     pinned = []
 
@@ -1937,7 +1973,7 @@ async def _handle_pin(arguments: dict) -> list[TextContent]:
             )
             if points:
                 pl = points[0].payload or {}
-                if denied_pt := _check_point_write_rbac(agent_id, points[0].id, pl):
+                if denied_pt := _check_point_write_rbac(caller, points[0].id, pl):
                     return denied_pt
                 await asyncio.to_thread(
                     client.set_payload,
@@ -1957,8 +1993,9 @@ async def _handle_pin(arguments: dict) -> list[TextContent]:
                 pinned.append({"type": "memory", "id": memory_id})
             else:
                 return error_response({"error": f"Memory {memory_id} not found"})
-        except Exception as e:
-            return error_response({"error": f"Failed to pin memory: {e}"})
+        except Exception:
+            logger.exception("archivist_pin failed for memory %s", memory_id)
+            return error_response({"error": "internal_error", "message": "Failed to pin memory"})
 
     if entity_name:
         from archivist.storage.sqlite_pool import pool
@@ -2100,13 +2137,18 @@ async def _handle_delete(arguments: dict) -> list[TextContent]:
 
     INIT-003/SPEC-006 — ADR names this ``archivist_forget``; the core tool remains
     ``archivist_delete`` with a ``mode`` arg (GR-PROD-002). Namespace write RBAC
-    is enforced after namespace resolution so cross-namespace calls cannot skip
-    the check via an empty namespace default.
+    is enforced after namespace resolution AND verified against the target
+    memory's actual owning namespace (INIT-037/SPEC-003, SECFIND-003).
     """
+    from archivist.app.lineage import resolve_memory_namespace
     from archivist.lifecycle.correct import delete_memory, suppress_memory
 
+    caller = resolve_caller(arguments)
+    if err := require_caller(caller):
+        return err
+
     memory_id = arguments.get("memory_id", "").strip()
-    agent_id = arguments.get("agent_id", "").strip()
+    agent_id = (arguments.get("agent_id") or "").strip() or caller
     namespace = arguments.get("namespace", "").strip() or get_namespace_for_agent(agent_id)
     mode = str(arguments.get("mode") or "delete").strip().lower() or "delete"
     reason = str(arguments.get("reason") or "").strip()
@@ -2123,9 +2165,56 @@ async def _handle_delete(arguments: dict) -> list[TextContent]:
             }
         )
 
-    denied = require_rbac(agent_id, "write", namespace)
+    denied = require_rbac(caller, "write", namespace)
     if denied:
         return denied
+
+    # INIT-037/SPEC-003 (SECFIND-003): verify true point ownership before mutating
+    # Qdrant or enqueuing deletion so a caller with write access to namespace B
+    # cannot delete/suppress a memory belonging to namespace A.
+    if not is_permissive_mode():
+        try:
+            col = collection_for(namespace)
+            pts = await asyncio.to_thread(
+                qdrant_client().retrieve,
+                collection_name=col,
+                ids=[memory_id],
+                with_payload=True,
+            )
+            if isinstance(pts, list) and pts:
+                pt_payload = getattr(pts[0], "payload", None) or {}
+                if isinstance(pt_payload, dict):
+                    if pt_denied := _check_point_write_rbac(caller, memory_id, pt_payload):
+                        return pt_denied
+                    pt_ns = str(pt_payload.get("namespace") or "").strip()
+                    if pt_ns and pt_ns != namespace:
+                        return error_response(
+                            {
+                                "error": "access_denied",
+                                "reason": (
+                                    f"Memory '{memory_id}' does not belong to namespace '{namespace}'"
+                                ),
+                            }
+                        )
+        except Exception as _q_err:
+            logger.debug("archivist_delete: Qdrant ownership pre-check skipped: %s", _q_err)
+
+        try:
+            actual_ns = (await resolve_memory_namespace(memory_id) or "").strip()
+            if actual_ns and actual_ns != namespace:
+                return error_response(
+                    {
+                        "error": "access_denied",
+                        "reason": (
+                            f"Memory '{memory_id}' does not belong to namespace '{namespace}'"
+                        ),
+                    }
+                )
+            if actual_ns:
+                if actual_denied := require_rbac(caller, "write", actual_ns):
+                    return actual_denied
+        except Exception as _ns_err:
+            logger.debug("archivist_delete: SQLite ownership pre-check skipped: %s", _ns_err)
 
     try:
         if mode == "suppress":
@@ -2149,9 +2238,16 @@ async def _handle_delete(arguments: dict) -> list[TextContent]:
             )
 
         result = await delete_memory(memory_id, namespace, agent_id=agent_id)
-    except Exception as e:
-        logger.error("archivist_delete failed for %s: %s", memory_id, e)
-        return error_response({"error": str(e)})
+    except PermissionError:
+        return error_response(
+            {
+                "error": "access_denied",
+                "reason": f"Not authorized to delete memory '{memory_id}' in namespace '{namespace}'",
+            }
+        )
+    except Exception:
+        logger.exception("archivist_delete failed for %s", memory_id)
+        return error_response({"error": "internal_error", "message": "Delete operation failed"})
 
     hot_cache.invalidate_namespace(namespace)
 

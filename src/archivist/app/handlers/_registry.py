@@ -284,4 +284,10 @@ async def dispatch_tool(name: str, arguments: dict) -> list[TextContent]:
         )
         m.inc(m.TOOL_ERRORS, {"tool": name})
         m.observe(m.TOOL_DURATION, dur, {"tool": name})
-        return error_response({"error": str(e)})
+        return error_response(
+            {
+                "error": "internal_error",
+                "message": f"Tool '{name}' failed; see server logs for details.",
+                "request_id": rid,
+            }
+        )

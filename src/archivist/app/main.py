@@ -63,6 +63,7 @@ from archivist.lifecycle.curator import curator_loop
 from archivist.lifecycle.curator_queue import drain as drain_curator_queue
 from archivist.security.auth_service import (
     AuthError,
+    classify_ingress,
     get_auth_service,
     is_archivist_token,
     redact_archivist_tokens,
@@ -615,11 +616,7 @@ class ArchivistAuthMiddleware:
         auth = headers.get("authorization", "")
         xkey = headers.get("x-api-key", "")
         raw_token = self._extract_token(auth, xkey)
-        ingress = (
-            "external"
-            if headers.get("x-archivist-ingress", "").strip().lower() == "external"
-            else "internal"
-        )
+        ingress = classify_ingress(client_host, headers)
         is_admin = self._is_admin_path(path)
 
         # 1. Per-principal Archivist bearer token (arch_ag_ / arch_ad_) — valid in all modes.
@@ -687,7 +684,8 @@ class ArchivistAuthMiddleware:
             )
 
         # 4. Legacy / Hybrid fallback to ARCHIVIST_ADMIN_API_KEY / ARCHIVIST_API_KEY.
-        # Scope split for /admin/* and /debug/config (INIT-023/SPEC-003):
+        # Scope split for /admin/* and /debug/config (INIT-023/SPEC-003, INIT-037/SPEC-004):
+        # ARCHIVIST_API_KEY is NEVER promoted to role="owner" on admin routes.
         if is_admin and ARCHIVIST_ADMIN_API_KEY:
             if self._matches_key(auth, xkey, ARCHIVIST_ADMIN_API_KEY):
                 if auth_mode == "hybrid":
@@ -724,6 +722,18 @@ class ArchivistAuthMiddleware:
         if not ok:
             return None, JSONResponse({"error": "unauthorized"}, status_code=401)
 
+        if is_admin:
+            return None, JSONResponse(
+                {
+                    "error": "forbidden",
+                    "detail": (
+                        "admin scope required: configure ARCHIVIST_ADMIN_API_KEY or "
+                        "authenticate with an owner credential"
+                    ),
+                },
+                status_code=403,
+            )
+
         if auth_mode == "hybrid":
             m.inc(m.AUTH_LEGACY_COMPAT_TOTAL, {"scope": "mcp"})
             logger.info("auth.legacy_compat_used path=%s scope=mcp", path)
@@ -733,7 +743,7 @@ class ArchivistAuthMiddleware:
                 actor_type="verified_agent",
                 tenant_id="default",
                 source_client=client_host,
-                role="owner" if is_admin else "legacy",
+                role="legacy",
                 auth_method="legacy_api_key",
             ),
             None,
@@ -877,9 +887,12 @@ async def handle_backup_create(request):
         result = await asyncio.to_thread(create_snapshot, label=label)
         await asyncio.to_thread(prune_snapshots)
         return JSONResponse(result)
-    except Exception as e:
-        logger.error("Backup creation failed: %s", e)
-        return JSONResponse({"error": str(e)}, status_code=500)
+    except Exception:
+        logger.exception("Backup creation failed")
+        return JSONResponse(
+            {"error": "internal_error", "message": "Backup creation failed"},
+            status_code=500,
+        )
 
 
 async def handle_backup_list(_request):
@@ -917,15 +930,18 @@ async def handle_backup_restore(request):
         loop = asyncio.get_running_loop()
         result = await asyncio.to_thread(restore_snapshot, snapshot_id, target=target, loop=loop)
         return JSONResponse(result)
-    except FileNotFoundError as e:
-        return JSONResponse({"error": str(e)}, status_code=404)
-    except SnapshotPathError as e:
-        return JSONResponse({"error": str(e)}, status_code=400)
-    except ValueError as e:
-        return JSONResponse({"error": str(e)}, status_code=409)
-    except Exception as e:
-        logger.error("Restore failed: %s", e)
-        return JSONResponse({"error": str(e)}, status_code=500)
+    except FileNotFoundError:
+        return JSONResponse({"error": "snapshot not found"}, status_code=404)
+    except SnapshotPathError:
+        return JSONResponse({"error": "invalid snapshot_id"}, status_code=400)
+    except ValueError:
+        return JSONResponse({"error": "restore conflict or invalid request"}, status_code=409)
+    except Exception:
+        logger.exception("Restore failed")
+        return JSONResponse(
+            {"error": "internal_error", "message": "Restore failed"},
+            status_code=500,
+        )
 
 
 async def handle_backup_delete(request):
@@ -956,9 +972,12 @@ async def handle_agent_export(request):
         loop = asyncio.get_running_loop()
         result = await asyncio.to_thread(export_agent, agent_id, loop=loop)
         return JSONResponse(result)
-    except Exception as e:
-        logger.error("Agent export failed: %s", e)
-        return JSONResponse({"error": str(e)}, status_code=500)
+    except Exception:
+        logger.exception("Agent export failed")
+        return JSONResponse(
+            {"error": "internal_error", "message": "Agent export failed"},
+            status_code=500,
+        )
 
 
 async def handle_agent_import(request):
@@ -980,13 +999,16 @@ async def handle_agent_import(request):
         loop = asyncio.get_running_loop()
         result = await asyncio.to_thread(import_agent, ndjson_path, dry_run=dry_run, loop=loop)
         return JSONResponse(result)
-    except SnapshotPathError as e:
-        return JSONResponse({"error": str(e)}, status_code=400)
-    except FileNotFoundError as e:
-        return JSONResponse({"error": str(e)}, status_code=404)
-    except Exception as e:
-        logger.error("Agent import failed: %s", e)
-        return JSONResponse({"error": str(e)}, status_code=500)
+    except SnapshotPathError:
+        return JSONResponse({"error": "invalid import file path"}, status_code=400)
+    except FileNotFoundError:
+        return JSONResponse({"error": "import file not found"}, status_code=404)
+    except Exception:
+        logger.exception("Agent import failed")
+        return JSONResponse(
+            {"error": "internal_error", "message": "Agent import failed"},
+            status_code=500,
+        )
 
 
 _sse_routes = (

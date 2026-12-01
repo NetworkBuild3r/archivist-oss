@@ -6,11 +6,16 @@ import logging
 from mcp.types import TextContent, Tool
 
 from archivist.app.dashboard import batch_heuristic, build_dashboard
-from archivist.core.rbac import get_namespace_for_agent, list_accessible_namespaces
+from archivist.core.rbac import (
+    get_namespace_for_agent,
+    is_permissive_mode,
+    list_accessible_namespaces,
+)
 from archivist.retrieval.retrieval_log import get_retrieval_logs, get_retrieval_stats
 
 from ._common import (
     error_response,
+    is_caller_admin_or_owner,
     require_caller,
     require_rbac,
     resolve_caller,
@@ -546,12 +551,34 @@ async def _handle_retrieval_logs(arguments: dict) -> list[TextContent]:
 
 async def _handle_health_dashboard(arguments: dict) -> list[TextContent]:
     """Comprehensive health dashboard across all subsystems."""
+    if not is_permissive_mode():
+        caller = resolve_caller(arguments)
+        if err := require_caller(caller):
+            return err
+        if not is_caller_admin_or_owner(caller):
+            return error_response(
+                {
+                    "error": "access_denied",
+                    "reason": "Owner or wildcard admin privilege is required for fleet health dashboard",
+                }
+            )
     result = await build_dashboard(window_days=arguments.get("window_days", 7))
     return success_response(result, default=str)
 
 
 async def _handle_savings_dashboard(arguments: dict) -> list[TextContent]:
     """Token savings + tier distribution + hotness heatmap dashboard."""
+    if not is_permissive_mode():
+        caller = resolve_caller(arguments)
+        if err := require_caller(caller):
+            return err
+        if not is_caller_admin_or_owner(caller):
+            return error_response(
+                {
+                    "error": "access_denied",
+                    "reason": "Owner or wildcard admin privilege is required for fleet savings dashboard",
+                }
+            )
     from archivist.app.dashboard import (
         _hotness_heatmap,
         _tier_distribution_stats,
@@ -677,6 +704,17 @@ async def _handle_memory_lineage(arguments: dict) -> list[TextContent]:
 
 async def _handle_batch_heuristic(arguments: dict) -> list[TextContent]:
     """Recommend batch size from memory health signals."""
+    if not is_permissive_mode():
+        caller = resolve_caller(arguments)
+        if err := require_caller(caller):
+            return err
+        if not is_caller_admin_or_owner(caller):
+            return error_response(
+                {
+                    "error": "access_denied",
+                    "reason": "Owner or wildcard admin privilege is required for fleet batch heuristic",
+                }
+            )
     result = await batch_heuristic(window_days=arguments.get("window_days", 7))
     return success_response(result)
 
