@@ -791,12 +791,16 @@ async def _handle_store(arguments: dict) -> list[TextContent]:
     from archivist.security.firewall import sanitize_index_label, screen_and_sanitize
 
     _t_store = time.monotonic()
+    caller = resolve_caller(arguments)
+    if err := require_caller(caller):
+        return err
+
     raw_text = arguments["text"]
     fw_res = screen_and_sanitize(raw_text)
     text = fw_res.text
     text_quarantined = fw_res.quarantined
-    agent_id = arguments["agent_id"]
-    namespace = arguments.get("namespace", "") or get_namespace_for_agent(agent_id)
+    agent_id = (arguments.get("agent_id") or "").strip() or caller
+    namespace = arguments.get("namespace", "") or get_namespace_for_agent(caller or agent_id)
     raw_entity_names = arguments.get("entities", []) or []
     entity_names: list[str] = []
     for raw_ename in raw_entity_names:
@@ -840,7 +844,7 @@ async def _handle_store(arguments: dict) -> list[TextContent]:
     if retention == "permanent":
         importance = max(importance, 1.0)
 
-    denied = require_rbac(agent_id, "write", namespace)
+    denied = require_rbac(caller, "write", namespace)
     if denied:
         return denied
 
@@ -1268,6 +1272,8 @@ async def _handle_store_inner(
         "confidence": confidence,
         "source_trace": source_trace.to_dict(),
         "tier_label": "l2",
+        "trust_tier": "T3_QUARANTINED" if quarantined else "T1_AGENT",
+        "quarantined": bool(quarantined),
         # INIT-003/SPEC-006 — coach provenance envelope (also on memory_chunks)
         "source": prov_source,
         "subject": prov_subject,
@@ -1319,6 +1325,8 @@ async def _handle_store_inner(
                 "actor_type": actor_type,
                 "confidence": confidence,
                 "source_trace": source_trace.to_dict(),
+                "trust_tier": "T3_QUARANTINED" if quarantined else "T1_AGENT",
+                "quarantined": bool(quarantined),
                 "source": prov_source,
                 "subject": prov_subject,
                 "purpose": prov_purpose,
@@ -1347,64 +1355,65 @@ async def _handle_store_inner(
     await _ensure_audit_schema_async()
     _now_iso = datetime.now(UTC).isoformat()
     async with MemoryTransaction() as txn:
-        if BM25_ENABLED:
-            await txn.upsert_fts_chunk(
-                qdrant_id=pid,
-                text=text,
-                file_path=payload["file_path"],
-                chunk_index=0,
-                agent_id=agent_id,
-                namespace=namespace,
-                date=payload["date"],
-                memory_type=arguments.get("memory_type", "general"),
-                actor_id=actor_id,
-                actor_type=actor_type,
-                importance=importance,
-                tier_label=payload.get("tier_label", "l2"),
-            )
-        await txn.register_needle_tokens(
-            pid,
-            text,
-            namespace=namespace,
-            agent_id=agent_id,
-            actor_id=actor_id,
-            actor_type=actor_type,
-        )
-        for mp in _micro_points:
-            # PointStruct or deferred dict (INIT-005/SPEC-005).
-            if isinstance(mp, dict):
-                mc_payload = mp.get("payload") or {}
-                mc_id = str(mp["id"])
-            else:
-                mc_payload = mp.payload or {}
-                mc_id = str(mp.id)
-            mc_text = mc_payload.get("text", "")
+        if not quarantined:
             if BM25_ENABLED:
                 await txn.upsert_fts_chunk(
-                    qdrant_id=mc_id,
-                    text=mc_text,
-                    file_path=f"explicit/{agent_id}",
-                    chunk_index=mc_payload.get("chunk_index", 0),
+                    qdrant_id=pid,
+                    text=text,
+                    file_path=payload["file_path"],
+                    chunk_index=0,
                     agent_id=agent_id,
                     namespace=namespace,
-                    date=effective_date,
+                    date=payload["date"],
                     memory_type=arguments.get("memory_type", "general"),
                     actor_id=actor_id,
                     actor_type=actor_type,
-                    importance=float(mc_payload.get("importance_score", importance)),
-                    tier_label=mc_payload.get("tier_label", "l2"),
+                    importance=importance,
+                    tier_label=payload.get("tier_label", "l2"),
                 )
-            # Parent pid already registered every needle token in full `text` above;
-            # skip redundant re-scanning on overlapping passage substrings (INIT-034/SPEC-003).
-            if mc_payload.get("chunk_type") != "passage":
-                await txn.register_needle_tokens(
-                    mc_id,
-                    mc_text,
-                    namespace=namespace,
-                    agent_id=agent_id,
-                    actor_id=actor_id,
-                    actor_type=actor_type,
-                )
+            await txn.register_needle_tokens(
+                pid,
+                text,
+                namespace=namespace,
+                agent_id=agent_id,
+                actor_id=actor_id,
+                actor_type=actor_type,
+            )
+            for mp in _micro_points:
+                # PointStruct or deferred dict (INIT-005/SPEC-005).
+                if isinstance(mp, dict):
+                    mc_payload = mp.get("payload") or {}
+                    mc_id = str(mp["id"])
+                else:
+                    mc_payload = mp.payload or {}
+                    mc_id = str(mp.id)
+                mc_text = mc_payload.get("text", "")
+                if BM25_ENABLED:
+                    await txn.upsert_fts_chunk(
+                        qdrant_id=mc_id,
+                        text=mc_text,
+                        file_path=f"explicit/{agent_id}",
+                        chunk_index=mc_payload.get("chunk_index", 0),
+                        agent_id=agent_id,
+                        namespace=namespace,
+                        date=effective_date,
+                        memory_type=arguments.get("memory_type", "general"),
+                        actor_id=actor_id,
+                        actor_type=actor_type,
+                        importance=float(mc_payload.get("importance_score", importance)),
+                        tier_label=mc_payload.get("tier_label", "l2"),
+                    )
+                # Parent pid already registered every needle token in full `text` above;
+                # skip redundant re-scanning on overlapping passage substrings (INIT-034/SPEC-003).
+                if mc_payload.get("chunk_type") != "passage":
+                    await txn.register_needle_tokens(
+                        mc_id,
+                        mc_text,
+                        namespace=namespace,
+                        agent_id=agent_id,
+                        actor_id=actor_id,
+                        actor_type=actor_type,
+                    )
         await txn.execute(
             """INSERT INTO memory_points (memory_id, qdrant_id, point_type, created_at)
                VALUES (?, ?, 'primary', ?)
@@ -1725,6 +1734,8 @@ async def _handle_store_inner(
         "namespace": namespace,
         "entities": entity_names or [agent_id],
         "version": 1,
+        "quarantined": bool(quarantined),
+        "trust_tier": "T3_QUARANTINED" if quarantined else "T1_AGENT",
         # Coach-path store-ack wall clock (INIT-004/SPEC-001); also logged on
         # store_pipeline.complete as duration_ms.
         "duration_ms": _duration_ms,
@@ -1776,18 +1787,22 @@ def _check_point_write_rbac(
 
 
 async def _handle_merge(arguments: dict) -> list[TextContent]:
-    agent_id = arguments["agent_id"]
+    caller = resolve_caller(arguments)
+    if err := require_caller(caller):
+        return err
+
+    agent_id = (arguments.get("agent_id") or "").strip() or caller
     memory_ids = arguments["memory_ids"]
     strategy = arguments["strategy"]
-    namespace = arguments.get("namespace", "") or get_namespace_for_agent(agent_id)
+    namespace = arguments.get("namespace", "") or get_namespace_for_agent(caller or agent_id)
 
-    denied = require_rbac(agent_id, "write", namespace)
+    denied = require_rbac(caller, "write", namespace)
     if denied:
         return denied
 
     from archivist.lifecycle.merge import merge_memories
 
-    result = await merge_memories(memory_ids, strategy, agent_id, namespace)
+    result = await merge_memories(memory_ids, strategy, caller, namespace)
     if isinstance(result, dict) and result.get("error") == "access_denied":
         return error_response(result)
     return success_response(result, default=str)
@@ -1799,22 +1814,39 @@ async def _handle_compress(arguments: dict) -> list[TextContent]:
     Supports format="flat" (default, single paragraph) and
     format="structured" (Goal/Progress/Decisions/Next Steps JSON).
     """
+    from archivist.security.firewall import screen_and_sanitize
+    from archivist.security.trust_tiers import TrustTier
     from archivist.write.compaction import (
         compact_flat,
         compact_structured,
         format_structured_summary,
     )
 
-    agent_id = arguments["agent_id"]
+    caller = resolve_caller(arguments)
+    if err := require_caller(caller):
+        return err
+
+    agent_id = (arguments.get("agent_id") or "").strip() or caller
     namespace = arguments["namespace"]
     memory_ids = arguments["memory_ids"]
     user_summary = arguments.get("summary", "")
     fmt = arguments.get("format", "flat")
     previous_summary = arguments.get("previous_summary", "")
 
-    denied = require_rbac(agent_id, "write", namespace)
+    denied = require_rbac(caller, "write", namespace)
     if denied:
         return denied
+
+    if user_summary:
+        fw_sum = screen_and_sanitize(str(user_summary), trust_tier=TrustTier.T1_AGENT)
+        if fw_sum.quarantined or not fw_sum.allowed:
+            return error_response(
+                {
+                    "error": "firewall_quarantined",
+                    "reason": "summary blocked by MemoryFirewall",
+                }
+            )
+        user_summary = fw_sum.text
 
     if not memory_ids:
         return error_response({"error": "memory_ids required"})
@@ -1836,7 +1868,7 @@ async def _handle_compress(arguments: dict) -> list[TextContent]:
                 )
                 if points:
                     pl = points[0].payload or {}
-                    if denied_pt := _check_point_write_rbac(agent_id, points[0].id, pl):
+                    if denied_pt := _check_point_write_rbac(caller, points[0].id, pl):
                         return denied_pt
                     texts.append((str(points[0].id), pl.get("text", "")))
                     aid = pl.get("agent_id") or ""
@@ -2050,15 +2082,19 @@ async def _handle_pin(arguments: dict) -> list[TextContent]:
 
 
 async def _handle_unpin(arguments: dict) -> list[TextContent]:
-    agent_id = arguments["agent_id"]
+    caller = resolve_caller(arguments)
+    if err := require_caller(caller):
+        return err
+
+    agent_id = (arguments.get("agent_id") or "").strip() or caller
     memory_id = arguments.get("memory_id", "").strip()
     entity_name = arguments.get("entity_name", "").strip()
-    namespace = arguments.get("namespace", "") or get_namespace_for_agent(agent_id)
+    namespace = arguments.get("namespace", "") or get_namespace_for_agent(caller or agent_id)
 
     if not memory_id and not entity_name:
         return error_response({"error": "Provide memory_id or entity_name (or both)"})
 
-    denied = require_rbac(agent_id, "write", namespace)
+    denied = require_rbac(caller, "write", namespace)
     if denied:
         return denied
 
@@ -2077,7 +2113,7 @@ async def _handle_unpin(arguments: dict) -> list[TextContent]:
                 )
                 if unpin_points:
                     pl = unpin_points[0].payload or {}
-                    if denied_pt := _check_point_write_rbac(agent_id, unpin_points[0].id, pl):
+                    if denied_pt := _check_point_write_rbac(caller, unpin_points[0].id, pl):
                         return denied_pt
             await asyncio.to_thread(
                 client.set_payload,
@@ -2093,8 +2129,9 @@ async def _handle_unpin(arguments: dict) -> list[TextContent]:
                     (memory_id, namespace or ""),
                 )
             unpinned.append({"type": "memory", "id": memory_id})
-        except Exception as e:
-            return error_response({"error": f"Failed to unpin memory: {e}"})
+        except Exception:
+            logger.exception("archivist_unpin failed for memory_id=%s", memory_id)
+            return error_response({"error": "internal_error", "message": "Failed to unpin memory"})
 
     if entity_name:
         from archivist.storage.sqlite_pool import pool

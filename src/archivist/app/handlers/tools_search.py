@@ -1,6 +1,7 @@
 """MCP tool handlers — core search and retrieval."""
 
 import asyncio
+import logging
 from datetime import UTC
 
 from mcp.types import TextContent, Tool
@@ -29,8 +30,10 @@ from archivist.storage.graph import (
 from archivist.storage.graph_retrieval import detect_contradictions, get_entity_brief
 
 from ._common import (
+    can_caller_read_hit,
     error_response,
     filter_retrieval_result_for_caller,
+    is_quarantined_hit,
     is_unrestricted_owner,
     readable_namespaces_for_caller,
     require_caller,
@@ -38,6 +41,8 @@ from ._common import (
     resolve_caller,
     success_response,
 )
+
+logger = logging.getLogger("archivist.mcp")
 
 # ---------------------------------------------------------------------------
 # Tool definitions
@@ -396,9 +401,27 @@ TOOLS: list[Tool] = [
 
 
 def _filter_facts_rels_for_caller(caller: str, facts: list[dict], rels: list[dict]):
-    """Drop graph rows the caller is not allowed to read (fact/rel agent_id)."""
-    ff = [f for f in facts if can_read_agent_memory(caller, (f.get("agent_id") or "").strip())]
-    rr = [r for r in rels if can_read_agent_memory(caller, (r.get("agent_id") or "").strip())]
+    """Drop graph rows the caller is not allowed to read (namespace + agent_id)."""
+    ff = [
+        f
+        for f in facts
+        if not is_quarantined_hit(f)
+        and can_caller_read_hit(
+            caller,
+            namespace=str(f.get("namespace") or ""),
+            agent_id=(f.get("agent_id") or "").strip(),
+        )
+    ]
+    rr = [
+        r
+        for r in rels
+        if not is_quarantined_hit(r)
+        and can_caller_read_hit(
+            caller,
+            namespace=str(r.get("namespace") or ""),
+            agent_id=(r.get("agent_id") or "").strip(),
+        )
+    ]
     return ff, rr
 
 
@@ -503,7 +526,7 @@ async def _handle_search(arguments: dict) -> list[TextContent]:
         purpose=(arguments.get("purpose") or ""),
         sensitivity=(arguments.get("sensitivity") or ""),
     )
-    result = filter_retrieval_result_for_caller(caller, result)
+    result = filter_retrieval_result_for_caller(caller, result, namespace=effective_namespace)
     return success_response(result)
 
 
@@ -526,14 +549,21 @@ async def _handle_recall(arguments: dict) -> list[TextContent]:
     if not entities:
         return error_response({"error": "entity_not_found", "entity": entity_name})
 
-    eid = entities[0]["id"]
+    ent = entities[0]
+    ent_ns = (ent.get("namespace") or namespace or "").strip()
+    if not is_permissive_mode() and ent_ns and ent_ns != "global":
+        denied = require_rbac(caller, "read", ent_ns)
+        if denied:
+            return denied
+
+    eid = ent["id"]
     facts = await get_entity_facts(eid, as_of=as_of)
     rels = await get_entity_relationships(eid)
 
     facts, rels = _filter_facts_rels_for_caller(caller, facts, rels)
 
     result = {
-        "entity": entities[0],
+        "entity": ent,
         "facts": facts[:20],
         "relationships": rels[:20],
     }
@@ -541,17 +571,25 @@ async def _handle_recall(arguments: dict) -> list[TextContent]:
     if related_name:
         rel_entities = await search_entities(related_name, namespace=namespace)
         if rel_entities:
-            rel_eid = rel_entities[0]["id"]
-            rel_facts = await get_entity_facts(rel_eid, as_of=as_of)
-            rel_facts, _ = _filter_facts_rels_for_caller(caller, rel_facts, [])
-            result["related_entity"] = rel_entities[0]
-            result["related_facts"] = rel_facts[:10]
-            shared = [
-                r
-                for r in rels
-                if r["target_entity_id"] == rel_eid or r["source_entity_id"] == rel_eid
-            ]
-            result["shared_relationships"] = shared
+            rel_ent = rel_entities[0]
+            rel_ent_ns = (rel_ent.get("namespace") or namespace or "").strip()
+            if (
+                is_permissive_mode()
+                or not rel_ent_ns
+                or rel_ent_ns == "global"
+                or check_access(caller, "read", rel_ent_ns).allowed
+            ):
+                rel_eid = rel_ent["id"]
+                rel_facts = await get_entity_facts(rel_eid, as_of=as_of)
+                rel_facts, _ = _filter_facts_rels_for_caller(caller, rel_facts, [])
+                result["related_entity"] = rel_ent
+                result["related_facts"] = rel_facts[:10]
+                shared = [
+                    r
+                    for r in rels
+                    if r["target_entity_id"] == rel_eid or r["source_entity_id"] == rel_eid
+                ]
+                result["shared_relationships"] = shared
 
     return success_response(result, default=str)
 
@@ -615,7 +653,16 @@ async def _handle_timeline(arguments: dict) -> list[TextContent]:
         date_to=date_to,
         limit=50,
     )
-    results = [r for r in results if can_read_agent_memory(caller, r.get("agent_id", ""))]
+    results = [
+        r
+        for r in results
+        if not is_quarantined_hit(r)
+        and can_caller_read_hit(
+            caller,
+            namespace=str(r.get("namespace") or ""),
+            agent_id=str(r.get("agent_id") or ""),
+        )
+    ]
     results.sort(key=lambda x: x.get("date", ""))
 
     timeline = [
@@ -647,7 +694,16 @@ async def _handle_insights(arguments: dict) -> list[TextContent]:
             return denied
 
     results = await search_vectors(topic, namespace=namespace, limit=limit * 3)
-    results = [r for r in results if can_read_agent_memory(caller, r.get("agent_id", ""))]
+    results = [
+        r
+        for r in results
+        if not is_quarantined_hit(r)
+        and can_caller_read_hit(
+            caller,
+            namespace=str(r.get("namespace") or ""),
+            agent_id=str(r.get("agent_id") or ""),
+        )
+    ]
 
     agents_seen: set[str] = set()
     insights = []
@@ -715,19 +771,21 @@ async def _handle_deref(arguments: dict) -> list[TextContent]:
 
     if not points:
         if last_err is not None:
-            return error_response({"error": str(last_err)})
+            logger.exception("archivist_deref failed for memory_id=%s", memory_id, exc_info=last_err)
+            return error_response({"error": "internal_error", "message": "Failed to retrieve memory"})
         return error_response({"error": "not_found", "memory_id": memory_id})
 
     p = points[0]
     payload = p.payload or {}
 
     if not is_permissive_mode():
-        ns = payload.get("namespace", "")
+        ns = str(payload.get("namespace") or "").strip()
+        aid = str(payload.get("agent_id") or "").strip()
         if ns:
             denied = require_rbac(caller, "read", ns)
             if denied:
                 return denied
-        elif payload.get("agent_id") and not can_read_agent_memory(caller, payload["agent_id"]):
+        elif not can_caller_read_hit(caller, namespace="", agent_id=aid):
             return error_response({"error": "access_denied", "memory_id": memory_id})
 
     return success_response(
@@ -904,9 +962,27 @@ async def _handle_entity_brief(arguments: dict) -> list[TextContent]:
 
     if caller and not is_permissive_mode():
         brief["facts"] = [
-            f for f in brief["facts"] if can_read_agent_memory(caller, f.get("agent_id", ""))
+            f
+            for f in brief.get("facts", [])
+            if not is_quarantined_hit(f)
+            and can_caller_read_hit(
+                caller,
+                namespace=str(f.get("namespace") or ""),
+                agent_id=str(f.get("agent_id") or ""),
+            )
         ]
         brief["fact_count"] = len(brief["facts"])
+        if isinstance(brief.get("relationships"), list):
+            brief["relationships"] = [
+                r
+                for r in brief["relationships"]
+                if not is_quarantined_hit(r)
+                and can_caller_read_hit(
+                    caller,
+                    namespace=str(r.get("namespace") or ""),
+                    agent_id=str(r.get("agent_id") or ""),
+                )
+            ]
 
     return success_response(brief)
 

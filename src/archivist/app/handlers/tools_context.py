@@ -301,6 +301,27 @@ async def _handle_get_context(arguments: dict) -> list[TextContent]:
     answer = ctx.answer
     graph_facts = list(ctx.graph_facts)
 
+    # SECFIND-013: always exclude quarantined memories from default context reads.
+    def _is_quarantined_memory_dict(m: dict) -> bool:
+        raw_prov = m.get("provenance")
+        prov = raw_prov if isinstance(raw_prov, dict) else {}
+        return bool(m.get("quarantined") or prov.get("quarantined")) or (
+            str(m.get("trust_tier") or prov.get("trust_tier") or "") == "T3_QUARANTINED"
+        )
+
+    quarantined_ids = {
+        str(m.get("id") or "")
+        for m in memories
+        if isinstance(m, dict) and _is_quarantined_memory_dict(m)
+    }
+    if quarantined_ids:
+        sources = [c for c in sources if c.memory_id not in quarantined_ids]
+        memories = [
+            m for m in memories if isinstance(m, dict) and not _is_quarantined_memory_dict(m)
+        ]
+        provenance = [pid for pid in provenance if pid not in quarantined_ids]
+        answer = ""
+
     if not is_permissive_mode():
         filtered_sources = [
             c
@@ -325,8 +346,10 @@ async def _handle_get_context(arguments: dict) -> list[TextContent]:
             }
             provenance = [pid for pid in provenance if pid in allowed_ids]
             answer = ""
-            if not namespace and not is_unrestricted_owner(caller):
-                graph_facts = []
+        # SECFIND-012: unscoped graph_facts come from a global graph query and lack
+        # per-fact namespace attribution — unconditionally clear for non-owners.
+        if not namespace and not is_unrestricted_owner(caller):
+            graph_facts = []
 
     payload: dict = {
         "agent_id": agent_id,
@@ -364,7 +387,18 @@ async def _handle_get_context(arguments: dict) -> list[TextContent]:
     }
 
     if arguments.get("format_for_prompt"):
-        payload["prompt_text"] = format_context_for_prompt(ctx)
+        from dataclasses import replace
+
+        # SECFIND-012: always format the post-filtered context, never the raw ctx.
+        filtered_ctx = replace(
+            ctx,
+            answer=answer,
+            sources=sources,
+            graph_facts=graph_facts,
+            provenance=provenance,
+            memories=memories,
+        )
+        payload["prompt_text"] = format_context_for_prompt(filtered_ctx)
 
     return success_response(payload, default=str)
 

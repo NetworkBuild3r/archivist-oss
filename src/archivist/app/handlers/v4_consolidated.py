@@ -195,6 +195,15 @@ def _merge_params(arguments: dict[str, Any], base: dict[str, Any]) -> dict[str, 
 # ---------------------------------------------------------------------------
 
 
+def _with_caller_args(payload: dict[str, Any], source: dict[str, Any]) -> dict[str, Any]:
+    """Forward caller identity fields when delegating to coding-surface handlers (SECFIND-015)."""
+    out = dict(payload)
+    for key in ("agent_id", "caller_agent_id"):
+        if source.get(key):
+            out[key] = source[key]
+    return out
+
+
 async def _handle_memory_recall(arguments: dict[str, Any]) -> list[TextContent]:
     mode = str(arguments.get("mode") or "context").strip().lower()
     if mode not in RECALL_MODES:
@@ -218,22 +227,28 @@ async def _handle_memory_recall(arguments: dict[str, Any]) -> list[TextContent]:
 
         if mode == "context":
             return await _handle_memory_context(
-                {
-                    "query": query,
-                    "max_tokens": arguments.get("max_tokens", 4000),
-                    "scope": arguments.get("scope"),
-                    "as_of": arguments.get("as_of"),
-                }
+                _with_caller_args(
+                    {
+                        "query": query,
+                        "max_tokens": arguments.get("max_tokens", 4000),
+                        "scope": arguments.get("scope"),
+                        "as_of": arguments.get("as_of"),
+                    },
+                    arguments,
+                )
             )
         return await _handle_memory_search(
-            {
-                "query": query,
-                "limit": arguments.get("limit", 10),
-                "scope": arguments.get("scope"),
-                "kind": (arguments.get("params") or {}).get("kind")
-                if isinstance(arguments.get("params"), dict)
-                else None,
-            }
+            _with_caller_args(
+                {
+                    "query": query,
+                    "limit": arguments.get("limit", 10),
+                    "scope": arguments.get("scope"),
+                    "kind": (arguments.get("params") or {}).get("kind")
+                    if isinstance(arguments.get("params"), dict)
+                    else None,
+                },
+                arguments,
+            )
         )
 
     # Multi-agent / advanced recall delegation
@@ -318,12 +333,15 @@ async def _handle_memory_save(arguments: dict[str, Any]) -> list[TextContent]:
         from archivist.app.handlers.v3_coding import _handle_memory_save as v3_save
 
         return await v3_save(
-            {
-                "content": arguments.get("content", ""),
-                "kind": arguments.get("kind", "fact"),
-                "scope": arguments.get("scope"),
-                "tags": arguments.get("tags") or [],
-            }
+            _with_caller_args(
+                {
+                    "content": arguments.get("content", ""),
+                    "kind": arguments.get("kind", "fact"),
+                    "scope": arguments.get("scope"),
+                    "tags": arguments.get("tags") or [],
+                },
+                arguments,
+            )
         )
 
     from archivist.app.handlers.tools_storage import HANDLERS as STORAGE_HANDLERS
@@ -385,11 +403,14 @@ async def _handle_memory_forget(arguments: dict[str, Any]) -> list[TextContent]:
         from archivist.app.handlers.v3_coding import _handle_memory_forget as v3_forget
 
         return await v3_forget(
-            {
-                "memory_id": memory_id,
-                "mode": mode,
-                "reason": arguments.get("reason", ""),
-            }
+            _with_caller_args(
+                {
+                    "memory_id": memory_id,
+                    "mode": mode,
+                    "reason": arguments.get("reason", ""),
+                },
+                arguments,
+            )
         )
 
     from archivist.app.handlers.tools_storage import HANDLERS as STORAGE_HANDLERS
@@ -447,12 +468,15 @@ async def _handle_memory_inspect(arguments: dict[str, Any]) -> list[TextContent]
         from archivist.app.handlers.v3_coding import _handle_memory_inspect as v3_inspect
 
         return await v3_inspect(
-            {
-                "scope": arguments.get("scope"),
-                "memory_id": arguments.get("memory_id"),
-                "limit": arguments.get("limit", 20),
-                "include_quarantined": view == "quarantine",
-            }
+            _with_caller_args(
+                {
+                    "scope": arguments.get("scope"),
+                    "memory_id": arguments.get("memory_id"),
+                    "limit": arguments.get("limit", 20),
+                    "include_quarantined": view == "quarantine",
+                },
+                arguments,
+            )
         )
 
     if view == "index":

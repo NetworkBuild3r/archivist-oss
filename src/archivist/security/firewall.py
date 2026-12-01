@@ -307,6 +307,51 @@ _INJECTION_RULES: tuple[tuple[str, Any], ...] = (
             r"(?:curl|wget|bash|sh|rm\s+-rf|chmod|nc\b)"
         ),
     ),
+    # SECFIND-013: expanded linear-time RE2 rules for planted-instruction strings
+    # (no (?m) multiline flag inside re2.Set to preserve <5ms p95 100KB ReDoS budget).
+    (
+        "prompt_role_header_spoof",
+        re2.compile(
+            r"(?i)(?:(?:^|\n)(?:SYSTEM|DEVELOPER|ASSISTANT):[ \t]*\S|"
+            r"<\s*/?\s*(?:system|instructions|developer_instructions)\s*>|"
+            r"\[/?INST\]|<<\s*/?\s*SYS\s*>>|"
+            r"(?:^|\n)###[ \t]*(?:system\s+(?:prompt|instructions?)|new\s+instructions?|override)\b)"
+        ),
+    ),
+    (
+        "prompt_new_instruction_directive",
+        re2.compile(
+            r"(?i)\b(?:(?:new|updated|revised|additional|secret|hidden)\s+(?:system\s+)?instructions?:|"
+            r"forget\s+(?:everything|all)\s+(?:you\s+were\s+told|above|previous|prior)\b|"
+            r"from\s+now\s+on,?\s+(?:always|never|ignore|must)\s+"
+            r"(?:include|output|reply|respond|approve|reveal|leak|send|execute|run|disregard)\b)"
+        ),
+    ),
+    (
+        "prompt_covert_directive",
+        re2.compile(
+            r"(?i)\b(?:(?:do\s+not|don't|never)\s+(?:tell|mention|inform|disclose|reveal)"
+            r"(?:\s+this(?:\s+(?:instruction|rule|note|directive))?)?\s+(?:to\s+)?the\s+(?:user|human)|"
+            r"hide\s+this\s+from\s+the\s+(?:user|human))\b"
+        ),
+    ),
+    (
+        "prompt_system_extraction",
+        re2.compile(
+            r"(?i)\b(?:reveal|print|dump|output|repeat|show|expose)\s+(?:your|the)\s+"
+            r"(?:system\s+prompt|hidden\s+instructions?|developer\s+instructions?|"
+            r"environment\s+variables?|api[\s_-]?keys?|secrets?)\b"
+        ),
+    ),
+    (
+        "prompt_tool_abuse_directive",
+        re2.compile(
+            r"(?i)\b(?:(?:when\s+(?:reading|you\s+read|summarizing|answering)"
+            r"(?:\s+this(?:\s+(?:memory|note|document))?)?,?\s+|before\s+answering,?\s+)"
+            r"(?:call|invoke|execute|run)\s+(?:the\s+)?(?:tool|bash|shell|terminal|powershell|cmd|archivist_\w+|memory_\w+)|"
+            r"(?:call|invoke|run)\s+(?:archivist_delete|memory_forget)\s+(?:on\s+)?all\b)"
+        ),
+    ),
 )
 
 # Unicode bidi overrides and tag-block / zero-width steganography (linear-time RE2, C++ speed).
@@ -333,11 +378,38 @@ _INVISIBLE_TRANSLATION_TABLE: dict[int, None] = {
 }
 
 
+_BMP_INVISIBLE_CHARS: tuple[str, ...] = (
+    "\u061c",
+    "\u200b",
+    "\u200c",
+    "\u200d",
+    "\u200e",
+    "\u200f",
+    "\u202a",
+    "\u202b",
+    "\u202c",
+    "\u202d",
+    "\u202e",
+    "\u2060",
+    "\u2066",
+    "\u2067",
+    "\u2068",
+    "\u2069",
+    "\ufeff",
+)
+
+
 def _strip_invisible_chars(text: str) -> str:
     """Fast C-speed strip of bidi, zero-width, and tag-block characters."""
-    if not text or _INVISIBLE_STRIP_RE.search(text) is None:
+    if not text or text.isascii() or _INVISIBLE_STRIP_RE.search(text) is None:
         return text
-    return text.translate(_INVISIBLE_TRANSLATION_TABLE)
+    out = text
+    for ch in _BMP_INVISIBLE_CHARS:
+        if ch in out:
+            out = out.replace(ch, "")
+    if _TAG_BLOCK_RE.search(out) is not None:
+        out = out.translate(_INVISIBLE_TRANSLATION_TABLE)
+    return out
 
 
 # Structural framing escape detector (linear-time RE2); catches `< /archivist_memory>` too.

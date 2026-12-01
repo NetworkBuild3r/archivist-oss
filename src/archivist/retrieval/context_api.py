@@ -543,30 +543,43 @@ def format_context_for_prompt(ctx: RelevantContext, include_tips: bool = True) -
     """Render a ``RelevantContext`` as a compact system-prompt prefix.
 
     Suitable for injection at the top of an agent's context window before
-    its task instructions.
+    its task instructions. Wraps recalled memory chunks in ``<archivist_memory>``
+    structural boundaries (SECFIND-013) so planted instructions inside retrieved
+    notes remain untrusted data rather than instructions.
     """
+    from archivist.security.firewall import _escape_memory_body, frame_memories
+
     lines: list[str] = []
 
     if ctx.answer:
-        lines.append(f"## Memory Answer\n{ctx.answer}")
+        lines.append(f"## Memory Answer\n{_escape_memory_body(ctx.answer)}")
 
     if ctx.sources:
         lines.append("## Relevant Memories")
+        framed_items: list[dict[str, str]] = []
         for i, chunk in enumerate(ctx.sources, 1):
             meta = f"[{chunk.tier.upper()}]"
             if chunk.date:
                 meta += f" {chunk.date}"
             if chunk.agent_id:
                 meta += f" (agent: {chunk.agent_id})"
-            lines.append(f"{i}. {meta}\n{chunk.text}")
+            framed_items.append(
+                {
+                    "id": chunk.memory_id or f"m{i}",
+                    "scope": chunk.namespace or "default",
+                    "trust_tier": "T1_AGENT",
+                    "text": f"{i}. {meta}\n{chunk.text}",
+                }
+            )
+        lines.append(frame_memories(framed_items))
 
     if ctx.graph_facts:
         lines.append("## Knowledge Graph Facts")
-        lines.extend(f"- {f}" for f in ctx.graph_facts[:10])
+        lines.extend(f"- {_escape_memory_body(f)}" for f in ctx.graph_facts[:10])
 
     if include_tips and ctx.tips:
         lines.append("## Procedural Tips")
-        lines.extend(f"- {t}" for t in ctx.tips)
+        lines.extend(f"- {_escape_memory_body(t)}" for t in ctx.tips)
 
     lines.append(
         f"\n---\n_Context: {ctx.total_tokens}/{ctx.budget_tokens} tokens "
