@@ -312,8 +312,6 @@ async def get_relevant_context(
         retrieve_kwargs["limit"] = limit
 
     async def _fetch_tips_async() -> list[str]:
-        if not include_tips:
-            return []
         try:
             tip_rows = await search_tips(
                 agent_id=agent_id,
