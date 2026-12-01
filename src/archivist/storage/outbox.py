@@ -239,14 +239,20 @@ class OutboxProcessor:
                 [now_iso, *ids],
             )
 
+        # Parse claimed rows first so corrupt JSON dead-letters immediately and
+        # consecutive same-collection QDRANT_DELETE / QDRANT_UPSERT events can
+        # be coalesced into batched Qdrant RPCs (INIT-032/SPEC-003).
+        parsed_events: list[tuple[str, EventType, dict[str, Any], int]] = []
         applied = 0
+        applied_ids: list[str] = []
         dead_count = 0
         for row in rows:
             event_id = row[0]
             retry_count = row[3] or 0
             try:
                 parsed_payload = json.loads(row[2])
-            except (json.JSONDecodeError, TypeError) as exc:
+                evt_type = EventType(row[1])
+            except (json.JSONDecodeError, TypeError, ValueError) as exc:
                 logger.error(
                     "outbox.drain: corrupt JSON payload — dead-lettering immediately",
                     extra={"event_id": event_id, "event_type": row[1], "error": str(exc)},
@@ -259,14 +265,28 @@ class OutboxProcessor:
                 dead_count += 1
                 m.inc(m.OUTBOX_DEAD_LETTER_TOTAL)
                 continue
+            if not isinstance(parsed_payload, dict):
+                await self._mark_dead(
+                    event_id,
+                    payload={},
+                    error="invalid payload JSON: expected object",
+                )
+                dead_count += 1
+                m.inc(m.OUTBOX_DEAD_LETTER_TOTAL)
+                continue
+            parsed_events.append((event_id, evt_type, parsed_payload, retry_count))
 
+        async def _apply_one(
+            event_id: str, evt_type: EventType, parsed_payload: dict[str, Any], retry_count: int
+        ) -> None:
+            nonlocal applied, dead_count
             try:
                 await self._apply_event(
                     event_id=event_id,
-                    event_type=EventType(row[1]),
+                    event_type=evt_type,
                     payload=parsed_payload,
                 )
-                await self._mark_applied(event_id)
+                applied_ids.append(event_id)
                 applied += 1
                 m.inc(m.OUTBOX_APPLIED_TOTAL)
             except Exception as exc:
@@ -275,7 +295,7 @@ class OutboxProcessor:
                     "outbox.drain: event failed",
                     extra={
                         "event_id": event_id,
-                        "event_type": row[1],
+                        "event_type": evt_type.value,
                         "attempt": new_retry,
                         "error": str(exc),
                     },
@@ -283,7 +303,7 @@ class OutboxProcessor:
                 if new_retry >= OUTBOX_MAX_RETRIES:
                     await self._mark_dead(
                         event_id,
-                        payload=parsed_payload if isinstance(parsed_payload, dict) else {},
+                        payload=parsed_payload,
                         error=str(exc),
                     )
                     dead_count += 1
@@ -294,6 +314,102 @@ class OutboxProcessor:
                         datetime.now(UTC).timestamp() + backoff, tz=UTC
                     ).isoformat()
                     await self._mark_failed(event_id, str(exc), new_retry, next_attempt)
+
+        # Coalesce consecutive same-collection QDRANT_DELETE or non-deferred
+        # QDRANT_UPSERT runs into single batched Qdrant HTTP calls; on any batch
+        # error, fall back to per-event replay to preserve exact dead-letter isolation.
+        idx = 0
+        n_events = len(parsed_events)
+        while idx < n_events:
+            event_id, evt_type, parsed_payload, retry_count = parsed_events[idx]
+            col = parsed_payload.get("collection")
+            if (
+                evt_type == EventType.QDRANT_DELETE
+                and col
+                and isinstance(parsed_payload.get("ids"), list)
+                and parsed_payload.get("ids")
+                and idx + 1 < n_events
+                and parsed_events[idx + 1][1] == EventType.QDRANT_DELETE
+                and parsed_events[idx + 1][2].get("collection") == col
+                and parsed_events[idx + 1][2].get("ids")
+            ):
+                run = []
+                combined_ids: list[str] = []
+                while (
+                    idx < n_events
+                    and parsed_events[idx][1] == EventType.QDRANT_DELETE
+                    and parsed_events[idx][2].get("collection") == col
+                    and isinstance(parsed_events[idx][2].get("ids"), list)
+                    and parsed_events[idx][2].get("ids")
+                    and len(combined_ids) < 500
+                ):
+                    run.append(parsed_events[idx])
+                    combined_ids.extend(parsed_events[idx][2]["ids"])
+                    idx += 1
+                try:
+                    await self._backend.delete(col, combined_ids)
+                    for eid, _, _, _ in run:
+                        applied_ids.append(eid)
+                        applied += 1
+                        m.inc(m.OUTBOX_APPLIED_TOTAL)
+                except Exception:
+                    for item in run:
+                        await _apply_one(*item)
+                continue
+
+            if (
+                evt_type == EventType.QDRANT_UPSERT
+                and col
+                and not parsed_payload.get("embed_deferred")
+                and isinstance(parsed_payload.get("points"), list)
+                and parsed_payload.get("points")
+                and idx + 1 < n_events
+                and parsed_events[idx + 1][1] == EventType.QDRANT_UPSERT
+                and parsed_events[idx + 1][2].get("collection") == col
+                and not parsed_events[idx + 1][2].get("embed_deferred")
+                and parsed_events[idx + 1][2].get("points")
+            ):
+                run = []
+                combined_raw: list[dict[str, Any]] = []
+                while (
+                    idx < n_events
+                    and parsed_events[idx][1] == EventType.QDRANT_UPSERT
+                    and parsed_events[idx][2].get("collection") == col
+                    and not parsed_events[idx][2].get("embed_deferred")
+                    and isinstance(parsed_events[idx][2].get("points"), list)
+                    and parsed_events[idx][2].get("points")
+                    and (not run or len(combined_raw) + len(parsed_events[idx][2]["points"]) <= 200)
+                ):
+                    run.append(parsed_events[idx])
+                    combined_raw.extend(parsed_events[idx][2]["points"])
+                    idx += 1
+                try:
+                    from qdrant_client.models import PointStruct
+
+                    _assert_upsert_namespace_safe(col, combined_raw)
+                    pts = [
+                        PointStruct(
+                            id=p["id"],
+                            vector=p["vector"],
+                            payload=p.get("payload"),
+                        )
+                        for p in combined_raw
+                    ]
+                    await self._backend.upsert(col, pts)
+                    for eid, _, _, _ in run:
+                        applied_ids.append(eid)
+                        applied += 1
+                        m.inc(m.OUTBOX_APPLIED_TOTAL)
+                except Exception:
+                    for item in run:
+                        await _apply_one(*item)
+                continue
+
+            await _apply_one(event_id, evt_type, parsed_payload, retry_count)
+            idx += 1
+
+        if applied_ids:
+            await self._mark_applied_batch(applied_ids)
 
         elapsed_ms = (time.monotonic() - t0) * 1000
         m.observe(m.OUTBOX_DRAIN_DURATION, elapsed_ms)
@@ -513,15 +629,29 @@ class OutboxProcessor:
 
         logger.debug("outbox._apply_event: %s %s applied", event_type, event_id)
 
-    async def _mark_applied(self, event_id: str) -> None:
-        """Set status='applied' for *event_id*."""
+    async def _mark_applied_batch(self, event_ids: list[str]) -> None:
+        """Set ``status='applied'`` and clear large vector payloads in one write lock.
+
+        INIT-032/SPEC-003: clearing ``payload`` to ``''`` on applied rows avoids
+        retaining multi-hundred-kilobyte embedding JSON blobs in SQLite/WAL for
+        ``OUTBOX_RETENTION_DAYS``, while batching eliminates per-row write commits.
+        """
+        if not event_ids:
+            return
         from archivist.storage.sqlite_pool import pool
 
+        now_iso = datetime.now(UTC).isoformat()
+        placeholders = ",".join("?" * len(event_ids))
         async with pool.write() as conn:
             await conn.execute(
-                "UPDATE outbox SET status='applied', last_attempt=? WHERE id=?",
-                (datetime.now(UTC).isoformat(), event_id),
+                f"UPDATE outbox SET status='applied', payload='', last_attempt=? "
+                f"WHERE id IN ({placeholders})",
+                [now_iso, *event_ids],
             )
+
+    async def _mark_applied(self, event_id: str) -> None:
+        """Set status='applied' for *event_id*."""
+        await self._mark_applied_batch([event_id])
 
     async def _mark_failed(
         self,

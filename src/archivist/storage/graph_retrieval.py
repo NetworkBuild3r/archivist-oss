@@ -398,6 +398,72 @@ def apply_temporal_decay(
     return results
 
 
+def apply_recency_tiebreaker(
+    results: list[dict],
+    *,
+    temporal_intent: str = "",
+    band_ratio: float = 0.90,
+    max_bonus: float = 0.03,
+) -> list[dict]:
+    """Apply a bounded, corpus-relative recency tie-breaker among close candidates.
+
+    INIT-032/SPEC-001: when ``TEMPORAL_DECAY_HALFLIFE_DAYS`` is 0 (default),
+    dated memories that represent superseding updates (e.g. an updated value on
+    a later session) often tie on semantic/BM25 score with the earlier stale
+    session.  This tie-breaker operates *only* when ``temporal_intent != "historical"``
+    and *only* across dated candidates whose scores sit within ``band_ratio`` of
+    the top candidate, adding a tiny linear bonus in ``[0, max_bonus]`` scaled
+    between the oldest and newest ``content_date`` in that band.
+
+    Properties:
+    - Never penalizes archival corpora against wall-clock ``now`` (100% relative
+      to the candidate set's own ``content_date`` span).
+    - Bounded by ``max_bonus`` so a weaker newer distractor cannot leapfrog a
+      clearly more relevant older memory.
+    - Complete no-op when fewer than 2 dated candidates exist or all share one date.
+    """
+    if not results or temporal_intent == "historical" or max_bonus <= 0:
+        return results
+
+    top_score = max((float(r.get("score") or 0.0) for r in results), default=0.0)
+    if top_score <= 0.0:
+        return results
+
+    floor_score = top_score * band_ratio
+    dated_entries: list[tuple[dict, int]] = []
+    for r in results:
+        if float(r.get("score") or 0.0) < floor_score:
+            continue
+        cdate = str(r.get("content_date") or "").strip()
+        if len(cdate) < 10:
+            continue
+        try:
+            ordinal = datetime.strptime(cdate[:10], "%Y-%m-%d").date().toordinal()
+        except ValueError:
+            continue
+        dated_entries.append((r, ordinal))
+
+    if len(dated_entries) < 2:
+        return results
+
+    min_ord = min(o for _, o in dated_entries)
+    max_ord = max(o for _, o in dated_entries)
+    span = max_ord - min_ord
+    if span <= 0:
+        return results
+
+    effective_bonus = max_bonus * 1.33 if temporal_intent == "recency" else max_bonus
+    for r, ordinal in dated_entries:
+        rel = (ordinal - min_ord) / span
+        bonus = round(effective_bonus * rel, 6)
+        if bonus > 0:
+            r["score"] = float(r.get("score") or 0.0) + bonus
+            r["recency_tiebreak_bonus"] = bonus
+
+    results.sort(key=lambda x: x.get("score", 0), reverse=True)
+    return results
+
+
 _MAX_GRAPH_SYNTHETIC_HITS = 20
 
 
