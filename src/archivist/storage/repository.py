@@ -510,6 +510,7 @@ class StorageRepository(Protocol):
         scope_id: str | None = None,
         limit: int = 50,
         include_suppressed: bool = False,
+        include_quarantined: bool = False,
     ) -> ScopeInventory:
         """Return counts and recent chunks for *tenant_id* and optional *scope_id*."""
         ...

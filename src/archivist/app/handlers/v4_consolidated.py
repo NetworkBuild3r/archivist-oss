@@ -334,6 +334,9 @@ async def _handle_memory_save(arguments: dict[str, Any]) -> list[TextContent]:
             return error_response(
                 {"error": "content_required", "detail": "content is required for action='save'"}
             )
+        raw_extra = arguments.get("params")
+        extra: dict[str, Any] = raw_extra if isinstance(raw_extra, dict) else {}
+        explicit_entities = extra.get("entities") or arguments.get("entities")
         payload = _merge_params(
             arguments,
             {
@@ -341,6 +344,7 @@ async def _handle_memory_save(arguments: dict[str, Any]) -> list[TextContent]:
                 "namespace": arguments.get("namespace"),
                 "memory_type": arguments.get("kind", "fact"),
                 "tags": arguments.get("tags"),
+                "entities": explicit_entities,
             },
         )
         return await _invoke(STORAGE_HANDLERS, "archivist_store", payload)
@@ -447,6 +451,7 @@ async def _handle_memory_inspect(arguments: dict[str, Any]) -> list[TextContent]
                 "scope": arguments.get("scope"),
                 "memory_id": arguments.get("memory_id"),
                 "limit": arguments.get("limit", 20),
+                "include_quarantined": view == "quarantine",
             }
         )
 

@@ -541,13 +541,15 @@ async def _extract_and_store_entities(
     _auto_entities = _auto_hints.get("entities", [])
     _needle_entities = extract_needle_entities(text)
 
+    from archivist.security.firewall import sanitize_index_label
+
     _extracted_conf = DEFAULT_CONFIDENCE_BY_ACTOR_TYPE.get("extracted", 0.5)
     _extracted_fact_kw = dict(fact_kw, confidence=_extracted_conf, provenance="deterministic")
     valid_entities: list[tuple[str, str]] = []
     for ent in _auto_entities + _needle_entities:
-        ename = ent["name"].strip()
-        if ename and ename != agent_id:
-            valid_entities.append((ename, ent.get("type", "unknown")))
+        safe_ename = sanitize_index_label(str(ent.get("name", "")), max_len=80)
+        if safe_ename and safe_ename != agent_id:
+            valid_entities.append((safe_ename, ent.get("type", "unknown")))
 
     if valid_entities:
         # INIT-034/SPEC-003: batch all auto-extracted entity upserts + facts into
@@ -779,11 +781,31 @@ def _emit_ack_hard_skip(gate: str, *, namespace: str, ack_budget) -> None:
 
 
 async def _handle_store(arguments: dict) -> list[TextContent]:
+    from archivist.security.firewall import sanitize_index_label, screen_and_sanitize
+
     _t_store = time.monotonic()
-    text = arguments["text"]
+    raw_text = arguments["text"]
+    fw_res = screen_and_sanitize(raw_text)
+    text = fw_res.text
+    text_quarantined = fw_res.quarantined
     agent_id = arguments["agent_id"]
     namespace = arguments.get("namespace", "") or get_namespace_for_agent(agent_id)
-    entity_names = arguments.get("entities", [])
+    raw_entity_names = arguments.get("entities", []) or []
+    entity_names: list[str] = []
+    for raw_ename in raw_entity_names:
+        safe_ename = sanitize_index_label(str(raw_ename), max_len=80)
+        if safe_ename:
+            entity_names.append(safe_ename)
+    raw_tags = arguments.get("tags")
+    if isinstance(raw_tags, list) and not text_quarantined:
+        from archivist.write.pre_extractor import extract_index_entities
+
+        if not entity_names:
+            # Merge explicit tags + deterministic plain-prose entities together so
+            # memory_save(tags=[...]) never skips prose entity extraction (INIT-036/SPEC-005).
+            for ent in extract_index_entities(text, tags=[str(t) for t in raw_tags], limit=12):
+                if ent["name"] not in entity_names and ent["name"] != agent_id:
+                    entity_names.append(ent["name"])
     importance = arguments.get("importance_score", 0.5)
     retention = arguments.get("retention_class", "standard")
     force_skip = bool(arguments.get("force_skip_conflict_check", False))
@@ -831,6 +853,7 @@ async def _handle_store(arguments: dict) -> list[TextContent]:
             source_trace=source_trace,
             provenance=provenance,
             t_store=_t_store,
+            quarantined=text_quarantined,
         )
     except RuntimeError as exc:
         # Fail-fast when the graph pool was never initialized — do not wait on Qdrant.
@@ -872,6 +895,7 @@ async def _handle_store_inner(
     source_trace: SourceTrace,
     provenance: dict,
     t_store: float,
+    quarantined: bool = False,
 ) -> list[TextContent]:
     """Durable store body after RBAC (INIT-003/SPEC-004 ack path)."""
     from archivist.core.config import STORE_ACK_BUDGET_MS
@@ -998,7 +1022,11 @@ async def _handle_store_inner(
         or getattr(_entity_backend, "_pool", None) is not None
     )
 
-    if entity_names:
+    if quarantined:
+        # INIT-036/SPEC-003: quarantined prompt-injection payloads must not create
+        # active graph entities/facts visible to archivist_index or archivist_wake_up.
+        _auto_hints = pre_extract(text)
+    elif entity_names:
         if _entity_pool_ready:
             async with _entity_backend.write() as _raw_econn:
                 _econn: Any = _raw_econn
@@ -1024,8 +1052,8 @@ async def _handle_store_inner(
                     actor_type=actor_type,
                 )
                 await add_fact(eid, text[:200], f"explicit/{agent_id}", agent_id, **_fact_kw)
-
-    if not entity_names:
+        _auto_hints = pre_extract(text)
+    else:
         if _entity_pool_ready:
             async with _entity_backend.write() as _raw_econn2:
                 _econn2: Any = _raw_econn2
@@ -1067,8 +1095,6 @@ async def _handle_store_inner(
                 actor_type=actor_type,
                 fact_kw=_fact_kw,
             )
-    else:
-        _auto_hints = pre_extract(text)
 
     thought_type = (arguments.get("thought_type") or "").strip()
     if not thought_type:

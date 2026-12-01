@@ -1263,6 +1263,7 @@ class PostgresRepository:
         scope_id: str | None = None,
         limit: int = 50,
         include_suppressed: bool = False,
+        include_quarantined: bool = False,
     ) -> ScopeInventory:
         tid = (tenant_id or "").strip()
         if not tid:
@@ -1277,6 +1278,9 @@ class PostgresRepository:
             effective_scope = sid
         base_where = " AND ".join(where_parts)
         list_where = base_where + ("" if include_suppressed else " AND suppressed = 0")
+        chunk_where = list_where + (
+            "" if include_quarantined else " AND trust_tier != 'T3_QUARANTINED'"
+        )
         limit_idx = len(params) + 1
 
         pool = self._require_pool()
@@ -1334,7 +1338,7 @@ class PostgresRepository:
                 *params,
             )
             chunk_rows = await conn.fetch(
-                f"SELECT * FROM v3_chunks WHERE {list_where} "
+                f"SELECT * FROM v3_chunks WHERE {chunk_where} "
                 f"ORDER BY ingested_at DESC LIMIT ${limit_idx}",
                 *params,
                 max(1, int(limit)),

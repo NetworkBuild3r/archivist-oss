@@ -148,8 +148,21 @@ def create_mcp_server(name: str = "archivist") -> Server:
 
     @srv.read_resource()
     async def read_resource(uri: AnyUrl) -> str:
+        import time
+
         await _sync_session_metadata(srv)
-        return await asyncio.to_thread(read_resource_uri, uri)
+        t0 = time.monotonic()
+        ctx = get_request_context()
+        try:
+            return await asyncio.to_thread(read_resource_uri, uri)
+        finally:
+            dur = round((time.monotonic() - t0) * 1000.0, 1)
+            logger.info(
+                "resource.read uri=%s caller=%s duration_ms=%.1f",
+                str(uri),
+                (ctx.principal_id or "")[:64],
+                dur,
+            )
 
     @srv.list_prompts()
     async def list_prompts() -> list[Prompt]:

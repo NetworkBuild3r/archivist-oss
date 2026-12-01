@@ -4,13 +4,15 @@ Quick reference for **55** MCP tools exposed by the Archivist server. For full p
 
 ## Tool profiles (`ARCHIVIST_TOOL_PROFILE`)
 
-<!-- INIT-003/SPEC-003; INIT-012/SPEC-005 -->
+<!-- INIT-003/SPEC-003; INIT-012/SPEC-005; INIT-029/SPEC-005; INIT-036/SPEC-005 -->
 
-`list_tools` / `call_tool` honor **`ARCHIVIST_TOOL_PROFILE`** (default **`core`**):
+`list_tools` / `call_tool` honor **`ARCHIVIST_TOOL_PROFILE`** (default **`coding`**):
 
 | Profile | Surface |
 |---------|---------|
-| `core` | Coach-path tools only: `archivist_store`, `archivist_search`, `archivist_get_context`, `archivist_index`, `archivist_delete` (forget path), plus small helpers (`archivist_health_dashboard`, `archivist_namespaces`, `archivist_get_reference_docs`). ≤12 tools. |
+| `coding` | **Default** pruned 5-tool v3 coding surface (<900 schema tokens): `memory_context`, `memory_save`, `memory_search`, `memory_forget`, `memory_inspect` (plus zero-schema-token `archivist://` resources & prompts). |
+| `fleet` | Consolidated 5-tool multi-agent surface (<1,200 schema tokens): `memory_recall`, `memory_save`, `memory_forget`, `memory_inspect`, `memory_workflow` (plus role-gated `archivist_access`). |
+| `core` | Legacy coach-path tools: `archivist_store`, `archivist_search`, `archivist_get_context`, `archivist_index`, `archivist_delete` (forget path), plus small helpers (`archivist_health_dashboard`, `archivist_namespaces`, `archivist_get_reference_docs`). ≤12 tools. |
 | `ops` | Operator-oriented set — currently equals **full** (no unfinished ops-hidden wedge). Includes **`archivist_share_*`** (Diff #5 / [ADR-009](adr/ADR-009-native-multi-agent-coordination.md)), **`archivist_map_*`** (Diff #4 / [ADR-011](adr/ADR-011-memory-as-product-mcp.md)), and **`archivist_checkpoint_*`** (Diff #7 / [ADR-012](adr/ADR-012-checkpoint-time-travel.md)). |
 | `full` | Entire registry. |
 

@@ -730,21 +730,35 @@ async def _handle_index(arguments: dict) -> list[TextContent]:
     INIT-004/SPEC-003: dual shape ``{markdown, map}`` under one tool — navigational
     pointers + search hints only (ADR-004 GR-CE-001). No synchronous LLM
     (GR-CE-002). INIT-003/SPEC-006: live rebuild each call (no index TTL).
+    INIT-036/SPEC-001: fail-closed caller & RBAC enforcement under active RBAC
+    or verified zero-trust authentication (no bypass when ``agent_id`` omitted).
     """
-    agent_id = arguments.get("agent_id", "")
-    namespace = arguments.get("namespace", "")
+    caller = resolve_caller(arguments)
+    namespace = (arguments.get("namespace") or "").strip()
 
-    if not namespace and agent_id:
-        namespace = get_namespace_for_agent(agent_id)
-
-    if namespace and agent_id and not is_permissive_mode():
-        denied = require_rbac(agent_id, "read", namespace)
+    if not is_permissive_mode():
+        if err := require_caller(caller):
+            return err
+        if not caller:
+            return error_response(
+                {
+                    "error": "caller_required",
+                    "reason": (
+                        "agent_id is required — Archivist needs to know which agent "
+                        "is making this call."
+                    ),
+                }
+            )
+        if not namespace:
+            namespace = get_namespace_for_agent(caller)
+        target_ns = namespace or "*"
+        denied = require_rbac(caller, "read", target_ns)
         if denied:
             return denied
+    elif not namespace and caller:
+        namespace = get_namespace_for_agent(caller)
 
-    payload = await build_namespace_index_payload(
-        namespace, agent_ids=[agent_id] if agent_id else None
-    )
+    payload = await build_namespace_index_payload(namespace, agent_ids=[caller] if caller else None)
     return success_response(payload)
 
 
@@ -872,22 +886,36 @@ async def _handle_entity_brief(arguments: dict) -> list[TextContent]:
 
 async def _handle_wake_up(arguments: dict) -> list[TextContent]:
     """Session bootstrap — return compact identity + critical facts + TOC."""
-    agent_id = arguments.get("agent_id", "")
-    namespace = arguments.get("namespace", "")
+    caller = resolve_caller(arguments)
+    namespace = (arguments.get("namespace") or "").strip()
 
-    if not namespace and agent_id:
-        namespace = get_namespace_for_agent(agent_id)
-
-    if namespace and agent_id and not is_permissive_mode():
-        denied = require_rbac(agent_id, "read", namespace)
+    if not is_permissive_mode():
+        if err := require_caller(caller):
+            return err
+        if not caller:
+            return error_response(
+                {
+                    "error": "caller_required",
+                    "reason": (
+                        "agent_id is required — Archivist needs to know which agent "
+                        "is making this call."
+                    ),
+                }
+            )
+        if not namespace:
+            namespace = get_namespace_for_agent(caller)
+        target_ns = namespace or "*"
+        denied = require_rbac(caller, "read", target_ns)
         if denied:
             return denied
+    elif not namespace and caller:
+        namespace = get_namespace_for_agent(caller)
 
-    ctx = await get_cached_wake_up(namespace, agent_id=agent_id)
+    ctx = await get_cached_wake_up(namespace, agent_id=caller)
     if not ctx:
-        ctx = await cache_wake_up(namespace, agent_id=agent_id)
+        ctx = await cache_wake_up(namespace, agent_id=caller)
 
-    return [TextContent(type="text", text=format_wake_up_text(ctx, agent_id=agent_id))]
+    return [TextContent(type="text", text=format_wake_up_text(ctx, agent_id=caller))]
 
 
 # ---------------------------------------------------------------------------

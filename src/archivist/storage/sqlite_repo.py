@@ -1520,6 +1520,7 @@ class SqliteRepository:
         scope_id: str | None,
         limit: int,
         include_suppressed: bool,
+        include_quarantined: bool = False,
     ) -> ScopeInventory:
         tid = (tenant_id or "").strip()
         if not tid:
@@ -1534,6 +1535,9 @@ class SqliteRepository:
             effective_scope = sid
         base_where = " AND ".join(where_parts)
         list_where = base_where + ("" if include_suppressed else " AND suppressed = 0")
+        chunk_where = list_where + (
+            "" if include_quarantined else " AND trust_tier != 'T3_QUARANTINED'"
+        )
 
         with self._read_lock:
             rconn = self._rconn()
@@ -1587,7 +1591,7 @@ class SqliteRepository:
                 params,
             ).fetchall()
             chunk_rows = rconn.execute(
-                f"SELECT * FROM v3_chunks WHERE {list_where} ORDER BY ingested_at DESC LIMIT ?",
+                f"SELECT * FROM v3_chunks WHERE {chunk_where} ORDER BY ingested_at DESC LIMIT ?",
                 [*params, max(1, int(limit))],
             ).fetchall()
 
@@ -1612,6 +1616,7 @@ class SqliteRepository:
         scope_id: str | None = None,
         limit: int = 50,
         include_suppressed: bool = False,
+        include_quarantined: bool = False,
     ) -> ScopeInventory:
         return await asyncio.to_thread(
             self._list_scope_inventory_sync,
@@ -1619,6 +1624,7 @@ class SqliteRepository:
             scope_id=scope_id,
             limit=limit,
             include_suppressed=include_suppressed,
+            include_quarantined=include_quarantined,
         )
 
     # ------------------------------------------------------------------

@@ -683,3 +683,44 @@ def frame_memories(memories: Sequence[dict[str, Any]]) -> str:
         for m in memories
     ]
     return "\n\n".join(blocks)
+
+
+_CONTROL_WS_RE = re2.compile(r"[\x00-\x1f\x7f\r\n\t]+")
+_MULTI_SPACE_RE = re2.compile(r" {2,}")
+
+
+def sanitize_index_label(value: str, *, max_len: int = 80) -> str | None:
+    """Sanitize a short index label (entity name, tag, or L0 summary) (INIT-036/SPEC-003).
+
+    - Strips invisible Unicode steganography characters and collapses control whitespace.
+    - Screens via :class:`MemoryFirewall`; returns ``None`` if injection or steganography
+      is detected so adversarial directives never appear verbatim in any index surface.
+    - Redacts any secret/PII match, escapes embedded ``<archivist_memory`` tags, and
+      bounds length to *max_len*.
+    """
+    raw = str(value or "")
+    if not raw.strip():
+        return None
+    fw_res = default_firewall().scan(raw, trust_tier=TrustTier.T1_AGENT)
+    if fw_res.quarantined:
+        return None
+    cleaned = _escape_memory_body(fw_res.text)
+    cleaned = str(_CONTROL_WS_RE.sub(" ", cleaned))
+    cleaned = str(_MULTI_SPACE_RE.sub(" ", cleaned)).strip().strip("\"'`")
+    if not cleaned:
+        return None
+    if len(cleaned) > max_len:
+        cleaned = cleaned[: max_len - 1].rstrip() + "…"
+    return cleaned
+
+
+def frame_index_markdown(markdown: str, *, scope: str = "") -> str:
+    """Wrap navigational index markdown in canonical untrusted-data framing (INIT-036/SPEC-003)."""
+    eff_scope = (scope or "all").strip() or "all"
+    return frame_memory(
+        markdown,
+        memory_id=f"index:{eff_scope}",
+        trust_tier=TrustTier.T2_EXTERNAL,
+        actor="index",
+        scope=eff_scope,
+    )
