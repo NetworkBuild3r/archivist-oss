@@ -652,12 +652,15 @@ class LocalMemoryStore:
         with self._write_lock:
             wconn = self._require_write_conn()
             existing = wconn.execute(
-                "SELECT id, scope_id FROM memory_chunks WHERE id = ?",
+                "SELECT id, scope_id, content, tags_json FROM memory_chunks WHERE id = ?",
                 (memory_id,),
             ).fetchone()
             if existing is None:
                 return {"memory_id": memory_id, "mode": norm_mode, "affected": 0, "found": False}
 
+            existing_scope = str(existing["scope_id"])
+            existing_content = str(existing["content"] or "")
+            existing_tags = json.loads(existing["tags_json"] or "[]")
             now_iso = datetime.now(UTC).isoformat()
             try:
                 with wconn:
@@ -682,6 +685,33 @@ class LocalMemoryStore:
                             "WHERE id = ?",
                             (reason or "user_suppressed", now_iso, memory_id),
                         )
+                    # Prune orphaned entities from the forgotten chunk so suppressed/deleted
+                    # tokens never linger as zombies in archivist://index/* (INIT-036/SPEC-005).
+                    from archivist.write.pre_extractor import extract_index_entities
+
+                    forgotten_ents = extract_index_entities(
+                        existing_content,
+                        tags=[str(t) for t in existing_tags]
+                        if isinstance(existing_tags, list)
+                        else None,
+                        limit=12,
+                    )
+                    for ent in forgotten_ents:
+                        low_name = ent["name"].lower()
+                        still_ref = wconn.execute(
+                            "SELECT 1 FROM memory_chunks "
+                            "WHERE scope_id = ? AND suppressed = 0 AND expired_at IS NULL "
+                            "AND trust_tier != ? "
+                            "AND (instr(lower(content), ?) > 0 OR instr(lower(tags_json), ?) > 0) "
+                            "LIMIT 1",
+                            (existing_scope, TrustTier.T3_QUARANTINED.value, low_name, low_name),
+                        ).fetchone()
+                        if still_ref is None:
+                            wconn.execute(
+                                "DELETE FROM entities "
+                                "WHERE tenant_id = 'local' AND scope_id = ? AND lower(name) = ?",
+                                (existing_scope, low_name),
+                            )
                 self.vector_index.on_commit()
             except Exception:
                 self.vector_index.on_rollback()
@@ -1059,10 +1089,12 @@ class LocalMemoryStore:
             if len(compact_memories) >= eff_limit:
                 break
 
+        active_scopes_with_memories = {m["scope"] for m in compact_memories}
         entities_out: list[dict[str, str]] = []
         seen_ent: set[str] = set()
         for er in ent_rows:
-            if not _scope_allowed(str(er["scope_id"])):
+            esid = str(er["scope_id"])
+            if not _scope_allowed(esid) or esid not in active_scopes_with_memories:
                 continue
             safe_name = sanitize_index_label(str(er["name"]), max_len=60)
             if not safe_name:

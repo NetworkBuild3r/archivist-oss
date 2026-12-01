@@ -413,6 +413,31 @@ class TestSpec005DeterministicMemorySaveIndexing:
         assert "PaymentService" in names
         assert POISON_PAYLOAD not in names
 
+    def test_forget_suppress_and_delete_prune_entities_from_index(
+        self, local_store: LocalMemoryStore
+    ):
+        scope = "repo:github.com/acme/zombie-check"
+        sup = local_store.save_memory(
+            "Temporary rollout flag SUPPRESS_ZOMBIE_TOKEN_ALPHA_771 enabled.",
+            scope=scope,
+            kind="fact",
+        )
+        before = json.loads(read_resource_uri("archivist://index/all"))
+        assert "SUPPRESS_ZOMBIE_TOKEN_ALPHA_771" in json.dumps(before)
+
+        local_store.forget_memory(sup.memory_id, mode="suppress", reason="test")
+        after_sup = json.loads(read_resource_uri("archivist://index/all"))
+        assert "SUPPRESS_ZOMBIE_TOKEN_ALPHA_771" not in json.dumps(after_sup)
+
+        hard = local_store.save_memory(
+            "Ephemeral token HARD_DELETE_ZOMBIE_BETA_882 stored.",
+            scope=scope,
+            kind="fact",
+        )
+        local_store.forget_memory(hard.memory_id, mode="delete", reason="test")
+        after_del = json.loads(read_resource_uri("archivist://index/all"))
+        assert "HARD_DELETE_ZOMBIE_BETA_882" not in json.dumps(after_del)
+
     async def test_v4_fleet_memory_save_forwards_explicit_entities(self):
         captured: dict[str, object] = {}
 
