@@ -378,7 +378,7 @@ class OutboxProcessor:
                     and not parsed_events[idx][2].get("embed_deferred")
                     and isinstance(parsed_events[idx][2].get("points"), list)
                     and parsed_events[idx][2].get("points")
-                    and (not run or len(combined_raw) + len(parsed_events[idx][2]["points"]) <= 200)
+                    and (not run or len(combined_raw) + len(parsed_events[idx][2]["points"]) <= 400)
                 ):
                     run.append(parsed_events[idx])
                     combined_raw.extend(parsed_events[idx][2]["points"])
@@ -464,7 +464,7 @@ class OutboxProcessor:
                 await asyncio.wait_for(self._wakeup.wait(), timeout=OUTBOX_DRAIN_INTERVAL)
                 # Brief coalesce window so concurrent burst writes batch together
                 # instead of contending one-by-one on the SQLite write lock.
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(0.015)
             except TimeoutError:
                 pass
 

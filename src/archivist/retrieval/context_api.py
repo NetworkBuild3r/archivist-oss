@@ -311,7 +311,31 @@ async def get_relevant_context(
     if limit is not None:
         retrieve_kwargs["limit"] = limit
 
-    retrieval_result = await recursive_retrieve(**retrieve_kwargs)
+    async def _fetch_tips_async() -> list[str]:
+        try:
+            tip_rows = await search_tips(
+                agent_id=agent_id,
+                limit=5,
+                query=task_description or "",
+                record_usage=True,
+            )
+            return tip_rows_to_strings(tip_rows)
+        except Exception as e:
+            logger.debug("tips fetch failed: %s", e)
+            return []
+
+    # INIT-034/SPEC-004: overlap procedural tips lookup with recursive_retrieve
+    # so SQLite tip search never adds serial latency to get_relevant_context().
+    if include_tips:
+        import asyncio
+
+        retrieval_result, tips = await asyncio.gather(
+            recursive_retrieve(**retrieve_kwargs),
+            _fetch_tips_async(),
+        )
+    else:
+        retrieval_result = await recursive_retrieve(**retrieve_kwargs)
+        tips = []
 
     raw_sources = retrieval_result.get("sources", [])
     answer = retrieval_result.get("answer", "")
@@ -400,21 +424,7 @@ async def get_relevant_context(
         except Exception as e:
             logger.debug("graph_facts extraction failed: %s", e)
 
-    # --- Step 5: fetch procedural tips ---
-    # INIT-007/SPEC-002: map tip_text (SQLite) via tip_rows_to_strings
-    # INIT-007/SPEC-003: pass task_description for conditioned recall + usage
-    tips: list[str] = []
-    if include_tips:
-        try:
-            tip_rows = await search_tips(
-                agent_id=agent_id,
-                limit=5,
-                query=task_description or "",
-                record_usage=True,
-            )
-            tips = tip_rows_to_strings(tip_rows)
-        except Exception as e:
-            logger.debug("tips fetch failed: %s", e)
+    # --- Step 5: procedural tips already fetched concurrently in Step 1 ---
 
     # --- Build output ---
     chunks = [

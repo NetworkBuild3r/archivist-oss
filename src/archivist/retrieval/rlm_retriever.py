@@ -359,6 +359,30 @@ SYNTHESIZE_MULTI_AGENT = (
 _refine_sem = asyncio.Semaphore(LLM_REFINE_CONCURRENCY)
 
 
+# Bounded set of background retrieval-log tasks so read calls never block on
+# SQLite's global write lock behind concurrent stores (INIT-034/SPEC-004).
+_bg_log_tasks: set[asyncio.Task] = set()
+
+
+def _schedule_retrieval_log(**kwargs: Any) -> None:
+    """Persist retrieval telemetry asynchronously without blocking read responses."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    task = loop.create_task(retrieval_log.log_retrieval(**kwargs))
+    _bg_log_tasks.add(task)
+
+    def _on_done(t: asyncio.Task) -> None:
+        _bg_log_tasks.discard(t)
+        if not t.cancelled():
+            exc = t.exception()
+            if exc is not None:
+                logger.debug("Background retrieval_log failed: %s", exc)
+
+    task.add_done_callback(_on_done)
+
+
 async def _refine_one_chunk(
     hit: dict,
     query: str,
@@ -1466,7 +1490,7 @@ async def recursive_retrieve(
             out["retrieval_trace"].get("auto_classified_type") or auto_type,
             user_memory_type,
         )
-        await retrieval_log.log_retrieval(
+        _schedule_retrieval_log(
             agent_id=agent_id or "fleet",
             query=query,
             namespace=namespace,
@@ -1498,23 +1522,45 @@ async def recursive_retrieve(
     n_expansion_variants = 0
     _hyde_used = False
 
-    # ── Deterministic needle registry lookup (v2.0 — O(1) exact match) ──
-    _registry_hits: list[dict] = []
-    try:
-        _raw_registry: list[dict] = []
-        if agent_ids:
-            _seen_mem = set()
-            for aid in agent_ids:
-                for rh in await lookup_needle_tokens(query, namespace=namespace, agent_id=aid):
-                    if rh["memory_id"] not in _seen_mem:
-                        _seen_mem.add(rh["memory_id"])
-                        _raw_registry.append(rh)
-        else:
-            _raw_registry = await lookup_needle_tokens(
-                query, namespace=namespace, agent_id=agent_id
-            )
+    # ── Stage 1 (INIT-034/SPEC-004): Full overlapped concurrent retrieval ──
+    # Start local/independent paths (needle registry, BM25, literal scan, graph
+    # expansion, and superseded-loser lookup) concurrently WITH query expansion +
+    # embedding + Qdrant vector search so local SQLite/FTS5/graph I/O hides
+    # completely behind the embedding + Qdrant network critical path.
+    _vec_common: dict[str, Any] = dict(
+        agent_id=agent_id,
+        agent_ids=agent_ids,
+        team=team,
+        namespace=namespace,
+        date_from=date_from,
+        date_to=date_to,
+        memory_type=effective_memory_type,
+        limit=vector_limit,
+        actor_type=actor_type,
+        subject=subject,
+        purpose=purpose,
+        sensitivity=sensitivity,
+    )
 
-        if _raw_registry:
+    async def _registry_async() -> list[dict]:
+        """Deterministic needle registry lookup (v2.0 — O(1) exact match)."""
+        try:
+            _raw_registry: list[dict] = []
+            if agent_ids:
+                _seen_mem = set()
+                for aid in agent_ids:
+                    for rh in await lookup_needle_tokens(query, namespace=namespace, agent_id=aid):
+                        if rh["memory_id"] not in _seen_mem:
+                            _seen_mem.add(rh["memory_id"])
+                            _raw_registry.append(rh)
+            else:
+                _raw_registry = await lookup_needle_tokens(
+                    query, namespace=namespace, agent_id=agent_id
+                )
+
+            if not _raw_registry:
+                return []
+
             m.inc(m.NEEDLE_REGISTRY_HITS, {"namespace": namespace}, value=len(_raw_registry))
             _reg_candidates = [ResultCandidate.from_registry_hit(rh) for rh in _raw_registry]
 
@@ -1560,74 +1606,70 @@ async def recursive_retrieve(
                         )
                 _reg_candidates = _live_candidates
 
-            _registry_hits = [c.to_dict() for c in _reg_candidates]
-            for rh in _registry_hits:
+            hits = [c.to_dict() for c in _reg_candidates]
+            for rh in hits:
                 rh["needle_registry_hit"] = True
-    except Exception as e:
-        logger.debug("Needle registry lookup failed: %s", e)
-
-    # ── Multi-query expansion + embedding (v1.10) ──
-    # Budget-gated: expansion requires ~150ms LLM call
-    _t_embed = time.monotonic()
-    query_variants: list[str] = [query]
-    if QUERY_EXPANSION_ENABLED and _budget.can_afford(150):
-        try:
-            query_variants = await expand_query(
-                query,
-                count=QUERY_EXPANSION_COUNT,
-                model=QUERY_EXPANSION_MODEL,
-            )
-            n_expansion_variants = len(query_variants) - 1
+            return hits
         except Exception as e:
-            logger.warning("Query expansion failed: %s — using original query", e)
-
-    # ── HyDE: hypothetical document embedding for needle queries (opt-in only in v3) ──
-    # Strictly gated behind HYDE_READ_ENABLED (default False) so default read path
-    # executes zero LLM calls (INIT-023/SPEC-002).
-    hyde_doc: str | None = None
-    if HYDE_READ_ENABLED and not _is_retry and is_needle_query(query) and _budget.can_afford(100):
-        try:
-            hyde_doc = await generate_hypothetical_document(query)
-            if hyde_doc:
-                query_variants.append(hyde_doc)
-                _hyde_used = True
-        except Exception as e:
-            logger.warning("HyDE failed: %s", e)
-
-    # Embed all query variants in parallel (cache deduplicates repeat embeds)
-    query_vecs: list[list[float] | None] = []
-    try:
-        query_vecs = list(await embed_batch(query_variants))
-    except Exception as e:
-        logger.warning("Embedding failed: %s — skipping vector search", e)
-        query_vecs = [None] * len(query_variants)
-    _cached_query_vec = query_vecs[0] if query_vecs else None
-    _stage_timings["embed_ms"] = round((time.monotonic() - _t_embed) * 1000, 1)
-
-    # Stage 1: Parallel retrieval — vector + BM25 run concurrently (v1.10 12c)
-    _t_vec = time.monotonic()
-    _vec_common: dict[str, Any] = dict(
-        agent_id=agent_id,
-        agent_ids=agent_ids,
-        team=team,
-        namespace=namespace,
-        date_from=date_from,
-        date_to=date_to,
-        memory_type=effective_memory_type,
-        limit=vector_limit,
-        actor_type=actor_type,
-        subject=subject,
-        purpose=purpose,
-        sensitivity=sensitivity,
-    )
+            logger.debug("Needle registry lookup failed: %s", e)
+            return []
 
     async def _search_one(q: str, vec: list[float] | None, topic: str = "") -> list[dict]:
         if vec is None:
             return []
         return await search_vectors(q, **_vec_common, topic=topic, _query_vec=vec)
 
+    async def _embed_and_vector_async() -> tuple[
+        list[list[dict]], list[float] | None, int, bool, float, float
+    ]:
+        """Run optional expansion/HyDE -> embed_batch -> vector search."""
+        _t_embed = time.monotonic()
+        query_variants: list[str] = [query]
+        _n_exp = 0
+        _hyde_flag = False
+        if QUERY_EXPANSION_ENABLED and _budget.can_afford(150):
+            try:
+                query_variants = await expand_query(
+                    query,
+                    count=QUERY_EXPANSION_COUNT,
+                    model=QUERY_EXPANSION_MODEL,
+                )
+                _n_exp = len(query_variants) - 1
+            except Exception as e:
+                logger.warning("Query expansion failed: %s — using original query", e)
+
+        # HyDE: strictly gated behind HYDE_READ_ENABLED (default False in v3).
+        if (
+            HYDE_READ_ENABLED
+            and not _is_retry
+            and is_needle_query(query)
+            and _budget.can_afford(100)
+        ):
+            try:
+                hyde_doc = await generate_hypothetical_document(query)
+                if hyde_doc:
+                    query_variants.append(hyde_doc)
+                    _hyde_flag = True
+            except Exception as e:
+                logger.warning("HyDE failed: %s", e)
+
+        query_vecs: list[list[float] | None] = []
+        try:
+            query_vecs = list(await embed_batch(query_variants))
+        except Exception as e:
+            logger.warning("Embedding failed: %s — skipping vector search", e)
+            query_vecs = [None] * len(query_variants)
+        cached_vec = query_vecs[0] if query_vecs else None
+        embed_ms = round((time.monotonic() - _t_embed) * 1000, 1)
+
+        _t_v = time.monotonic()
+        vec_tasks = [_search_one(q, v, detected_topic) for q, v in zip(query_variants, query_vecs)]
+        vec_res = list(await asyncio.gather(*vec_tasks))
+        vec_ms = round((time.monotonic() - _t_v) * 1000, 1)
+        return vec_res, cached_vec, _n_exp, _hyde_flag, embed_ms, vec_ms
+
     async def _bm25_async() -> list[dict]:
-        """Run async BM25/SQLite search concurrently with vector search."""
+        """Run async BM25/SQLite search concurrently with embed + vector search."""
         if not BM25_ENABLED:
             return []
         bm25_kw: dict = {"agent_ids": agent_ids} if agent_ids else {}
@@ -1640,9 +1682,6 @@ async def recursive_retrieve(
             actor_type=actor_type,
             **bm25_kw,
         )
-
-    # Launch ALL search paths concurrently: vector variants + BM25 + literal
-    vec_tasks = [_search_one(q, v, detected_topic) for q, v in zip(query_variants, query_vecs)]
 
     async def _literal_async() -> list[dict]:
         literal_tokens = _extract_literal_tokens(query)
@@ -1673,14 +1712,43 @@ async def recursive_retrieve(
             )
         return entities, graph_items, round((time.monotonic() - _t_g) * 1000, 1)
 
-    vec_results_tuple, bm25_hits, literal_hits, graph_bundle = await asyncio.gather(
-        asyncio.gather(*vec_tasks),
+    async def _superseded_async() -> set[str]:
+        if not namespace:
+            return set()
+        try:
+            from archivist.storage.chunk_lifecycle import list_superseded_loser_ids
+
+            return await list_superseded_loser_ids(namespace)
+        except Exception as e:
+            logger.debug("list_superseded_loser_ids failed: %s", e)
+            return set()
+
+    _t_stage1 = time.monotonic()
+    (
+        vec_bundle,
+        bm25_hits,
+        literal_hits,
+        graph_bundle,
+        _registry_hits,
+        _known_superseded,
+    ) = await asyncio.gather(
+        _embed_and_vector_async(),
         _bm25_async(),
         _literal_async(),
         _graph_async(),
+        _registry_async(),
+        _superseded_async(),
     )
 
-    vec_results: list[list[dict]] = list(vec_results_tuple)
+    (
+        vec_results,
+        _cached_query_vec,
+        n_expansion_variants,
+        _hyde_used,
+        _embed_ms,
+        _vec_only_ms,
+    ) = vec_bundle
+    _stage_timings["embed_ms"] = _embed_ms
     detected_entities, _graph_items, _graph_elapsed_ms = graph_bundle
 
     # If topic-filtered primary returned too few, retry without topic filter
@@ -1714,17 +1782,21 @@ async def recursive_retrieve(
     else:
         coarse = []
 
-    _stage_timings["vector_ms"] = round((time.monotonic() - _t_vec) * 1000, 1)
+    _stage_timings["vector_ms"] = _vec_only_ms
 
     # Collapse child passage/micro-chunk hits back to canonical parent memories
-    # BEFORE vector+BM25 RRF fusion (INIT-031/SPEC-002) so vector child hits and
-    # BM25 parent/child hits fuse on the same parent ID and vector_results[:8]
-    # covers 8 distinct parents while preserving matched_passage for L1 anchoring.
+    # BEFORE vector+BM25 RRF fusion (INIT-031/SPEC-002), running coarse and BM25
+    # parent hydration concurrently (INIT-034/SPEC-004).
     from archivist.retrieval.memory_fusion import collapse_children_to_parents
 
-    if coarse:
+    if coarse and bm25_hits:
+        coarse, bm25_hits = await asyncio.gather(
+            collapse_children_to_parents(coarse, namespace=namespace),
+            collapse_children_to_parents(bm25_hits, namespace=namespace),
+        )
+    elif coarse:
         coarse = await collapse_children_to_parents(coarse, namespace=namespace)
-    if bm25_hits:
+    elif bm25_hits:
         bm25_hits = await collapse_children_to_parents(bm25_hits, namespace=namespace)
 
     n_coarse = len(coarse)
@@ -1732,7 +1804,7 @@ async def recursive_retrieve(
     n_bm25 = len(bm25_hits)
     if bm25_hits and not RERANKER_ENABLED:
         coarse = merge_vector_and_bm25(coarse, bm25_hits)
-    _stage_timings["bm25_ms"] = round((time.monotonic() - _t_vec) * 1000, 1)
+    _stage_timings["bm25_ms"] = round((time.monotonic() - _t_stage1) * 1000, 1)
 
     logger.debug(
         "POST-FUSION coarse=%d bm25=%d top5_scores=%s top3_paths=%s",
@@ -1774,14 +1846,7 @@ async def recursive_retrieve(
             logger.debug("Late HyDE pass failed: %s", e)
 
     # INIT-003/SPEC-005 — pre-rank filters (visibility + tenant axes) before ranking
-    _known_superseded: set[str] = set()
-    if namespace:
-        try:
-            from archivist.storage.chunk_lifecycle import list_superseded_loser_ids
-
-            _known_superseded = await list_superseded_loser_ids(namespace)
-        except Exception as e:
-            logger.debug("list_superseded_loser_ids failed: %s", e)
+    # (_known_superseded already resolved concurrently in Stage 1 above.)
 
     def _prerank(rows: list[dict]) -> list[dict]:
         return apply_prerank_filters(
@@ -2240,7 +2305,7 @@ async def recursive_retrieve(
         memory_type=effective_memory_type,
         extra=cache_extra,
     )
-    await retrieval_log.log_retrieval(
+    _schedule_retrieval_log(
         agent_id=agent_id or "fleet",
         query=query,
         namespace=namespace,

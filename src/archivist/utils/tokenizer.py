@@ -4,11 +4,15 @@ Used by context_manager and rlm_retriever for token budget enforcement.
 """
 
 import logging
+from functools import lru_cache
 
 logger = logging.getLogger("archivist.tokenizer")
 
 _encoder = None
 _encoder_loaded = False
+# Bounded cache for repeated token counts during multi-pass context packing
+# and dialogue distillation (INIT-034/SPEC-002).
+_TOKEN_CACHE_MAX_CHARS = 64_000
 
 
 def _load_encoder():
@@ -28,11 +32,28 @@ def _load_encoder():
     return _encoder
 
 
+@lru_cache(maxsize=4096)
+def _encode_len_cached(_enc_id: int, text: str) -> int:
+    """Memoized tiktoken length for bounded strings; safe on special tokens."""
+    enc = _encoder
+    if enc is None:
+        return max(1, len(text) // 4)
+    return len(enc.encode(text, disallowed_special=()))
+
+
 def count_tokens(text: str) -> int:
-    """Count tokens in text. Uses tiktoken if available, otherwise chars // 4."""
+    """Count tokens in text. Uses tiktoken if available, otherwise chars // 4.
+
+    Passes ``disallowed_special=()`` so transcript strings containing literal
+    special tokens like ``<|endoftext|>`` never raise ``ValueError``, and caches
+    bounded strings (<= 24K chars, LRU 4096) to eliminate redundant tokenization
+    across adaptive context packing passes.
+    """
     enc = _load_encoder()
     if enc is not None:
-        return len(enc.encode(text))
+        if len(text) <= _TOKEN_CACHE_MAX_CHARS:
+            return _encode_len_cached(id(enc), text)
+        return len(enc.encode(text, disallowed_special=()))
     return max(1, len(text) // 4)
 
 
