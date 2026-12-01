@@ -43,6 +43,8 @@ from archivist.storage.structured_facts import (
 from archivist.utils.tokenizer import count_tokens
 from archivist.write.tiering import extract_l1_query_window
 
+pytestmark = pytest.mark.unit
+
 
 def _make_dialogue(topic: str, user_fact: str, asst_filler_reps: int = 40) -> str:
     filler = (

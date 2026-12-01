@@ -961,4 +961,3 @@ CREATE TABLE IF NOT EXISTS memory_structured_facts_meta (
 
 CREATE INDEX IF NOT EXISTS idx_msf_meta_ns
     ON memory_structured_facts_meta (namespace);
-
