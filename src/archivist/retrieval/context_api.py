@@ -348,6 +348,7 @@ async def get_relevant_context(
             l0_budget_share=CONTEXT_L0_BUDGET_SHARE,
             min_full_results=CONTEXT_MIN_FULL_RESULTS,
             query=task_description,
+            reference_time=reference_time or as_of,
         )
         packed_sources = packed.sources
         total_tokens = packed.total_tokens

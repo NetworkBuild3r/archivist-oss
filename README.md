@@ -67,8 +67,8 @@ context = await archivist_get_context(
 
 | Capability | How it works |
 |---|---|
-| **Tiered memory** (L0 / L1 / L2) | Memories are stored at three compression levels. Retrieval serves the tightest tier that fits the budget. |
-| **Adaptive packing** | 3-pass algorithm: L0 headlines first (30% budget), then L1 upgrades by score, then L2 for top-K. |
+| **Tiered memory** (L0 / L1 / L2) | Memories are stored at three compression levels. Retrieval serves the tightest tier that fits the budget, with `< 1 ms` turn-aware dialogue distillation for multi-turn conversations. |
+| **Adaptive packing & temporal grounding** | Multi-pass adaptive packing allocates balanced evidence across ranks `#1–#10` and stamps deterministic chronological positions, pairwise date gaps, and inline relative-date anchors (`[YYYY-MM-DD]`) onto dated memories with zero LLM calls. |
 | **Token budget enforcement** | `max_tokens` is a hard cap. The packer never returns more than you ask for. |
 | **Auto-compression** | When results overflow the budget, dropped chunks are LLM-summarized and injected as a synthetic L1 result (opt-in via `AUTO_COMPRESS_ENABLED=true`). |
 | **Ephemeral session tier** | `SessionStore` holds per-session scratch notes in-process, flushed to durable memory at session end. |
@@ -322,65 +322,77 @@ Each stage is observable via `retrieval_trace` in every response.
 
 ## Benchmarks
 
-Live run (2026-04-06) — **Qdrant** vector store, **`BAAI/bge-base-en-v1.5`** embeddings (local), **`qwen3.5-122b`** via an OpenAI-compatible API. Four corpus scales (56 → 1,523 files), 107–110 questions per scale covering 8 query types. Context stuffing uses real LLM calls. All Archivist runs use `--no-refine` (pure retrieval, no generative synthesis). Context budget: **32,768 tokens** (realistic agent window after system prompt, history, and tools).
+All headline metrics below come from unmodified in-repo harnesses with exact model, hardware, and judge provenance disclosed. Copy-paste reproduction commands are included for every table.
 
-**Why BEIR scores are not our headline metric.** The optional **BEIR thin** path (`benchmarks/academic/beir_thin.py`, e.g. NFCorpus with a query cap) scores **classic ad-hoc retrieval**: one bi-encoder against a static corpus, with standard nDCG / MAP / recall. That is useful as a **cheap embedding and harness sanity check** and for comparing embedding models on the same slice. Archivist’s product surface is **agent memory**: hybrid vector + BM25 fusion, graph augmentation, namespaces, lifecycle, needles, and operational behavior under real workloads. None of that appears in a plain BEIR dense run, so a high or low BEIR row does **not** map 1:1 to “good or bad Archivist.” We still record thin BEIR numbers in [`docs/ROADMAP.md`](docs/ROADMAP.md) so defaults and regressions stay visible over time. For product-shaped signal, use the **in-repo pipeline** and **LongMemEval thin** paths described in [`benchmarks/README.md`](benchmarks/README.md).
+### 1. Sealed 500-Question `LongMemEval_S` (Live MCP End-to-End)
 
-### Ship it locally: validated performance
+Evaluated end-to-end over live Streamable HTTP MCP (`archivist_store` → outbox drain → `archivist_get_context` → `archivist_delete`) on all **500 questions** of [`longmemeval_s_cleaned.json`](https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned) with a hard **`4,000`-token** context budget, **`0` ingest LLM calls** (`CURATOR_ENABLED=false`, `REVERSE_HYDE_ENABLED=false`, `TIERED_CONTEXT_ENABLED=false`), and **`23,867`** cumulative store + delete operations across the run.
 
-You do not need a datacenter to prove Archivist works. **v1.11** is built for teams who want the *same* retrieval stack in prod and on a developer laptop: one **OpenAI-compatible** chat endpoint, one **independent** embedder, and an **optional curator LLM** so entity extraction, dedup, and compaction can run on a smaller local model while synthesis stays on your flagship model.
+**Verified Progression on Identical Hardware & Sealed Harness (`$0.00` Cloud Spend):**
 
-| What we validated | Why it matters |
-|-------------------|----------------|
-| **Full stack on one machine** | Ollama (or any local `/v1` server) for **`LLM_URL`** + **`EMBED_URL`**, Qdrant in Docker, Archivist on `localhost:3100` — no Tailscale hop, no shared GPU cluster required for credible benchmarks. |
-| **Curator split** | Set **`CURATOR_LLM_URL`** / **`CURATOR_LLM_MODEL`** so background curation does not compete with user-facing chat for the same remote quota. See [`.env.example`](.env.example). |
-| **768‑dim embeddings** | **`nomic-embed-text`** (and similar) pair cleanly with **`VECTOR_DIM=768`** — match dimensions to your embedder and you are done. |
-| **Pipeline harness at scale** | The **`large`** preset (~460 files, needle-in-the-haystack queries) exercises the same RLM path as production; run **`vector_only`** with **`--no-refine`** for a fast, retrieval-focused scorecard. |
+| Release / Milestone | Overall Accuracy (500-Q) | Wilson 95% CI | Recall@5 | Recall@10 | NDCG@5 | Abstention (`n=30`) | Retrieval p50 | Q 400–500 Churn p50 | Cleanup (`23,867` ops) |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `main@6e666c1` (`INIT-031`) | `61.4%` (`307/500`) | `[57.1%, 65.6%]` | `0.8855` | `0.9284` | `0.8694` | `90.0%` (`27/30`) | `10,491.5 ms` | `18,437.9 ms` | `23,867 / 23,867` (`0` fails) |
+| `main@6161d0c` (`INIT-032`) | `69.0%` (`345/500`) | `[64.8%, 72.9%]` | `0.9606` | `0.9839` | `0.9368` | `93.3%` (`28/30`) | `667.7 ms` | `631.5 ms` | `23,867 / 23,867` (`0` fails) |
+| **`INIT-033` (Current)** | **`75.2%` (`376/500`)** | **`[71.2%, 78.8%]`** | **`0.9604`** | **`0.9814`** | **`0.9366`** | **`96.7%` (`29/30`)** | **`719.0 ms`** | **`774.5 ms`** | **`23,867 / 23,867` (`0` fails)** |
+| **Total Delta vs `INIT-031`** | **`+13.8 pts` (`+69` net)** | `McNemar p = 5.97e-10` | **`+7.49 pts`** | **`+5.30 pts`** | **`+6.72 pts`** | **`+6.7 pts`** | **`14.6×` faster** | **`23.8×` faster** | **100% leak-free** |
 
-**Fleet-grade QA (representative deployment).** On a live v1.11 instance with **768‑dim** embeddings and a local **Gemma-class** curator LLM, warmed searches landed around **~1.1–1.2 s** end-to-end with tight variance — a dramatic step-change versus earlier baselines in the **~15 s** range for comparable workloads. Your numbers will depend on hardware, model size, and network; the point is architectural: **bounded latency + stable behavior** once the stack is co-located and correctly dimensioned.
+**Per-Category Breakdown (`INIT-033`, `max_tokens=4000`, median packed context `3,882` tok vs `104,705` median raw haystack = `27.0×` / `96.3%` token reduction):**
 
-**Reproduce the local pipeline benchmark (host Python — recommended when Ollama listens on `127.0.0.1` only):**
+| Category | n | `INIT-031` | `INIT-032` | **`INIT-033`** | Total Delta | Wilson 95% CI | Recall@5 | NDCG@5 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: |
+| `single-session-assistant` | 56 | `87.5%` | `98.2%` | **`100.0%` (`56/56`)** | `+12.5 pts` | `[93.6%, 100.0%]` | `1.0000` | `1.0000` |
+| `single-session-user` | 70 | `97.1%` | `97.1%` | **`95.7%` (`67/70`)** | `-1.4 pts` | `[88.1%, 98.5%]` | `1.0000` | `0.9728` |
+| `knowledge-update` | 78 | `64.1%` | `82.1%` | **`87.2%` (`68/78`)** | `+23.1 pts` | `[78.0%, 92.9%]` | `0.9861` | `0.9785` |
+| `temporal-reasoning` | 133 | `49.6%` | `59.4%` | **`64.7%` (`86/133`)** | `+15.0 pts` | `[56.2%, 72.3%]` | `0.9270` | `0.8940` |
+| `multi-session` | 133 | `48.1%` | `50.4%` | **`63.2%` (`84/133`)** | `+15.0 pts` | `[54.7%, 70.9%]` | `0.9558` | `0.9412` |
+| `single-session-preference` | 30 | `33.3%` | `40.0%` | **`50.0%` (`15/30`)** | `+16.7 pts` | `[33.1%, 66.8%]` | `0.9000` | `0.8014` |
+
+**Latency & Churn Telemetry (`INIT-033`, 500-Q):** Store `p50 = 417.8 ms` (`p95 = 1,053.6 ms`) · Retrieval `p50 = 719.0 ms` (`p95 = 1,490.8 ms`) · Outbox drain wait `p50 = 5,693.4 ms` · Cleanup `23,867 / 23,867` (`0` failures) · Paired vs `INIT-032`: `+61` wins / `-30` regressions (`p = 0.0015`).
+
+> **Provenance & Comparability Disclosure:** Evaluated live on **2026-11-30** against Archivist + Qdrant (`1024`-dim `BAAI/bge-m3` embeddings) with local OpenAI-compatible `Qwen/Qwen3.6-35B-A3B` (vLLM) as both answer generator and LLM judge (`$0.00` cloud spend, `2,310,611` tokens @ `24.8` tok/s). Official LongMemEval leaderboard publications evaluate with cloud **`gpt-4o-2024-08-06`** as generator/judge; cross-judge scores are not directly interchangeable without re-judging on the same judge model. To run with the official `gpt-4o-2024-08-06` judge, pass `--judge-base-url https://api.openai.com/v1 --judge-model gpt-4o-2024-08-06 --judge-api-key "$OPENAI_API_KEY"`.
+
+**Reproduce the sealed 500-Q `LongMemEval_S` run locally (`$0` cloud spend):**
 
 ```bash
-cp .env.example .env   # set LLM_URL, EMBED_URL, VECTOR_DIM, optional CURATOR_LLM_*
-docker compose up -d qdrant
-env REVERSE_HYDE_ENABLED=false TIERED_CONTEXT_ENABLED=false QUERY_EXPANSION_ENABLED=false \
-  python -m benchmarks.pipeline.evaluate \
-  --memory-scale large --variants vector_only --no-refine \
-  --output .benchmarks/needle_large_vector_only.json --print-slices
+python -m benchmarks.academic.longmemeval.dual_pareto \
+  --data-file data/longmemeval/longmemeval_s_cleaned.json \
+  --archivist-url http://127.0.0.1:3100 \
+  --base-url http://127.0.0.1:11434/v1 \
+  --model Qwen/Qwen3.6-35B-A3B \
+  --judge-model Qwen/Qwen3.6-35B-A3B \
+  --max-tokens 4000 \
+  --concurrency 4 \
+  --output .benchmarks/longmemeval_s_500q.json \
+  --markdown-output .benchmarks/longmemeval_s_500q.md
 ```
 
-For Docker-based runs, point embed/LLM at the host with **`host.docker.internal`** (see [`.env.example`](.env.example) **`BENCHMARK_*`** overrides). If the embedder binds only to **`127.0.0.1`**, run the harness on the host so cache hits and vector queries stay on the fast path — we fixed a subtle **tuple-vs-list** interaction between the embedding LRU cache and Qdrant so intermittent “unsupported query type” errors no longer appear on repeated queries.
+### 2. Sealed `CodeMemBench` Heldout (`60` Coding-Agent Tasks, Deterministic Offline)
 
-### Latest pipeline snapshot (v1.11 harness)
+Evaluates coding-agent memory retrieval & action readiness (`SqliteRepository` + `UnifiedRetrievalPipeline`, **`0` LLM calls**, **`$0.00` spend**):
 
-**Medium memory, retrieval-only.** Fresh run on a **fully local** stack (independent **768‑dim** embedder + OpenAI-compatible LLM, **Qdrant**, **`--memory-scale medium`**, **`vector_only`**, **`--no-refine`** — pure retrieval, no generative refinement). **109** questions across temporal, needle, multi-hop, single-hop, and more.
+| Category | Heldout (`n=60`) | Target | Heldout p50 (ms) | Status |
+| --- | ---: | ---: | ---: | --- |
+| `superseded_decision` | `100.0%` (`12/12`) | `>= 80%` | `5.69` | PASS |
+| `exact_needle` | `100.0%` (`12/12`) | `>= 85%` | `7.54` | PASS |
+| `multi_hop_dependency` | `100.0%` (`12/12`) | `>= 80%` | `8.19` | PASS |
+| `cite_or_refuse` | `100.0%` (`12/12`) | `>= 80%` | `7.36` | PASS |
+| `procedural_tip_transfer` | `100.0%` (`12/12`) | `>= 80%` | `7.67` | PASS |
+| **Overall** | **`100.0%` (`60/60`)** | **`p50 < 200 ms`** | **`7.54` (`p95 10.99`)** | **PASS** |
 
-| Metric | Result |
-|--------|--------|
-| **Recall@5 / @10** | **87.5%** |
-| **MRR** | **0.63** |
-| **p50 / p95 latency** | **4.0 s / 11.8 s** |
-| **Tokens / query** | **~3,956** (bounded — not “read the whole corpus”) |
+```bash
+python -m benchmarks.codemembench.runner --split heldout
+```
 
-**Where it shines — by query type (recall):**
+**Why BEIR scores are not our headline metric.** The optional **BEIR thin** path (`benchmarks/academic/beir_thin.py`, e.g. NFCorpus with a query cap) scores classic ad-hoc dense retrieval against a static corpus — none of Archivist's hybrid fusion, turn-aware distillation, temporal grounding, graph augmentation, RBAC, or lifecycle behavior appears there. Use **LongMemEval_S**, **CodeMemBench**, and the **in-repo scale sweep** below for product-shaped signal (full methodology and raw tables in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) and [`benchmarks/README.md`](benchmarks/README.md)).
 
-| Slice | Recall | n |
-|-------|--------|---|
-| **Needle** | **100%** | 2 |
-| **Single-hop** | **94.0%** | 50 |
-| **Temporal** | **90.0%** | 5 |
-| **Multi-hop** | **62.5%** | 10 |
+### 3. Scale Sweep: Recall vs Context Stuffing (MD Files — Historical Pipeline Snapshot)
 
-That **needle** and **single-hop** row is the headline: rare facts and direct lookups land in the **top 5** the vast majority of the time — exactly what agent memory is for. Multi-hop is harder by design (inference across chunks); the pipeline still beats guessing.
-
-> **Reproduce:** use the same host command as in *Ship it locally*, but set **`--memory-scale medium`** and **`--output .benchmarks/pipeline_medium_vector_only.json`**. Enable **`--print-slices`** for the per-query-type table.
+Live run (2026-04-06) — **Qdrant** vector store, **`BAAI/bge-base-en-v1.5`** embeddings (local), **`qwen3.5-122b`** via an OpenAI-compatible API. Four corpus scales (56 → 1,523 files), 107–110 questions per scale covering 8 query types (`--no-refine`, 32,768-token window).
 
 <p align="center">
   <img src="assets/benchmark_comparison.png" alt="Archivist vs Context Stuffing benchmark" width="900">
 </p>
-
-### Scale Sweep: Recall vs Context Stuffing (MD Files)
 
 | Scale | Files | Corpus Tokens | Fits in Window? | Stuffing Recall | Archivist Recall | Delta | Archivist Tok/Q | Stuffing p50 | Archivist p50 |
 |-------|-------|--------------|-----------------|-----------------|-----------------|-------|-----------------|-------------|--------------|

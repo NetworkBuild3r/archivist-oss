@@ -21,7 +21,14 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
+from datetime import datetime
 
+from archivist.retrieval.temporal_parser import (
+    annotate_relative_dates,
+    extract_content_date_from_text,
+    format_temporal_delta,
+    normalize_date_str,
+)
 from archivist.utils.tokenizer import count_tokens
 from archivist.write.tiering import extract_l1_query_window, select_tier
 
@@ -70,6 +77,7 @@ def pack_context(
     l0_budget_share: float = 0.30,
     min_full_results: int = 3,
     query: str = "",
+    reference_time: str = "",
 ) -> PackedContext:
     """Pack *results* into a token budget using the specified tier policy.
 
@@ -87,6 +95,8 @@ def pack_context(
             their best available tier regardless of budget.
         query: Optional retrieval query used for query-centered extractive L1
             snippets when pre-computed L1 summaries are absent.
+        reference_time: Optional ISO/slash reference date/timestamp used to
+            stamp deterministic calendar offsets onto dated memories (INIT-033).
 
     Returns:
         :class:`PackedContext` with packed sources and metadata.
@@ -105,13 +115,30 @@ def pack_context(
     policy = tier_policy.lower()
     if policy == "l2_first":
         return _pack_greedy(
-            results, max_tokens, prefer_tier="l2", min_full=min_full_results, query=query
+            results,
+            max_tokens,
+            prefer_tier="l2",
+            min_full=min_full_results,
+            query=query,
+            reference_time=reference_time,
         )
     if policy == "l0_first":
         return _pack_greedy(
-            results, max_tokens, prefer_tier="l0", min_full=min_full_results, query=query
+            results,
+            max_tokens,
+            prefer_tier="l0",
+            min_full=min_full_results,
+            query=query,
+            reference_time=reference_time,
         )
-    return _pack_adaptive(results, max_tokens, l0_budget_share, min_full_results, query=query)
+    return _pack_adaptive(
+        results,
+        max_tokens,
+        l0_budget_share,
+        min_full_results,
+        query=query,
+        reference_time=reference_time,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -140,12 +167,162 @@ def _naive_l2_tokens(results: list[dict]) -> int:
     return sum(count_tokens(select_tier(r, "l2") or "") for r in results)
 
 
+def _estimate_grounding_reserve(
+    results: list[dict], max_tokens: int, reference_time: str = ""
+) -> int:
+    """Reserve modest budget headroom for deterministic timeline & relative-date grounding.
+
+    Ensures Pass 3b/Pass 4 do not consume the final ~200–350 tokens before
+    ``_apply_temporal_grounding`` stamps timeline headers and inline
+    ``[YYYY-MM-DD]`` anchors onto dated memories. Returns ``0`` when grounding
+    will not activate (undated inputs without ``reference_time``) or under
+    very small budgets (``< 400`` tokens).
+    """
+    if not results or max_tokens < 400:
+        return 0
+    ref_iso = normalize_date_str(reference_time)
+    dates: list[str] = []
+    for item in results[:10]:
+        raw_d = str(item.get("content_date") or item.get("date") or "")
+        c_iso = normalize_date_str(raw_d)
+        if not c_iso:
+            c_iso = extract_content_date_from_text(str(item.get("l2") or item.get("text") or ""))
+        if c_iso:
+            dates.append(c_iso)
+    if not ref_iso and len(set(dates)) < 2:
+        return 0
+    return min(int(max_tokens * 0.08), len(dates) * 32)
+
+
+def _format_day_gap(prev_iso: str, curr_iso: str) -> str:
+    """Format a compact calendar gap between two chronologically adjacent memories."""
+    try:
+        d1 = datetime.strptime(prev_iso, "%Y-%m-%d").date()
+        d2 = datetime.strptime(curr_iso, "%Y-%m-%d").date()
+    except ValueError:
+        return ""
+    diff = (d2 - d1).days
+    if diff <= 0:
+        return ""
+    if diff == 1:
+        return f"+1 day after {prev_iso}"
+    if diff >= 7 and diff % 7 == 0:
+        wks = diff // 7
+        return f"+{diff} days ({wks} {'week' if wks == 1 else 'weeks'}) after {prev_iso}"
+    if diff >= 14:
+        return f"+{diff} days (~{diff / 7.0:.1f} weeks) after {prev_iso}"
+    return f"+{diff} days after {prev_iso}"
+
+
+def _apply_temporal_grounding(
+    packed: list[dict],
+    max_tokens: int,
+    budget: int,
+    reference_time: str = "",
+) -> int:
+    """Stamp deterministic timeline headers and inline relative-date anchors (INIT-033/SPEC-002).
+
+    Preserves exact relevance ordering of *packed* so retrieval metrics (R@5,
+    NDCG@5) are unchanged while giving downstream LLMs explicit chronological
+    positions (``#k/N``), pairwise calendar gaps from the prior chronological
+    memory, and calendar offsets relative to *reference_time*.
+    Strictly honors ``max_tokens``.
+    """
+    if not packed or max_tokens <= 0:
+        return budget
+
+    ref_iso = normalize_date_str(reference_time)
+    resolved_dates: list[str] = []
+    for item in packed:
+        raw_d = str(item.get("content_date") or item.get("date") or "")
+        c_iso = normalize_date_str(raw_d)
+        if not c_iso:
+            c_iso = extract_content_date_from_text(str(item.get("l2") or item.get("text") or ""))
+        resolved_dates.append(c_iso)
+
+    distinct_dates = sorted({d for d in resolved_dates if d})
+    if not ref_iso and len(distinct_dates) < 2:
+        return budget
+
+    # Chronological rank mapping (1-indexed oldest → newest) + prior distinct date.
+    n_dated = sum(1 for d in resolved_dates if d)
+    dated_indices = sorted(
+        (i for i, d in enumerate(resolved_dates) if d),
+        key=lambda i: (resolved_dates[i], i),
+    )
+    chrono_pos: dict[int, int] = {idx: pos + 1 for pos, idx in enumerate(dated_indices)}
+    prev_distinct_date: dict[int, str] = {}
+    last_seen_date = ""
+    for idx in dated_indices:
+        d_curr = resolved_dates[idx]
+        if last_seen_date and d_curr != last_seen_date:
+            prev_distinct_date[idx] = last_seen_date
+        last_seen_date = d_curr
+
+    remaining = max(0, max_tokens - budget)
+    for idx, (item, c_iso) in enumerate(zip(packed, resolved_dates)):
+        if not c_iso:
+            continue
+        cur_text = str(item.get("tier_text") or "")
+        if not cur_text or cur_text.startswith("[Timeline: "):
+            continue
+        cur_toks = count_tokens(cur_text)
+
+        try:
+            dow = datetime.strptime(c_iso, "%Y-%m-%d").strftime("%a")
+            date_lbl = f"{c_iso} ({dow})"
+        except ValueError:
+            date_lbl = c_iso
+
+        parts = [date_lbl]
+        if len(distinct_dates) >= 2 and idx in chrono_pos:
+            pos = chrono_pos[idx]
+            label = ""
+            if pos == 1:
+                label = " (earliest)"
+            elif pos == n_dated:
+                label = " (latest)"
+            parts.append(f"chronological #{pos}/{n_dated}{label}")
+            prev_d = prev_distinct_date.get(idx, "")
+            if prev_d:
+                gap = _format_day_gap(prev_d, c_iso)
+                if gap:
+                    parts.append(gap)
+        if ref_iso:
+            delta_str = format_temporal_delta(c_iso, ref_iso)
+            if delta_str:
+                parts.append(delta_str)
+
+        header = f"[Timeline: {' | '.join(parts)}]"
+        annotated_body = annotate_relative_dates(cur_text, c_iso)
+        full_cand = f"{header}\n{annotated_body}"
+        full_toks = count_tokens(full_cand)
+        extra = full_toks - cur_toks
+        if extra <= remaining:
+            item["tier_text"] = full_cand
+            budget += extra
+            remaining -= extra
+            continue
+
+        # Try header-only if inline annotations pushed over remaining budget.
+        hdr_cand = f"{header}\n{cur_text}"
+        hdr_toks = count_tokens(hdr_cand)
+        hdr_extra = hdr_toks - cur_toks
+        if hdr_extra <= remaining:
+            item["tier_text"] = hdr_cand
+            budget += hdr_extra
+            remaining -= hdr_extra
+
+    return budget
+
+
 def _pack_greedy(
     results: list[dict],
     max_tokens: int,
     prefer_tier: str,
     min_full: int,
     query: str = "",
+    reference_time: str = "",
 ) -> PackedContext:
     """Single-pass greedy packing: include results at *prefer_tier* until budget exhausted."""
     budget = 0
@@ -170,6 +347,7 @@ def _pack_greedy(
         budget += toks
         tier_dist[tier] = tier_dist.get(tier, 0) + 1
 
+    budget = _apply_temporal_grounding(packed, max_tokens, budget, reference_time=reference_time)
     savings = round((1 - budget / naive_total) * 100, 1) if naive_total > 0 else 0.0
     return PackedContext(
         sources=packed,
@@ -190,6 +368,7 @@ def _pack_adaptive(
     l0_budget_share: float,
     min_full: int,
     query: str = "",
+    reference_time: str = "",
 ) -> PackedContext:
     """4-pass adaptive packing: L0 coverage → top-K L1 floor → top-K L2 → tail L1.
 
@@ -199,7 +378,11 @@ def _pack_adaptive(
     ``max_tokens`` and starving ranks #2–#5 down to one-sentence L0 headlines.
     Short memories still expand to full L2 in Pass 3 whenever budget remains.
     """
-    l0_cap = int(max_tokens * l0_budget_share)
+    grounding_reserve = _estimate_grounding_reserve(
+        results, max_tokens, reference_time=reference_time
+    )
+    pack_cap = max(1, max_tokens - grounding_reserve)
+    l0_cap = int(pack_cap * l0_budget_share)
     naive_total = _naive_l2_tokens(results)
     l1_floor_k = max(min_full, 5)
 
@@ -220,7 +403,7 @@ def _pack_adaptive(
                 continue
         slots.append({"result": r, "tier": None, "text": "", "tokens": 0})
 
-    remaining_cap = max_tokens - budget
+    remaining_cap = max(0, pack_cap - budget)
 
     # Pass 2: fair top-K L1 floor (INIT-030/SPEC-001, tuned in INIT-031/SPEC-003).
     # Give the top results a query- and passage-anchored L1 floor before any
@@ -334,15 +517,17 @@ def _pack_adaptive(
         slot
         for slot in slots[l1_floor_k:]
         if slot["tier"] == "l0"
-        and (top_score <= 0.0 or float(slot["result"].get("score") or 0.0) >= top_score * 0.72)
+        and (top_score <= 0.0 or float(slot["result"].get("score") or 0.0) >= top_score * 0.70)
     ][:5]
     tail_l1_reserve = 0
     if (
         competitive_tail_l0
-        and remaining_cap >= 1200
+        and remaining_cap >= 1000
         and (query or any(s["result"].get("matched_passage") for s in competitive_tail_l0))
     ):
-        tail_l1_reserve = min(900, remaining_cap // 3)
+        # INIT-033/SPEC-003: reserve enough headroom for ranks #6-#10 to receive
+        # turn-distilled L1 windows (~300-420 tokens each) on multi-evidence queries.
+        tail_l1_reserve = min(1200, int(remaining_cap * 0.38))
 
     if (
         floor_slots
@@ -403,7 +588,10 @@ def _pack_adaptive(
                     if idx == n_tail - 1
                     else min(remaining_cap, int(tail_pool * (tail_weights[idx] / tail_weight_sum)))
                 )
-                target_toks = max(120, min(l1_floor_cap + 60, slot["tokens"] + tail_share))
+                # INIT-033/SPEC-003: allow leftover budget to give competitive
+                # tail slots (#6-#10) up to ~460 tokens for full user-turn coverage.
+                tail_slot_cap = max(260, min(480, l1_floor_cap * 2 + 60))
+                target_toks = max(120, min(tail_slot_cap, slot["tokens"] + tail_share))
                 if count_tokens(raw_l2) > target_toks:
                     l1_text = extract_l1_query_window(
                         raw_l2, query, max_tokens=target_toks, anchor_hint=anchor_hint
@@ -438,6 +626,7 @@ def _pack_adaptive(
         t = slot["tier"] or "l2"
         tier_dist[t] = tier_dist.get(t, 0) + 1
 
+    budget = _apply_temporal_grounding(packed, max_tokens, budget, reference_time=reference_time)
     savings = round((1 - budget / naive_total) * 100, 1) if naive_total > 0 else 0.0
     return PackedContext(
         sources=packed,

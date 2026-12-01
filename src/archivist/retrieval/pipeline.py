@@ -541,6 +541,7 @@ class UnifiedRetrievalPipeline:
             max_tokens=request.max_tokens,
             tier_policy=request.tier_policy,
             query=request.query,
+            reference_time=str(request.reference_time or request.as_of or ""),
         )
         framed_context = frame_memories(packed.sources) if packed.sources else ""
         timings["stage4_pack_frame_ms"] = round((time.perf_counter() - t4) * 1000.0, 3)

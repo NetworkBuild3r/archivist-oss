@@ -94,6 +94,7 @@ from archivist.storage.graph import lookup_needle_tokens
 from archivist.storage.graph_retrieval import (
     apply_recency_tiebreaker,
     apply_temporal_decay,
+    apply_temporal_proximity_boost,
     build_entity_fact_results,
     extract_entity_mentions,
     graph_context_for_entities,
@@ -1099,6 +1100,20 @@ async def _run_legacy_pipeline(
             temporal_intent=temporal_intent,
         )
 
+    # Stage 1c-2: Target-date proximity boost for relative-point queries such as
+    # "10 days ago", "four weeks ago", "last Saturday" (INIT-033/SPEC-002/003).
+    from archivist.retrieval.temporal_parser import parse_temporal_query
+
+    _parsed_temp = parse_temporal_query(
+        query,
+        reference_time=reference_time or as_of or None,
+    )
+    if _parsed_temp.target_date:
+        coarse = apply_temporal_proximity_boost(
+            coarse,
+            target_date=_parsed_temp.target_date,
+        )
+
     # Stage 1d-1e: Hand-tuned hotness + importance scoring (dead XGBoost LTR deleted in INIT-023/SPEC-002)
     ltr_used = False
     if include_hotness:
@@ -1936,6 +1951,7 @@ async def recursive_retrieve(
             l0_budget_share=CONTEXT_L0_BUDGET_SHARE,
             min_full_results=CONTEXT_MIN_FULL_RESULTS,
             query=query,
+            reference_time=reference_time or as_of,
         )
         enriched = _packed_ctx.sources
 

@@ -1,41 +1,79 @@
 # Archivist benchmark results
 
-> Latest harness update: **v3.0 Stage 1A (Wave 3C / `INIT-027`)** — 2026-11-28
+> Latest verified benchmark run: **v2.5 / `INIT-033`** — 2026-11-30 (Sealed 500-Q `LongMemEval_S` live MCP + Sealed 60-task `CodeMemBench` heldout)
 > Historical pipeline snapshot: **v2.3.0** — 2026-04-25
 
 For **CI-style test commands** (unit suite, `tests/qa/`, black-box conformance, lint, mypy), see [`QA.md`](QA.md).
 
 ---
 
-## Archivist `v3.0` Stage 1A — CodeMemBench (`SPEC-015`) & LongMemEval_S Dual-Pareto (`SPEC-016`)
+## Sealed 500-Question `LongMemEval_S` Live MCP Benchmark (`INIT-031` → `INIT-032` → `INIT-033`)
 
-### CodeMemBench (`180` Tasks: `120 evolve / 60 heldout`, Deterministic Offline)
+Evaluated end-to-end against live Archivist Streamable HTTP MCP (`archivist_store` → outbox drain → `archivist_get_context` → `archivist_delete`) on the unmodified sealed 500-question `LongMemEval_S` dataset (`data/longmemeval/longmemeval_s_cleaned.json`, `max_tokens=4000`, `--concurrency 4`, `0` ingest LLM calls, `$0.00` cloud spend):
 
-Evaluated against Archivist `v3.0` Wave 3B (`SqliteRepository` + `UnifiedRetrievalPipeline` + `LocalOnnxRuntime` offline deterministic mode, `0` LLM calls, `$0.00` spend, `LongMemEval` strictly excluded per `SPEC-015` / `ADR-006`):
+- **Embeddings:** `BAAI/bge-m3` (`1024`-dim, local vLLM)
+- **Generator & Judge:** `Qwen/Qwen3.6-35B-A3B` (local OpenAI-compatible vLLM, `$0.00` cloud spend, `2,310,611` total tokens @ `24.8` tok/s)
+- **Context Compression:** Median raw haystack `104,705` tokens (`mean=104,560`, `max=106,620`) → `3,882` median packed tokens (**`27.0×` compression / `96.3%` token reduction**)
+- **Comparability Caveat:** Evaluated with local `Qwen/Qwen3.6-35B-A3B` judge (`local-openai-compatible`). Published LongMemEval leaderboards use cloud `gpt-4o-2024-08-06`; cross-judge scores are not directly interchangeable without re-judging on the same judge model.
 
-| Category | Evolve (`n=120`) | Heldout (`n=60`) | SPEC-015 Target | Heldout p50 (ms) | Status |
-| --- | ---: | ---: | ---: | ---: | --- |
-| `superseded_decision` | `100.0%` (`24/24`) | `100.0%` (`12/12`) | `>= 80%` | `3.19` | PASS |
-| `exact_needle` | `100.0%` (`24/24`) | `100.0%` (`12/12`) | `>= 85%` | `4.28` | PASS |
-| `multi_hop_dependency` | `100.0%` (`24/24`) | `100.0%` (`12/12`) | `>= 80%` | `4.04` | PASS |
-| `cite_or_refuse` | `100.0%` (`24/24`) | `100.0%` (`12/12`) | `>= 80%` | `2.97` | PASS |
-| `procedural_tip_transfer` | `100.0%` (`24/24`) | `100.0%` (`12/12`) | `>= 80%` | `3.29` | PASS |
-| **Overall** | **`100.0%` (`120/120`)** | **`100.0%` (`60/60`)** | **`p50 < 200ms`** | **`3.46`** | **PASS** |
+### Three-Release Verified Progression
+
+| Release | Overall Accuracy | Wilson 95% CI | Recall@5 | Recall@10 | NDCG@5 | Abstention (`n=30`) | Retrieval p50 | Retrieval p95 | Q 400–500 Churn p50 | Cleanup (`23,867` ops) |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `main@6e666c1` (`INIT-031`) | `61.4%` (`307/500`) | `[57.1%, 65.6%]` | `0.8855` | `0.9284` | `0.8694` | `90.0%` (`27/30`) | `10,491.5 ms` | — | `18,437.9 ms` | `23,867 / 23,867` (`0` fails) |
+| `main@6161d0c` (`INIT-032`) | `69.0%` (`345/500`) | `[64.8%, 72.9%]` | `0.9606` | `0.9839` | `0.9368` | `93.3%` (`28/30`) | `667.7 ms` | `1,461.2 ms` | `631.5 ms` | `23,867 / 23,867` (`0` fails) |
+| **`INIT-033` (Current)** | **`75.2%` (`376/500`)** | **`[71.2%, 78.8%]`** | **`0.9604`** | **`0.9814`** | **`0.9366`** | **`96.7%` (`29/30`)** | **`719.0 ms`** | **`1,490.8 ms`** | **`774.5 ms`** | **`23,867 / 23,867` (`0` fails)** |
+
+- **Paired McNemar (`INIT-033` vs `INIT-031`):** `+98` wins / `-29` regressions (`+69` net, `+13.8 pts`, exact two-sided `p = 5.97e-10`).
+- **Paired McNemar (`INIT-033` vs `INIT-032`):** `+61` wins / `-30` regressions (`+31` net, `+6.2 pts`, exact two-sided `p = 0.0015`).
+- **Write & Outbox Latency (`INIT-033`):** Store `p50 = 417.8 ms` (`p95 = 1,053.6 ms`), Outbox drain wait `p50 = 5,693.4 ms`.
+
+### Per-Category Breakdown (`INIT-033`, `budget=4000`)
+
+| Category | n | `INIT-031` | `INIT-032` | **`INIT-033`** | Total Delta | Wilson 95% CI | R@5 | NDCG@5 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: |
+| `single-session-assistant` | 56 | `87.5%` | `98.2%` | **`100.0%` (`56/56`)** | `+12.5 pts` | `[93.6%, 100.0%]` | `1.0000` | `1.0000` |
+| `single-session-user` | 70 | `97.1%` | `97.1%` | **`95.7%` (`67/70`)** | `-1.4 pts` | `[88.1%, 98.5%]` | `1.0000` | `0.9728` |
+| `knowledge-update` | 78 | `64.1%` | `82.1%` | **`87.2%` (`68/78`)** | `+23.1 pts` | `[78.0%, 92.9%]` | `0.9861` | `0.9785` |
+| `temporal-reasoning` | 133 | `49.6%` | `59.4%` | **`64.7%` (`86/133`)** | `+15.0 pts` | `[56.2%, 72.3%]` | `0.9270` | `0.8940` |
+| `multi-session` | 133 | `48.1%` | `50.4%` | **`63.2%` (`84/133`)** | `+15.0 pts` | `[54.7%, 70.9%]` | `0.9558` | `0.9412` |
+| `single-session-preference` | 30 | `33.3%` | `40.0%` | **`50.0%` (`15/30`)** | `+16.7 pts` | `[33.1%, 66.8%]` | `0.9000` | `0.8014` |
+
+### Reproduce
+
+```bash
+python -m benchmarks.academic.longmemeval.dual_pareto \
+  --data-file data/longmemeval/longmemeval_s_cleaned.json \
+  --archivist-url http://127.0.0.1:3100 \
+  --base-url http://127.0.0.1:11434/v1 \
+  --model Qwen/Qwen3.6-35B-A3B \
+  --judge-model Qwen/Qwen3.6-35B-A3B \
+  --max-tokens 4000 \
+  --concurrency 4 \
+  --output .benchmarks/longmemeval_s_500q.json \
+  --markdown-output .benchmarks/longmemeval_s_500q.md
+```
+
+---
+
+## CodeMemBench (`SPEC-015` — 60-Task Sealed Heldout, Deterministic Offline)
+
+Re-verified on `INIT-033` (`SqliteRepository` + `UnifiedRetrievalPipeline` offline deterministic mode, `0` LLM calls, `$0.00` spend, median context `122` tokens, `p95 = 340` tokens):
+
+| Category | Heldout (`n=60`) | SPEC-015 Target | Heldout p50 (ms) | Status |
+| --- | ---: | ---: | ---: | --- |
+| `superseded_decision` | `100.0%` (`12/12`) | `>= 80%` | `5.69` | PASS |
+| `exact_needle` | `100.0%` (`12/12`) | `>= 85%` | `7.54` | PASS |
+| `multi_hop_dependency` | `100.0%` (`12/12`) | `>= 80%` | `8.19` | PASS |
+| `cite_or_refuse` | `100.0%` (`12/12`) | `>= 80%` | `7.36` | PASS |
+| `procedural_tip_transfer` | `100.0%` (`12/12`) | `>= 80%` | `7.67` | PASS |
+| **Overall** | **`100.0%` (`60/60`)** | **`p50 < 200ms`** | **`7.54` (`p95 10.99`)** | **PASS** |
 
 Reproduce:
 
 ```bash
 python -m benchmarks.codemembench.runner --split heldout
 ```
-
-### Sealed 500-Q `LongMemEval_S` Dual-Pareto Harness (DGX Spark Ready)
-
-The sealed 500-Q `LongMemEval_S` Dual-Pareto harness (`benchmarks/academic/longmemeval/dual_pareto.py`) evaluates:
-1. **`zero_llm_local_default`** — `$0` ingest, single-file SQLite WAL + FTS5 + `sqlite-vec` + ONNX, Memory Firewall ON.
-2. **`one_pass_async_consolidated`** — 1-pass batched `AsyncSessionConsolidator` + bi-temporal graph expansion, Memory Firewall ON.
-3. **`firewall_off_control`** — paired McNemar control verifying `< 0.5%` Memory Firewall recall/accuracy delta.
-
-Offline `--dry-run` verification confirms end-to-end 3D Pareto frontier computation, 95% bootstrap CIs, exact two-sided McNemar paired tests, `$0` local cost + tok/s telemetry, and strict `(model, judge_model, backend_id, prompt_hash)` cache isolation. Live 500-Q results are pending execution on local **DGX Spark** (see [`benchmarks/README.md`](../benchmarks/README.md) for the copy-pasteable command; no fabricated or estimated rows are published).
 
 ---
 
