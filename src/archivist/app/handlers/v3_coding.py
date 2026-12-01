@@ -837,6 +837,8 @@ async def _handle_memory_forget(arguments: dict[str, Any]) -> list[TextContent]:
         tenant_id = _resolve_tenant_id()
         existing = await repo.get_chunk(memory_id, tenant_id=tenant_id, include_suppressed=True)
         if existing is None:
+            if not is_permissive_mode():
+                return _json_text(_enumeration_safe_denial())
             return _json_text(
                 {
                     "memory_id": memory_id,
@@ -868,13 +870,7 @@ async def _handle_memory_forget(arguments: dict[str, Any]) -> list[TextContent]:
     if not is_permissive_mode():
         existing_mem = await asyncio.to_thread(store.get_memory, memory_id)
         if existing_mem is None:
-            return _json_text(
-                {
-                    "memory_id": memory_id,
-                    "mode": mode,
-                    "found": False,
-                }
-            )
+            return _json_text(_enumeration_safe_denial())
         owner_scope = str(existing_mem.get("scope") or "").strip()
         auth_err = _authorize_coding_write_scope(owner_scope, arguments, allow_delete_perm=True)
         if auth_err is not None:

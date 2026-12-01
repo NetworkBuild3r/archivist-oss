@@ -346,7 +346,10 @@ def extract_index_entities(
     limit: int = 12,
 ) -> list[dict[str, str]]:
     """Extract sanitized, deterministic entities/topics for zero-LLM indexing (INIT-036/SPEC-005)."""
-    from archivist.security.firewall import sanitize_index_label
+    from archivist.security.firewall import default_firewall, sanitize_index_label
+
+    if text and default_firewall().scan(text).quarantined:
+        return []
 
     candidates: list[tuple[str, str]] = []
     for raw_tag in tags or ():

@@ -271,6 +271,29 @@ async def dispatch_tool(name: str, arguments: dict) -> list[TextContent]:
         )
         m.observe(m.TOOL_DURATION, dur, {"tool": name})
         return result
+    except ValueError as e:
+        dur = round((time.monotonic() - t0) * 1000, 1)
+        logger.warning(
+            "tool.validation_error tool=%s caller=%s duration_ms=%.1f error=%s request_id=%s",
+            name,
+            caller,
+            dur,
+            e,
+            rid,
+        )
+        m.inc(m.TOOL_ERRORS, {"tool": name})
+        m.observe(m.TOOL_DURATION, dur, {"tool": name})
+        from archivist.security.auth_service import redact_archivist_tokens
+        from archivist.security.firewall import default_firewall
+
+        safe_msg = redact_archivist_tokens(default_firewall().scan(str(e)).text)[:300]
+        return error_response(
+            {
+                "error": "validation_error",
+                "message": safe_msg or f"Invalid arguments for tool '{name}'.",
+                "request_id": rid,
+            }
+        )
     except Exception as e:
         dur = round((time.monotonic() - t0) * 1000, 1)
         logger.error(

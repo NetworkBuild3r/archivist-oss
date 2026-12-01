@@ -43,7 +43,7 @@ from archivist.storage.qdrant import qdrant_client
 from archivist.utils.chunking import chunk_text, chunk_text_hierarchical
 from archivist.utils.text_utils import compute_memory_checksum, extract_agent_id_from_path
 from archivist.write.contextual_augment import augment_chunk
-from archivist.write.pre_extractor import extract_needle_entities, pre_extract
+from archivist.write.pre_extractor import extract_index_entities, pre_extract
 from archivist.write.tiering import generate_tiers
 
 if TYPE_CHECKING:
@@ -244,6 +244,26 @@ async def _persist_points(
             raise
 
 
+def _resolve_confined_memory_path(filepath: str) -> Path | None:
+    """Resolve *filepath* strictly inside ``MEMORY_ROOT``, rejecting symlinks and escapes.
+
+    INIT-038/SPEC-001 (SECFIND-022): prevents arbitrary local file reads into
+    Qdrant/FTS5 via path traversal or symlinks planted under ``MEMORY_ROOT``.
+    """
+    try:
+        root = Path(MEMORY_ROOT).resolve()
+        raw_path = Path(filepath)
+        if raw_path.is_symlink():
+            logger.warning("Refusing symlink during indexing: %s", filepath)
+            return None
+        resolved = raw_path.resolve()
+        resolved.relative_to(root)
+    except (OSError, ValueError):
+        logger.warning("Refusing file path outside MEMORY_ROOT: %s", filepath)
+        return None
+    return resolved
+
+
 # ── Indexing ──────────────────────────────────────────────────────────────────
 
 
@@ -255,8 +275,12 @@ async def index_file(filepath: str, hierarchical: bool = True) -> int:
         hierarchical: If True (default), use parent-child chunking (Phase 1).
                       If False, use flat chunking.
     """
+    confined = _resolve_confined_memory_path(filepath)
+    if confined is None:
+        return 0
+
     try:
-        with open(filepath, encoding="utf-8", errors="replace") as f:
+        with open(confined, encoding="utf-8", errors="replace") as f:
             text = f.read()
     except Exception as e:
         logger.warning("Failed to read %s: %s", filepath, e)
@@ -265,11 +289,23 @@ async def index_file(filepath: str, hierarchical: bool = True) -> int:
     if len(text.strip()) < 20:
         return 0
 
-    meta = _extract_metadata(filepath)
+    # INIT-038/SPEC-001 (SECFIND-022): screen file contents through MemoryFirewall
+    # BEFORE chunking, embedding, FTS indexing, or graph entity creation so secrets
+    # are redacted and prompt-injection files are quarantined.
+    from archivist.security.firewall import MemoryFirewall
+    from archivist.security.trust_tiers import TrustTier
+
+    fw_res = MemoryFirewall().scan(text, trust_tier=TrustTier.T2_EXTERNAL)
+    text = fw_res.text
+    _file_trust_tier = fw_res.trust_tier.value
+    _file_quarantined = bool(fw_res.quarantined)
+    _file_quarantine_reasons = list(fw_res.quarantine_reasons)
+
+    meta = _extract_metadata(str(confined))
     from archivist.core.provenance import SourceTrace, default_confidence
 
     _indexer_confidence = default_confidence("system")
-    _indexer_trace = SourceTrace(tool="file_indexer", upstream_source=filepath).to_dict()
+    _indexer_trace = SourceTrace(tool="file_indexer", upstream_source=str(confined)).to_dict()
     ns_config = get_namespace_config(meta["namespace"])
     consistency = ns_config.consistency if ns_config else "eventual"
     ttl_expires_at = compute_ttl(meta["namespace"])
@@ -365,6 +401,9 @@ async def index_file(filepath: str, hierarchical: bool = True) -> int:
                 "retention_class": "standard",
                 "confidence": _indexer_confidence,
                 "source_trace": _indexer_trace,
+                "trust_tier": _file_trust_tier,
+                "quarantined": _file_quarantined,
+                "quarantine_reasons": _file_quarantine_reasons,
             }
             if ttl_expires_at is not None:
                 payload["ttl_expires_at"] = ttl_expires_at
@@ -416,6 +455,9 @@ async def index_file(filepath: str, hierarchical: bool = True) -> int:
                 "retention_class": "standard",
                 "confidence": _indexer_confidence,
                 "source_trace": _indexer_trace,
+                "trust_tier": _file_trust_tier,
+                "quarantined": _file_quarantined,
+                "quarantine_reasons": _file_quarantine_reasons,
             }
             if ttl_expires_at is not None:
                 payload["ttl_expires_at"] = ttl_expires_at
@@ -425,7 +467,7 @@ async def index_file(filepath: str, hierarchical: bool = True) -> int:
     if points:
         # Delete old points only AFTER chunking and embedding have succeeded so
         # a transient embedding/LLM failure never leaves the file unindexed (MIN-8).
-        await delete_file_points(filepath)
+        await delete_file_points(str(confined), namespace=meta.get("namespace", ""))
 
         _coll = ensure_collection(meta.get("namespace", ""))
 
@@ -444,7 +486,9 @@ async def index_file(filepath: str, hierarchical: bool = True) -> int:
                 )
 
         async def _primary_extra_txn_work(txn: "MemoryTransaction") -> None:
-            """Register FTS5 chunks (if enabled) and needle tokens for all points."""
+            """Register FTS5 chunks (if enabled) and needle tokens for clean points."""
+            if _file_quarantined:
+                return
             if BM25_ENABLED:
                 for p in points:
                     pl = p.payload or {}
@@ -490,41 +534,42 @@ async def index_file(filepath: str, hierarchical: bool = True) -> int:
         _actor_id = meta.get("actor_id", "")
         _actor_type = meta.get("actor_type", "")
 
-        _seen_entity_names: set[str] = set()
-        for p in points:
-            pl = p.payload or {}
-            if not pl.get("is_parent", False):
-                continue
-            _hints = _hints_by_id.get(str(p.id), {})
-            _needle_ents = extract_needle_entities(pl.get("text", ""))
-            for ent in _hints.get("entities", []) + _needle_ents:
-                ename = ent["name"].strip()
-                if ename and ename not in _seen_entity_names:
-                    _seen_entity_names.add(ename)
-                    etype = ent.get("type", "unknown")
-                    _eid = await upsert_entity(
-                        ename,
-                        etype,
-                        namespace=_ns or "user:global",
-                        actor_id=_actor_id,
-                        actor_type=_actor_type,
-                    )
-                    await add_fact(
-                        _eid,
-                        pl.get("text", "")[:200],
-                        _src_file,
-                        _agent,
-                        namespace=_ns or "user:global",
-                        memory_id=str(p.id),
-                        confidence=_indexer_confidence,
-                        provenance="file_indexer",
-                        actor_id=_actor_id,
-                    )
+        # INIT-038/SPEC-001 (SECFIND-022): never create active graph entities/facts
+        # for quarantined files; sanitize clean entity labels via extract_index_entities.
+        if not _file_quarantined:
+            _seen_entity_names: set[str] = set()
+            for p in points:
+                pl = p.payload or {}
+                if not pl.get("is_parent", False):
+                    continue
+                for ent in extract_index_entities(pl.get("text", ""), limit=24):
+                    ename = ent["name"].strip()
+                    if ename and ename not in _seen_entity_names:
+                        _seen_entity_names.add(ename)
+                        etype = ent.get("type", "unknown")
+                        _eid = await upsert_entity(
+                            ename,
+                            etype,
+                            namespace=_ns or "user:global",
+                            actor_id=_actor_id,
+                            actor_type=_actor_type,
+                        )
+                        await add_fact(
+                            _eid,
+                            pl.get("text", "")[:200],
+                            _src_file,
+                            _agent,
+                            namespace=_ns or "user:global",
+                            memory_id=str(p.id),
+                            confidence=_indexer_confidence,
+                            provenance="file_indexer",
+                            actor_id=_actor_id,
+                        )
 
         # Reverse HyDE: generate hypothetical questions for parent chunks (parallel)
         from archivist.core.config import REVERSE_HYDE_ENABLED
 
-        if REVERSE_HYDE_ENABLED:
+        if REVERSE_HYDE_ENABLED and not _file_quarantined:
             from archivist.write.hyde import generate_reverse_hyde_questions
 
             _rh_semaphore = asyncio.Semaphore(3)
@@ -590,7 +635,7 @@ async def index_file(filepath: str, hierarchical: bool = True) -> int:
         # Synthetic question generation: multi-representation indexing
         import archivist.core.config as _cfg
 
-        if _cfg.SYNTHETIC_QUESTIONS_ENABLED:
+        if _cfg.SYNTHETIC_QUESTIONS_ENABLED and not _file_quarantined:
             from archivist.write.synthetic_questions import generate_and_embed_synthetic_points
 
             _sq_semaphore = asyncio.Semaphore(3)
@@ -652,18 +697,22 @@ async def index_file(filepath: str, hierarchical: bool = True) -> int:
     return len(points)
 
 
-async def delete_file_points(filepath: str) -> None:
+async def delete_file_points(filepath: str, *, namespace: str = "") -> None:
     """Remove all points for a given file path from Qdrant, FTS5, needle_registry, and memory_points."""
     rel = os.path.relpath(filepath, MEMORY_ROOT)
     client = qdrant_client()
     from archivist.core.config import OUTBOX_ENABLED
 
-    for _coll in collections_for_query(""):
+    must_conditions = [FieldCondition(key="file_path", match=MatchValue(value=rel))]
+    if namespace:
+        must_conditions.append(FieldCondition(key="namespace", match=MatchValue(value=namespace)))
+
+    for _coll in collections_for_query(namespace):
         if OUTBOX_ENABLED:
             try:
                 from archivist.storage.transaction import MemoryTransaction
 
-                _filt = Filter(must=[FieldCondition(key="file_path", match=MatchValue(value=rel))])
+                _filt = Filter(must=must_conditions)
                 async with MemoryTransaction() as txn:
                     txn.enqueue_qdrant_delete_filter(
                         _coll,
@@ -685,9 +734,7 @@ async def delete_file_points(filepath: str) -> None:
             try:
                 client.delete(
                     collection_name=_coll,
-                    points_selector=Filter(
-                        must=[FieldCondition(key="file_path", match=MatchValue(value=rel))]
-                    ),
+                    points_selector=Filter(must=must_conditions),
                 )
             except Exception as _e:
                 logger.warning(
@@ -701,11 +748,14 @@ async def delete_file_points(filepath: str) -> None:
     try:
         from archivist.storage.sqlite_pool import pool as _del_pool
 
+        sql_sel = (
+            "SELECT qdrant_id FROM memory_chunks WHERE file_path = ? AND namespace = ?"
+            if namespace
+            else "SELECT qdrant_id FROM memory_chunks WHERE file_path = ?"
+        )
+        sql_params = (rel, namespace) if namespace else (rel,)
         async with _del_pool.write() as conn:
-            cur = await conn.execute(
-                "SELECT qdrant_id FROM memory_chunks WHERE file_path = ?",
-                (rel,),
-            )
+            cur = await conn.execute(sql_sel, sql_params)
             old_ids = [str(r["qdrant_id"]) for r in await cur.fetchall() if r["qdrant_id"]]
             for i in range(0, len(old_ids), 500):
                 batch = old_ids[i : i + 500]
@@ -723,7 +773,7 @@ async def delete_file_points(filepath: str) -> None:
         logger.debug("indexer.delete_file_points: auxiliary table cleanup skipped: %s", _e)
 
     if BM25_ENABLED:
-        await delete_fts_chunks_by_file(rel)
+        await delete_fts_chunks_by_file(rel, namespace=namespace)
 
 
 _SKIP_DIRS = {"node_modules", ".git", ".cache", "__pycache__", ".pnpm", "dist", "build"}
@@ -732,12 +782,16 @@ _SKIP_DIRS = {"node_modules", ".git", ".cache", "__pycache__", ".pnpm", "dist", 
 async def full_index(hierarchical: bool = True) -> int:
     """Walk all .md files under MEMORY_ROOT and index them."""
     total = 0
-    for root, dirs, files in os.walk(MEMORY_ROOT):
-        dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
+    for root, dirs, files in os.walk(MEMORY_ROOT, followlinks=False):
+        dirs[:] = [
+            d for d in dirs if d not in _SKIP_DIRS and not os.path.islink(os.path.join(root, d))
+        ]
         for fname in files:
             if not fname.endswith(".md"):
                 continue
             filepath = os.path.join(root, fname)
+            if os.path.islink(filepath):
+                continue
             try:
                 count = await index_file(filepath, hierarchical=hierarchical)
                 total += count

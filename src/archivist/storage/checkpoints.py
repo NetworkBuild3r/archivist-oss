@@ -192,6 +192,14 @@ async def create_checkpoint(
     if not agent_id or not session_id or not namespace:
         raise ValueError("agent_id, session_id, and namespace are required")
 
+    # INIT-038/SPEC-004 (SECFIND-028): validate parent_checkpoint_id exists in
+    # the same namespace and is owned by agent_id before inserting.
+    if parent_checkpoint_id is not None:
+        parent = await get_checkpoint(parent_checkpoint_id, namespace=namespace)
+        if parent is None:
+            raise ValueError("parent checkpoint not found in namespace")
+        _require_owner(parent, agent_id)
+
     cid = checkpoint_id or str(uuid.uuid4())
     created_at = datetime.now(UTC).isoformat()
     safe_metadata = _sanitize_client_metadata(metadata)
@@ -312,12 +320,16 @@ async def link_parent(
     parent_checkpoint_id: str,
     *,
     namespace: str,
+    agent_id: str | None = None,
 ) -> CheckpointRecord | None:
     """Set ``parent_checkpoint_id`` on an existing checkpoint (same namespace).
 
-    Both rows must exist in *namespace*. Returns the updated child record, or
-    ``None`` if the child is missing / out of namespace. Raises ``ValueError``
-    if the parent is missing, out of namespace, or equals the child id.
+    Both rows must exist in *namespace* and belong to the same owner (and to
+    *agent_id* when provided). Rejects ancestor cycles so parent chains remain
+    strictly acyclic. Returns the updated child record, or ``None`` if the
+    child is missing / out of namespace. Raises ``ValueError`` if the parent is
+    missing, out of namespace, equals the child id, or would create a cycle;
+    raises ``CheckpointAuthzError`` (``PermissionError``) on owner mismatch.
     """
     from archivist.storage.sqlite_pool import pool
 
@@ -329,6 +341,33 @@ async def link_parent(
     parent = await get_checkpoint(parent_checkpoint_id, namespace=namespace)
     if parent is None:
         raise ValueError("parent checkpoint not found in namespace")
+
+    child = await get_checkpoint(checkpoint_id, namespace=namespace)
+    if child is None:
+        return None
+
+    # INIT-038/SPEC-004 (SECFIND-028): enforce same-owner lineage and caller ownership.
+    if agent_id is not None:
+        _require_owner(child, agent_id)
+        _require_owner(parent, agent_id)
+    else:
+        _require_owner(parent, child.agent_id)
+
+    # INIT-038/SPEC-004 (SECFIND-028): walk ancestors of parent to reject cycles.
+    seen: set[str] = {checkpoint_id}
+    cursor_id: str | None = parent_checkpoint_id
+    for _ in range(1024):
+        if cursor_id is None:
+            break
+        if cursor_id in seen:
+            raise ValueError("cycle detected in checkpoint parent chain")
+        seen.add(cursor_id)
+        node = await get_checkpoint(cursor_id, namespace=namespace)
+        if node is None:
+            break
+        cursor_id = node.parent_checkpoint_id
+    else:
+        raise ValueError("cycle detected or parent chain exceeds max depth")
 
     async with pool.write() as conn:
         cur = await conn.execute(

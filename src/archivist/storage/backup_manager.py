@@ -21,6 +21,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -30,7 +31,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 
@@ -240,21 +241,59 @@ def create_snapshot(label: str = "") -> dict:
     return manifest
 
 
+_COLLECTION_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+
+
+def _validate_collection_name(collection_name: str) -> str:
+    """Validate a Qdrant collection name before embedding in a URL path (INIT-038/SPEC-003)."""
+    if (
+        not isinstance(collection_name, str)
+        or not _COLLECTION_NAME_RE.fullmatch(collection_name)
+        or ".." in collection_name
+    ):
+        raise SnapshotPathError(f"Invalid Qdrant collection name: {collection_name!r}")
+    return collection_name
+
+
+def _resolve_snapshot_member(snap_dir: Path, member: str) -> Path:
+    """Resolve a manifest-referenced file strictly inside ``snap_dir`` (INIT-038/SPEC-003)."""
+    if not isinstance(member, str) or not member or "\x00" in member:
+        raise SnapshotPathError(f"Invalid snapshot member path: {member!r}")
+    member_path = Path(member)
+    if member_path.is_absolute():
+        raise SnapshotPathError(f"Absolute snapshot member path rejected: {member!r}")
+    candidate = snap_dir / member_path
+    if candidate.is_symlink():
+        raise SnapshotPathError(f"Symlink snapshot member rejected: {member!r}")
+    resolved_dir = snap_dir.resolve()
+    resolved_candidate = candidate.resolve()
+    try:
+        resolved_candidate.relative_to(resolved_dir)
+    except ValueError as exc:
+        raise SnapshotPathError(
+            f"Snapshot member escapes snapshot directory: {member!r}"
+        ) from exc
+    return resolved_candidate
+
+
 def _backup_qdrant_collection(collection_name: str, snap_dir: Path) -> dict:
     """Create and download a Qdrant snapshot for a single collection."""
+    _validate_collection_name(collection_name)
+    encoded_coll = quote(collection_name, safe="")
     point_count = _collection_point_count(collection_name)
 
-    resp = _qdrant_http("post", f"/collections/{collection_name}/snapshots")
+    resp = _qdrant_http("post", f"/collections/{encoded_coll}/snapshots")
     snap_info = resp.json().get("result", {})
     snap_name = snap_info.get("name", "")
 
     if not snap_name:
         raise RuntimeError(f"Qdrant returned no snapshot name for '{collection_name}'")
 
-    dl_url = f"/collections/{collection_name}/snapshots/{snap_name}"
+    encoded_snap = quote(str(snap_name), safe="")
+    dl_url = f"/collections/{encoded_coll}/snapshots/{encoded_snap}"
     dl_resp = _qdrant_http("get", dl_url)
 
-    out_path = snap_dir / f"qdrant_{collection_name}.snapshot"
+    out_path = _resolve_snapshot_member(snap_dir, f"qdrant_{collection_name}.snapshot")
     with open(out_path, "wb") as f:
         f.write(dl_resp.content)
 
@@ -536,7 +575,11 @@ def restore_snapshot(
 
     if target in ("all", "qdrant"):
         for coll, info in manifest.get("collections", {}).items():
-            snap_file = snap_dir / info.get("snapshot_file", "")
+            # INIT-038/SPEC-003 (SECFIND-019): validate collection name and confine
+            # manifest snapshot_file strictly under snap_dir before opening/uploading.
+            _validate_collection_name(coll)
+            raw_snap_file = info.get("snapshot_file", "") if isinstance(info, dict) else ""
+            snap_file = _resolve_snapshot_member(snap_dir, raw_snap_file)
             if snap_file.is_file():
                 try:
                     _restore_qdrant_collection(coll, snap_file)
@@ -590,10 +633,12 @@ def restore_snapshot(
 
 def _restore_qdrant_collection(collection_name: str, snapshot_file: Path) -> None:
     """Upload a snapshot file to restore a Qdrant collection."""
+    _validate_collection_name(collection_name)
+    encoded_coll = quote(collection_name, safe="")
     with open(snapshot_file, "rb") as f:
         _qdrant_http(
             "post",
-            f"/collections/{collection_name}/snapshots/upload",
+            f"/collections/{encoded_coll}/snapshots/upload",
             files={"snapshot": (snapshot_file.name, f, "application/octet-stream")},
             params={"priority": "snapshot"},
         )

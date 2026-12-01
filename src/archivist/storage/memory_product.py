@@ -291,7 +291,9 @@ async def _load_scope_chunks(
                        date, memory_type, is_excluded, actor_id, actor_type,
                        importance, tier_label, ttl_at, decay_rate
                 FROM memory_chunks
-                WHERE namespace = ? AND agent_id = ? AND is_excluded = 0
+                WHERE namespace = ? AND agent_id = ?
+                  AND is_excluded = 0
+                  AND COALESCE(is_suppressed, 0) = 0
                 ORDER BY file_path, chunk_index
                 """,
                 (namespace, agent_id),
@@ -303,7 +305,9 @@ async def _load_scope_chunks(
                        date, memory_type, is_excluded, actor_id, actor_type,
                        importance, tier_label, ttl_at, decay_rate
                 FROM memory_chunks
-                WHERE namespace = ? AND is_excluded = 0
+                WHERE namespace = ?
+                  AND is_excluded = 0
+                  AND COALESCE(is_suppressed, 0) = 0
                 ORDER BY file_path, chunk_index
                 """,
                 (namespace,),
@@ -500,6 +504,14 @@ async def create_scope_snapshot(
         parent = await get_scope_version(parent_version_id)
         if parent is None:
             raise MemoryProductNotFoundError(f"parent version '{parent_version_id}' not found")
+        # INIT-038/SPEC-003 (SECFIND-025): authorize parent_version_id read and
+        # return uniform not_found to eliminate cross-tenant version existence oracle.
+        try:
+            _require_rbac(caller_agent_id, "read", parent.source_namespace)
+        except MemoryProductAuthzError as exc:
+            raise MemoryProductNotFoundError(
+                f"parent version '{parent_version_id}' not found"
+            ) from exc
 
     chunks = await _load_scope_chunks(namespace=namespace, agent_id=agent_id)
     vecs = list(vectors or [])
@@ -595,7 +607,14 @@ async def fork_from_snapshot(
     if source is None:
         raise MemoryProductNotFoundError(f"source version '{source_version_id}' not found")
 
-    _require_rbac(caller_agent_id, "read", source.source_namespace)
+    # INIT-038/SPEC-003 (SECFIND-025): return uniform not_found when caller cannot
+    # read the source version's namespace to prevent UUID existence probing.
+    try:
+        _require_rbac(caller_agent_id, "read", source.source_namespace)
+    except MemoryProductAuthzError as exc:
+        raise MemoryProductNotFoundError(
+            f"source version '{source_version_id}' not found"
+        ) from exc
     _require_rbac(caller_agent_id, "write", target_namespace)
 
     if not source.archive_id:
@@ -806,9 +825,14 @@ async def export_scope(
         existing = await get_scope_version(version_id)
         if existing is None:
             raise MemoryProductNotFoundError(f"version '{version_id}' not found")
+        # INIT-038/SPEC-003 (SECFIND-025): return uniform not_found when version
+        # belongs to another namespace or caller lacks read on its namespace.
         if existing.source_namespace != namespace:
-            raise MemoryProductAuthzError("version belongs to a different namespace than requested")
-        _require_rbac(caller_agent_id, "read", existing.source_namespace)
+            raise MemoryProductNotFoundError(f"version '{version_id}' not found")
+        try:
+            _require_rbac(caller_agent_id, "read", existing.source_namespace)
+        except MemoryProductAuthzError as exc:
+            raise MemoryProductNotFoundError(f"version '{version_id}' not found") from exc
         if not existing.archive_id:
             raise MemoryProductConflictError("version has no archive_id to export")
         snap_dir = _snapshot_dir(existing.archive_id)
@@ -953,6 +977,25 @@ async def import_scope(
         raise MemoryProductConflictError(
             f"archive exceeds max chunks ({len(chunks)} > {MAP_IMPORT_MAX_CHUNKS})"
         )
+
+    # INIT-038/SPEC-003 (SECFIND-025): screen every imported chunk through
+    # MemoryFirewall before opening a write transaction — reject quarantined
+    # prompt-injection payloads and redact secrets before persistence.
+    from archivist.security.firewall import MemoryFirewall
+    from archivist.security.trust_tiers import TrustTier
+
+    fw = MemoryFirewall()
+    screened_chunks: list[dict[str, Any]] = []
+    for chunk in chunks:
+        raw_text = str(chunk.get("text") or "")
+        fw_res = fw.scan(raw_text, trust_tier=TrustTier.T2_EXTERNAL)
+        if fw_res.quarantined:
+            raise MemoryProductConflictError(
+                "import rejected by MemoryFirewall: quarantined content detected "
+                f"({', '.join(fw_res.quarantine_reasons)})"
+            )
+        screened_chunks.append({**chunk, "text": fw_res.text})
+    chunks = screened_chunks
 
     existing = await _target_scope_chunk_count(target_namespace, target_agent_id)
     if existing > 0:

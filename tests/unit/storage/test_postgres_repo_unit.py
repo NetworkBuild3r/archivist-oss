@@ -250,7 +250,10 @@ async def test_postgres_repo_crud_search_graph_and_consolidation():
         "source_name": "Gateway",
         "target_name": "Billing",
     }
-    conn.fetchrow_responses = [ent_row, fact_row, None, rel_row]
+    # INIT-038/SPEC-004: upsert_fact verifies entity ownership (1 fetchrow) and
+    # upsert_relationship verifies source + target entity ownership (2 fetchrows).
+    owner_ok = {"?column?": 1}
+    conn.fetchrow_responses = [ent_row, owner_ok, fact_row, owner_ok, owner_ok, None, rel_row]
     conn.fetchval_responses = [11, 21]
     e = await repo.upsert_entity("Gateway", tenant_id="t1", scope_id="project:pg")
     f = await repo.upsert_fact(

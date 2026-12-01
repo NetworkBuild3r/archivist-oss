@@ -328,12 +328,12 @@ async def _handle_map_get(arguments: dict) -> list[TextContent]:
     logger.info("archivist_map_get caller=%s version_id=%s", caller, version_id)
     try:
         record = await get_scope_version(version_id)
-        if record is None:
+        if record is None or require_rbac(caller, "read", record.source_namespace):
+            # INIT-038/SPEC-003 (SECFIND-025): uniform not_found eliminates
+            # cross-tenant version_id existence oracle.
             return error_response(
                 {"error": "not_found", "reason": f"version '{version_id}' not found"}
             )
-        if denied := require_rbac(caller, "read", record.source_namespace):
-            return denied
     except Exception as exc:
         # MemoryProduct* + SnapshotPathError are covered by these bases.
         if isinstance(exc, MemoryProductError | ValueError):

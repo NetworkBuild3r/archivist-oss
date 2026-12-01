@@ -660,6 +660,7 @@ async def test_min8_indexer_preserves_old_points_when_embed_fails(tmp_path):
 
     del_mock = AsyncMock()
     with (
+        patch.object(indexer, "MEMORY_ROOT", str(tmp_path)),
         patch.object(indexer, "delete_file_points", new=del_mock),
         patch.object(indexer, "embed_batch", new=AsyncMock(side_effect=RuntimeError("embed down"))),
     ):

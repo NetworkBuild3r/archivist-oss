@@ -1140,30 +1140,43 @@ class LocalMemoryStore:
             "token_estimate": count_tokens(framed_md),
         }
 
-    def stats(self) -> dict[str, Any]:
-        """Return compact storage & token savings summary for ``archivist://health`` & stats."""
+    def stats(self, *, allowed_scopes: Sequence[str] | None = None) -> dict[str, Any]:
+        """Return compact storage & token savings summary for ``archivist://health`` & stats.
+
+        When *allowed_scopes* is provided (non-admin strict RBAC caller), totals and
+        scope counts are filtered strictly to matching authorized scopes so global
+        multi-tenant counts are never leaked.
+        """
+        import fnmatch
+
         with self._read_lock:
             rconn = self._require_read_conn()
-            total = int(
-                rconn.execute("SELECT COUNT(*) FROM memory_chunks WHERE suppressed = 0").fetchone()[
-                    0
-                ]
-            )
-            quarantined = int(
-                rconn.execute(
-                    "SELECT COUNT(*) FROM memory_chunks WHERE suppressed = 0 AND trust_tier = ?",
-                    (TrustTier.T3_QUARANTINED.value,),
-                ).fetchone()[0]
-            )
-            total_tokens = int(
-                rconn.execute(
-                    "SELECT COALESCE(SUM(token_count), 0) FROM memory_chunks WHERE suppressed = 0"
-                ).fetchone()[0]
-            )
-            scopes_rows = rconn.execute(
-                "SELECT scope_id, COUNT(*) AS cnt FROM memory_chunks "
-                "WHERE suppressed = 0 GROUP BY scope_id ORDER BY cnt DESC"
+            rows = rconn.execute(
+                "SELECT scope_id, trust_tier, COUNT(*) AS cnt, "
+                "COALESCE(SUM(token_count), 0) AS tok "
+                "FROM memory_chunks WHERE suppressed = 0 "
+                "GROUP BY scope_id, trust_tier"
             ).fetchall()
+
+        total = 0
+        quarantined = 0
+        total_tokens = 0
+        scope_counts: dict[str, int] = {}
+        for r in rows:
+            sid = str(r["scope_id"])
+            if allowed_scopes is not None and not any(
+                fnmatch.fnmatchcase(sid, pat) for pat in allowed_scopes
+            ):
+                continue
+            cnt = int(r["cnt"])
+            tok = int(r["tok"])
+            total += cnt
+            total_tokens += tok
+            if str(r["trust_tier"]) == TrustTier.T3_QUARANTINED.value:
+                quarantined += cnt
+            scope_counts[sid] = scope_counts.get(sid, 0) + cnt
+
+        ordered_scopes = dict(sorted(scope_counts.items(), key=lambda kv: (-kv[1], kv[0])))
         return {
             "status": "ok",
             "db_path": str(self.db_path),
@@ -1173,5 +1186,5 @@ class LocalMemoryStore:
             "active_memories": total,
             "quarantined_memories": quarantined,
             "total_stored_tokens": total_tokens,
-            "scopes": {str(r["scope_id"]): int(r["cnt"]) for r in scopes_rows},
+            "scopes": ordered_scopes,
         }

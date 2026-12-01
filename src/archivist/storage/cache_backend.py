@@ -93,6 +93,24 @@ class MemoryBackend(CacheBackend):
             return len(self._store)
 
 
+from urllib.parse import urlsplit, urlunsplit
+
+
+def _redact_url(url: str) -> str:
+    """Strip credentials (user:password@) from a Redis URL before logging (INIT-038/SPEC-004)."""
+    try:
+        parts = urlsplit(url)
+        if parts.username is None and parts.password is None:
+            return url
+        host = parts.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        netloc = f"***@{host}" if not parts.port else f"***@{host}:{parts.port}"
+        return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+    except Exception:
+        return "<redacted-url>"
+
+
 class RedisBackend(CacheBackend):
     """Redis/Valkey-backed cache — shared across pods, native TTL."""
 
@@ -119,7 +137,7 @@ class RedisBackend(CacheBackend):
                 )
                 client.ping()
                 self._client = client
-                logger.info("Connected to Redis at %s", REDIS_URL)
+                logger.info("Connected to Redis at %s", _redact_url(REDIS_URL))
             except ImportError:
                 logger.error("redis package not installed — pip install redis")
                 raise

@@ -1733,7 +1733,7 @@ class PostgresAuthRepository:
                  WHERE token_hash = $1
                    AND revoked_at IS NULL
                    AND uses_count < max_uses
-                   AND expires_at > $2
+                   AND expires_at::timestamptz > $2::timestamptz
                 RETURNING *
                 """,
                 token_hash,
@@ -1844,12 +1844,17 @@ class PostgresAuthRepository:
                 rows = await conn.fetch(
                     """
                     WITH RECURSIVE tree AS (
-                        SELECT id FROM auth_principals WHERE id = $1
+                        SELECT id, ARRAY[id] AS path, 0 AS depth
+                        FROM auth_principals
+                        WHERE id = $1
                         UNION ALL
-                        SELECT p.id FROM auth_principals p
+                        SELECT p.id, t.path || p.id, t.depth + 1
+                        FROM auth_principals p
                         JOIN tree t ON p.parent_principal_id = t.id
+                        WHERE NOT (p.id = ANY(t.path))
+                          AND t.depth < 64
                     )
-                    SELECT id FROM tree
+                    SELECT DISTINCT id FROM tree
                     """,
                     principal_id,
                 )
