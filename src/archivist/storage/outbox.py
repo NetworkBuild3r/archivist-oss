@@ -327,9 +327,11 @@ class OutboxProcessor:
                 evt_type == EventType.QDRANT_DELETE
                 and col
                 and isinstance(parsed_payload.get("ids"), list)
+                and parsed_payload.get("ids")
                 and idx + 1 < n_events
                 and parsed_events[idx + 1][1] == EventType.QDRANT_DELETE
                 and parsed_events[idx + 1][2].get("collection") == col
+                and parsed_events[idx + 1][2].get("ids")
             ):
                 run = []
                 combined_ids: list[str] = []
@@ -338,6 +340,7 @@ class OutboxProcessor:
                     and parsed_events[idx][1] == EventType.QDRANT_DELETE
                     and parsed_events[idx][2].get("collection") == col
                     and isinstance(parsed_events[idx][2].get("ids"), list)
+                    and parsed_events[idx][2].get("ids")
                     and len(combined_ids) < 500
                 ):
                     run.append(parsed_events[idx])
@@ -359,10 +362,12 @@ class OutboxProcessor:
                 and col
                 and not parsed_payload.get("embed_deferred")
                 and isinstance(parsed_payload.get("points"), list)
+                and parsed_payload.get("points")
                 and idx + 1 < n_events
                 and parsed_events[idx + 1][1] == EventType.QDRANT_UPSERT
                 and parsed_events[idx + 1][2].get("collection") == col
                 and not parsed_events[idx + 1][2].get("embed_deferred")
+                and parsed_events[idx + 1][2].get("points")
             ):
                 run = []
                 combined_raw: list[dict[str, Any]] = []
@@ -372,6 +377,7 @@ class OutboxProcessor:
                     and parsed_events[idx][2].get("collection") == col
                     and not parsed_events[idx][2].get("embed_deferred")
                     and isinstance(parsed_events[idx][2].get("points"), list)
+                    and parsed_events[idx][2].get("points")
                     and (not run or len(combined_raw) + len(parsed_events[idx][2]["points"]) <= 200)
                 ):
                     run.append(parsed_events[idx])
