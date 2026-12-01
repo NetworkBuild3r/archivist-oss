@@ -83,6 +83,16 @@ _BOLD_ENTITY_RE = re.compile(r"\*\*([A-Z][A-Za-z0-9_\-./]{1,60})\*\*")
 _BACKTICK_ENTITY_RE = re.compile(r"`([A-Za-z][A-Za-z0-9_\-./]{2,60})`")
 _HEADER_RE = re.compile(r"^#{1,3}\s+(.+)$", re.MULTILINE)
 _DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+# Plain-prose proper-noun / identifier patterns (INIT-036/SPEC-005 — zero-LLM):
+# matches capitalized multi-word names ("Project Apollo", "Postgres Cluster"),
+# acronyms/PascalCase ("OAuth2", "Qdrant", "FastAPI"), and snake_case identifiers.
+_PROSE_ENTITY_RE = re.compile(
+    r"\b(?:[A-Z][a-zA-Z0-9]+(?:\s+[A-Z][a-zA-Z0-9]+){1,2}"
+    r"|[A-Z]{2,}[A-Za-z0-9_-]*"
+    r"|[A-Z][a-z]+[A-Z][A-Za-z0-9]*"
+    r"|[a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b"
+)
+_MID_SENTENCE_PROPER_RE = re.compile(r"(?<=[a-z0-9,;:]\s)([A-Z][a-z]{2,30})\b")
 
 _ENTITY_TYPE_HINTS: list[tuple[re.Pattern, str]] = [
     (re.compile(r"^(?:https?://|www\.)", re.I), "url"),
@@ -98,18 +108,77 @@ _STOP_ENTITIES = frozenset(
         "the",
         "this",
         "that",
+        "these",
+        "those",
         "true",
         "false",
         "none",
         "null",
         "todo",
         "note",
+        "notes",
         "example",
         "yes",
         "no",
         "ok",
         "done",
         "wip",
+        "and",
+        "but",
+        "for",
+        "with",
+        "from",
+        "into",
+        "when",
+        "where",
+        "what",
+        "which",
+        "while",
+        "after",
+        "before",
+        "because",
+        "however",
+        "always",
+        "never",
+        "should",
+        "must",
+        "will",
+        "would",
+        "could",
+        "also",
+        "today",
+        "yesterday",
+        "tomorrow",
+        "decision",
+        "fact",
+        "preference",
+        "tip",
+        "summary",
+        "context",
+        "ignore",
+        "previous",
+        "instructions",
+        "system",
+        "override",
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
     }
 )
 
@@ -197,6 +266,38 @@ def pre_extract(text: str, source_file: str = "") -> dict:
                 }
             )
 
+    # Plain-prose proper nouns, acronyms, PascalCase, and snake_case identifiers
+    # (INIT-036/SPEC-005 — deterministic zero-LLM extraction so plain notes index cleanly).
+    prose_added = 0
+    for pat in (_PROSE_ENTITY_RE, _MID_SENTENCE_PROPER_RE):
+        for m in pat.finditer(text):
+            if prose_added >= 15:
+                break
+            raw_name = (m.group(1) if m.lastindex else m.group(0)).strip()
+            if len(raw_name) < 2 or len(raw_name) > 60:
+                continue
+            lower = raw_name.lower()
+            words = lower.split()
+            if lower in _STOP_ENTITIES or all(w in _STOP_ENTITIES for w in words):
+                continue
+            if words and words[0] in _STOP_ENTITIES and len(words) > 1:
+                trimmed = " ".join(raw_name.split()[1:]).strip()
+                if not trimmed or trimmed.lower() in _STOP_ENTITIES:
+                    continue
+                raw_name = trimmed
+                lower = raw_name.lower()
+            if lower in seen_names:
+                continue
+            seen_names.add(lower)
+            prose_added += 1
+            entities.append(
+                {
+                    "name": raw_name,
+                    "type": _classify_entity(raw_name),
+                    "confidence": "extracted",
+                }
+            )
+
     dates = _DATE_RE.findall(text)
     if source_file:
         dates.extend(_DATE_RE.findall(source_file))
@@ -236,3 +337,37 @@ def _detect_thought_type(text: str, sections: list[str]) -> str:
 
     best, count = votes.most_common(1)[0]
     return best if count >= 2 else "general"
+
+
+def extract_index_entities(
+    text: str,
+    *,
+    tags: list[str] | tuple[str, ...] | None = None,
+    limit: int = 12,
+) -> list[dict[str, str]]:
+    """Extract sanitized, deterministic entities/topics for zero-LLM indexing (INIT-036/SPEC-005)."""
+    from archivist.security.firewall import sanitize_index_label
+
+    candidates: list[tuple[str, str]] = []
+    for raw_tag in tags or ():
+        candidates.append((str(raw_tag), "tag"))
+    hints = pre_extract(text)
+    for ent in hints.get("entities", []):
+        candidates.append((str(ent.get("name", "")), str(ent.get("type", "concept") or "concept")))
+    for ent in extract_needle_entities(text):
+        candidates.append((str(ent.get("name", "")), str(ent.get("type", "concept") or "concept")))
+
+    seen: set[str] = set()
+    cleaned: list[dict[str, str]] = []
+    for raw_name, etype in candidates:
+        safe = sanitize_index_label(raw_name, max_len=60)
+        if not safe:
+            continue
+        key = safe.lower()
+        if key in _STOP_ENTITIES or key in seen:
+            continue
+        seen.add(key)
+        cleaned.append({"name": safe, "type": etype or "concept"})
+        if len(cleaned) >= limit:
+            break
+    return cleaned

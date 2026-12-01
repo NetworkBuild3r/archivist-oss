@@ -416,8 +416,16 @@ def filter_agents_for_read(
 
 
 def is_permissive_mode() -> bool:
-    """True when NAMESPACES_CONFIG_PATH is unset and all access is allowed."""
+    """True when NAMESPACES_CONFIG_PATH is unset and no verified zero-trust context is active.
+
+    Under verified zero-trust authentication (``RequestContext.is_verified_zero_trust``),
+    access control ALWAYS fails closed against dynamic grants / roles / ceilings even
+    when ``NAMESPACES_CONFIG_PATH`` is unset (INIT-036/SPEC-001).
+    """
     get_config()
+    effective_ctx = _active_request_context()
+    if effective_ctx is not None and effective_ctx.is_verified_zero_trust:
+        return False
     return _permissive_fallback
 
 

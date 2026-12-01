@@ -100,6 +100,80 @@ def get_resource_templates() -> list[ResourceTemplate]:
     ]
 
 
+def _authorize_resource_read(
+    scope: str | None,
+) -> tuple[dict[str, Any] | None, list[str] | None]:
+    """Enforce caller authorization for MCP resource reads (INIT-036/SPEC-002).
+
+    Returns ``(error_payload, allowed_scopes)``:
+    - ``error_payload`` is non-None when access is denied (fail closed).
+    - ``allowed_scopes`` is ``None`` when unrestricted (permissive local mode or
+      wildcard/owner read), or a list of readable namespace/scope patterns when
+      filtering a wildcard ``all`` / ``*`` resource read under active RBAC / zero-trust.
+    """
+    from archivist.app.handlers.scope_resolver import get_request_context
+    from archivist.core.rbac import (
+        check_access,
+        is_permissive_mode,
+        list_accessible_namespaces,
+    )
+
+    ctx = get_request_context()
+    if ctx.principal_revoked:
+        return (
+            {
+                "error": "access_denied",
+                "reason": f"Principal '{ctx.principal_id}' is revoked",
+            },
+            None,
+        )
+
+    if is_permissive_mode():
+        return None, None
+
+    caller = (ctx.principal_id or "").strip()
+    if not caller:
+        return (
+            {
+                "error": "access_denied",
+                "reason": "Authenticated caller identity is required to read resources.",
+            },
+            None,
+        )
+
+    if scope is not None and scope not in ("", "all", "*"):
+        pol = check_access(caller, "read", scope, ctx=ctx)
+        if not pol.allowed:
+            return (
+                {
+                    "error": "access_denied",
+                    "reason": pol.reason or f"Access denied for read on scope '{scope}'",
+                },
+                None,
+            )
+        return None, [scope]
+
+    # Wildcard scope (all / * / None): allow unrestricted only for wildcard/owner holders;
+    # otherwise restrict strictly to caller's readable namespaces.
+    if check_access(caller, "read", "*", ctx=ctx).allowed:
+        return None, None
+
+    accessible = [
+        entry["namespace"]
+        for entry in list_accessible_namespaces(caller, ctx=ctx)
+        if entry.get("can_read")
+    ]
+    if not accessible:
+        return (
+            {
+                "error": "access_denied",
+                "reason": f"Caller '{caller}' has no readable scopes.",
+            },
+            None,
+        )
+    return None, accessible
+
+
 def read_resource_uri(uri: str | AnyUrl) -> str:
     """Resolve any ``archivist://`` resource URI and return UTF-8 text payload."""
     raw = str(uri).strip()
@@ -110,8 +184,19 @@ def read_resource_uri(uri: str | AnyUrl) -> str:
 
     # 1. archivist://health
     if remainder == "health":
+        err, allowed_scopes = _authorize_resource_read(None)
+        if err is not None:
+            return json.dumps(err, indent=2, ensure_ascii=False)
         store = get_local_store()
         payload = store.stats()
+        if allowed_scopes is not None and isinstance(payload.get("scopes"), dict):
+            import fnmatch
+
+            payload["scopes"] = {
+                s: cnt
+                for s, cnt in payload["scopes"].items()
+                if any(fnmatch.fnmatchcase(s, pat) for pat in allowed_scopes)
+            }
         payload["version"] = __version__
         return json.dumps(payload, indent=2, ensure_ascii=False)
 
@@ -135,6 +220,9 @@ def read_resource_uri(uri: str | AnyUrl) -> str:
 
     # 2. archivist://stats/savings
     if remainder == "stats/savings":
+        err, _allowed = _authorize_resource_read(None)
+        if err is not None:
+            return json.dumps(err, indent=2, ensure_ascii=False)
         store = get_local_store()
         stats = store.stats()
         active = int(stats.get("active_memories", 0))
@@ -172,12 +260,20 @@ def read_resource_uri(uri: str | AnyUrl) -> str:
             )
         return doc_text
 
-    # 4. archivist://index/{scope}
+    # 4. archivist://index/{scope} (INIT-036/SPEC-002 — authorized, compact, quarantine-safe)
     if remainder.startswith("index/"):
         scope_part = unquote(remainder[len("index/") :]).strip()
         scope_arg = None if scope_part in ("", "all", "*") else scope_part
+        err, allowed_scopes = _authorize_resource_read(scope_arg)
+        if err is not None:
+            return json.dumps(err, indent=2, ensure_ascii=False)
         store = get_local_store()
-        info = store.inspect_memories(scope=scope_arg, limit=50)
+        info = store.build_compact_index(
+            scope=scope_arg,
+            allowed_scopes=allowed_scopes,
+            limit=20,
+            include_quarantined=False,
+        )
         return json.dumps(info, indent=2, ensure_ascii=False)
 
     # 5. archivist://{scope}/memory/{id}
@@ -186,6 +282,10 @@ def read_resource_uri(uri: str | AnyUrl) -> str:
         scope_part, mem_id = remainder.rsplit(marker, 1)
         scope_clean = unquote(scope_part).strip()
         mem_id_clean = unquote(mem_id).strip()
+        if scope_clean and scope_clean != "*":
+            err, _allowed = _authorize_resource_read(scope_clean)
+            if err is not None:
+                return json.dumps(err, indent=2, ensure_ascii=False)
         store = get_local_store()
         record = store.get_memory(mem_id_clean)
         if record is None or (
@@ -198,6 +298,10 @@ def read_resource_uri(uri: str | AnyUrl) -> str:
                     "memory_id": mem_id_clean,
                 }
             )
+        # Always verify authorization against the record's actual scope (blocks wildcard bypass).
+        err_rec, _allowed_rec = _authorize_resource_read(record["scope"])
+        if err_rec is not None:
+            return json.dumps(err_rec, indent=2, ensure_ascii=False)
         return json.dumps(record, indent=2, ensure_ascii=False)
 
     raise ValueError(f"Unknown Archivist resource URI: {raw!r}")
