@@ -927,3 +927,38 @@ CREATE INDEX IF NOT EXISTS idx_auth_audit_actor_time
 
 CREATE INDEX IF NOT EXISTS idx_auth_audit_action_time
     ON auth_audit_log (action, created_at DESC);
+
+-- INIT-035/SPEC-004: Per-memory structured facts & preferences lazy cache
+CREATE TABLE IF NOT EXISTS memory_structured_facts (
+    id                BIGSERIAL PRIMARY KEY,
+    memory_id         TEXT NOT NULL,
+    namespace         TEXT NOT NULL DEFAULT 'default',
+    agent_id          TEXT NOT NULL DEFAULT '',
+    actor_id          TEXT NOT NULL DEFAULT '',
+    sensitivity       TEXT NOT NULL DEFAULT '',
+    fact_type         TEXT NOT NULL,
+    statement         TEXT NOT NULL,
+    event_date_iso    TEXT NOT NULL DEFAULT '',
+    session_date_iso  TEXT NOT NULL DEFAULT '',
+    verbatim_quote    TEXT NOT NULL DEFAULT '',
+    extractor_version TEXT NOT NULL DEFAULT 'v1',
+    created_at        TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_msf_memory_id
+    ON memory_structured_facts (memory_id);
+
+CREATE INDEX IF NOT EXISTS idx_msf_ns_mem
+    ON memory_structured_facts (namespace, memory_id);
+
+CREATE TABLE IF NOT EXISTS memory_structured_facts_meta (
+    memory_id         TEXT PRIMARY KEY,
+    namespace         TEXT NOT NULL DEFAULT 'default',
+    extractor_version TEXT NOT NULL DEFAULT 'v1',
+    fact_count        INTEGER NOT NULL DEFAULT 0,
+    created_at        TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_msf_meta_ns
+    ON memory_structured_facts_meta (namespace);
+

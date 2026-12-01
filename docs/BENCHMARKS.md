@@ -1,44 +1,50 @@
 # Archivist benchmark results
 
-> Latest verified benchmark run: **v2.5 / `INIT-034`** — 2026-11-30 (Sealed 500-Q `LongMemEval_S` live MCP + Sealed 60-task `CodeMemBench` heldout)
+> Latest verified benchmark run: **v2.6 / `INIT-035`** — 2026-12-01 (Sealed 500-Q `LongMemEval_S` live MCP + Sealed 60-task `CodeMemBench` heldout)
 > Historical pipeline snapshot: **v2.3.0** — 2026-04-25
 
 For **CI-style test commands** (unit suite, `tests/qa/`, black-box conformance, lint, mypy), see [`QA.md`](QA.md).
 
 ---
 
-## Sealed 500-Question `LongMemEval_S` Live MCP Benchmark (`INIT-031` → `INIT-032` → `INIT-033` → `INIT-034`)
+## Sealed 500-Question `LongMemEval_S` Live MCP Benchmark (`INIT-031` → `INIT-035`)
 
 Evaluated end-to-end against live Archivist Streamable HTTP MCP (`archivist_store` → outbox drain → `archivist_get_context` → `archivist_delete`) on the unmodified sealed 500-question `LongMemEval_S` dataset (`data/longmemeval/longmemeval_s_cleaned.json`, `max_tokens=4000`, `--concurrency 4`, `0` ingest LLM calls, `$0.00` cloud spend):
 
 - **Embeddings:** `BAAI/bge-m3` (`1024`-dim, local vLLM)
 - **Generator & Judge:** `Qwen/Qwen3.6-35B-A3B` (local OpenAI-compatible vLLM, `$0.00` cloud spend)
-- **Context Compression:** Median raw haystack `104,705` tokens (`mean=104,560`, `max=106,620`) → `3,881` median packed tokens (**`27.0×` compression / `96.3%` token reduction**)
+- **Context Compression (`INIT-035`):** Median raw haystack `104,705` tokens (`mean=104,560`, `max=106,620`) → **`1,308` median packed tokens** (**`80.0×` compression / `98.8%` token reduction**; down `-66.3%` from `3,881` in `INIT-034`)
+- **Two Retrieval Profiles (`COGNITIVE_ASSIST_ENABLED`):**
+  - **Low-latency deterministic profile (`COGNITIVE_ASSIST_ENABLED=false`, default):** **`75.6%` (`378/500`)** overall (`76.69%` task-averaged), `R@5 = 0.9620`, `NDCG@5 = 0.9375`, `3,881` median context tokens, retrieval `p50 = 385.0 ms` (`55–70 ms` uncontended standalone).
+  - **Opt-in accuracy profile (`INIT-035`, `COGNITIVE_ASSIST_ENABLED=true`):** **`77.2%` (`386/500`)** overall (`79.65%` task-averaged), `R@5 = 0.9729`, `NDCG@5 = 0.9713`, `1,308` median context tokens (`-66.3%`), retrieval `p50 = 2,729.9 ms` under 4-way shared local vLLM contention (code/short queries bypass LLM assist at `< 10 ms` offline).
 - **Comparability Caveat:** Evaluated with local `Qwen/Qwen3.6-35B-A3B` judge (`local-openai-compatible`). Published LongMemEval leaderboards use cloud `gpt-4o-2024-08-06`; cross-judge scores are not directly interchangeable without re-judging on the same judge model.
 
-### Four-Release Verified Progression
+### Five-Release Verified Progression
 
-| Release | Overall Accuracy | Wilson 95% CI | Recall@5 | Recall@10 | NDCG@5 | Abstention (`n=30`) | Retrieval p50 | Retrieval p95 | Q 400–500 Churn p50 | Cleanup (`23,867` ops) |
-| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| `main@6e666c1` (`INIT-031`) | `61.4%` (`307/500`) | `[57.1%, 65.6%]` | `0.8855` | `0.9284` | `0.8694` | `90.0%` (`27/30`) | `10,491.5 ms` | — | `18,437.9 ms` | `23,867 / 23,867` (`0` fails) |
-| `main@6161d0c` (`INIT-032`) | `69.0%` (`345/500`) | `[64.8%, 72.9%]` | `0.9606` | `0.9839` | `0.9368` | `93.3%` (`28/30`) | `667.7 ms` | `1,461.2 ms` | `631.5 ms` | `23,867 / 23,867` (`0` fails) |
-| `main@38e48b3` (`INIT-033`) | `75.2%` (`376/500`) | `[71.2%, 78.8%]` | `0.9604` | `0.9814` | `0.9366` | `96.7%` (`29/30`) | `719.0 ms` | `1,490.8 ms` | `774.5 ms` | `23,867 / 23,867` (`0` fails) |
-| **`INIT-034` (Current)** | **`75.6%` (`378/500`)** | **`[71.7%, 79.2%]`** | **`0.9620`** | **`0.9849`** | **`0.9375`** | **`96.7%` (`29/30`)** | **`385.0 ms`** | **`850.2 ms`** | **`404.6 ms`** | **`23,867 / 23,867` (`0` fails)** |
+| Release | Overall Accuracy | Task-Avg | Wilson 95% CI | Recall@5 | Recall@10 | NDCG@5 | Median Ctx Tok | Abstention (`n=30`) | Retrieval p50 | Q 400–500 Churn p50 | Cleanup (`23,867` ops) |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `main@6e666c1` (`INIT-031`) | `61.4%` (`307/500`) | `63.30%` | `[57.1%, 65.6%]` | `0.8855` | `0.9284` | `0.8694` | `~3,900` | `90.0%` (`27/30`) | `10,491.5 ms` | `18,437.9 ms` | `23,867 / 23,867` (`0` fails) |
+| `main@6161d0c` (`INIT-032`) | `69.0%` (`345/500`) | `71.26%` | `[64.8%, 72.9%]` | `0.9606` | `0.9839` | `0.9368` | `~3,900` | `93.3%` (`28/30`) | `667.7 ms` | `631.5 ms` | `23,867 / 23,867` (`0` fails) |
+| `main@38e48b3` (`INIT-033`) | `75.2%` (`376/500`) | `76.80%` | `[71.2%, 78.8%]` | `0.9604` | `0.9814` | `0.9366` | `3,890` | `96.7%` (`29/30`) | `719.0 ms` | `774.5 ms` | `23,867 / 23,867` (`0` fails) |
+| `INIT-034` (Deterministic) | `75.6%` (`378/500`) | `76.69%` | `[71.7%, 79.2%]` | `0.9620` | `0.9849` | `0.9375` | `3,881` | `96.7%` (`29/30`) | `385.0 ms` | `404.6 ms` | `23,867 / 23,867` (`0` fails) |
+| **`INIT-035` (Current)** | **`77.2%` (`386/500`)** | **`79.65%`** | **`[73.3%, 80.7%]`** | **`0.9729`** | **`0.9849`** | **`0.9713`** | **`1,308`** | **`93.3%` (`28/30`)** | **`2,729.9 ms`** | **`2,862.6 ms`** | **`23,867 / 23,867` (`0` fails)** |
 
-- **Paired McNemar (`INIT-034` vs `INIT-032`):** `+65` wins / `-32` regressions (`+33` net, `+6.6 pts`, exact two-sided `p = 0.00105`).
-- **Paired McNemar (`INIT-034` vs `INIT-033`):** `+21` / `-19` (`+2` net, `+0.4 pts`, exact two-sided `p = 0.8746` — accuracy maintained/improved while nearly doubling end-to-end speed).
-- **Write, Outbox & Packing Latency (`INIT-034` vs `INIT-033`):** Store `p50 = 321.4 ms` (`-23.1%`), Store `p95 = 576.9 ms` (`-45.2%`), Retrieval `p50 = 385.0 ms` (`-46.5%`), Retrieval `p95 = 850.2 ms` (`-43.0%`), Outbox drain wait `p50 = 4,735.4 ms` (incl. `2,500 ms` harness settle wait, `-16.8%` total / `-30.0%` net drain lag), Python packing CPU `p50 = 24.8 ms` (`-51.2%`) / `p95 = 29.9 ms` (`-82.4%`), uncontended standalone `archivist_get_context` `55–70 ms`.
+- **Paired McNemar (`INIT-035` vs `INIT-034`):** `+44` wins / `-36` regressions (`+8` net, `+1.6 pts` overall / `+2.96 pts` task-avg, exact two-sided `p = 0.4340`).
+- **Paired McNemar (`INIT-035` vs `INIT-032`):** `+41` net (`+8.2 pts`).
+- **Retrieval & Token Efficiency (`INIT-035` vs `INIT-034`):** `R@5` `0.9620 → 0.9729` (`+1.09 pts`), `NDCG@5` `0.9375 → 0.9713` (`+3.38 pts`), `NDCG@10` `0.9472 → 0.9713` (`+2.41 pts`), median context tokens `3,881 → 1,308` (`-66.3%`). Post-cleanup cascade-delete check confirmed `0` orphaned rows in `memory_structured_facts` and `memory_structured_facts_meta`.
+- **Latency & Trade-off Disclosure (`INIT-035` vs `INIT-034`):** With opt-in `COGNITIVE_ASSIST_ENABLED=true`, retrieval `p50` moved `385.0 ms → 2,729.9 ms` (`p95 = 11,714.1 ms`, Store `p50 = 430.2 ms`, Outbox drain `p50 = 5,660.0 ms`) because complex natural-language queries run a complexity-gated local listwise distractor pruner on the same vLLM instance as the 4 concurrent benchmark workers. Code/engineering queries bypass cognitive assist entirely (`CodeMemBench = 100.0%`, `p50 = 6.62 ms`, `0` LLM calls), and `COGNITIVE_ASSIST_ENABLED` defaults to `false` to preserve sub-400ms concurrent (`55–70 ms` standalone) deterministic retrieval out of the box.
+- **Temporal-Reasoning Diagnostic:** Despite `temporal-reasoning` `R@5` improving `0.9349 → 0.9454` and `NDCG@5` jumping `+5.37 pts` (`0.8988 → 0.9525`), end-to-end accuracy slipped `-2.2 pts` (`64.7% → 62.4%`): `15/16` losses had equal or better `R@5` and resulted from the local `Qwen/Qwen3.6-35B-A3B` answerer emitting bare-number date-arithmetic slips on concise context without chain-of-thought.
 
-### Per-Category Breakdown (`INIT-034`, `budget=4000`)
+### Per-Category Breakdown (`INIT-035`, `budget=4000`)
 
-| Category | n | `INIT-031` | `INIT-032` | `INIT-033` | **`INIT-034`** | Total Delta | Wilson 95% CI | R@5 | NDCG@5 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: |
-| `single-session-assistant` | 56 | `87.5%` | `98.2%` | `100.0%` | **`100.0%` (`56/56`)** | `+12.5 pts` | `[93.6%, 100.0%]` | `1.0000` | `1.0000` |
-| `single-session-user` | 70 | `97.1%` | `97.1%` | `95.7%` | **`95.7%` (`67/70`)** | `-1.4 pts` | `[88.1%, 98.5%]` | `1.0000` | `0.9728` |
-| `knowledge-update` | 78 | `64.1%` | `82.1%` | `87.2%` | **`88.5%` (`69/78`)** | `+24.4 pts` | `[79.5%, 93.8%]` | `0.9861` | `0.9785` |
-| `temporal-reasoning` | 133 | `49.6%` | `59.4%` | `64.7%` | **`64.7%` (`86/133`)** | `+15.0 pts` | `[56.2%, 72.3%]` | `0.9349` | `0.8988` |
-| `multi-session` | 133 | `48.1%` | `50.4%` | `63.2%` | **`64.7%` (`86/133`)** | `+16.5 pts` | `[56.2%, 72.3%]` | `0.9537` | `0.9398` |
-| `single-session-preference` | 30 | `33.3%` | `40.0%` | `50.0%` | **`46.7%` (`14/30`)** | `+13.3 pts` | `[30.2%, 63.9%]` | `0.9000` | `0.8014` |
+| Category | n | `INIT-031` | `INIT-032` | `INIT-033` | `INIT-034` | **`INIT-035`** | Delta vs `INIT-034` | Wilson 95% CI | R@5 | NDCG@5 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: |
+| `single-session-assistant` | 56 | `87.5%` | `98.2%` | `100.0%` | `100.0%` | **`98.2%` (`55/56`)** | `-1.8 pts` | `[90.5%, 99.7%]` | `1.0000` | `0.9934` |
+| `single-session-user` | 70 | `97.1%` | `97.1%` | `95.7%` | `95.7%` | **`98.6%` (`69/70`)** | `+2.9 pts` | `[92.3%, 99.8%]` | `1.0000` | `0.9922` |
+| `knowledge-update` | 78 | `64.1%` | `82.1%` | `87.2%` | `88.5%` | **`91.0%` (`71/78`)** | `+2.6 pts` | `[82.6%, 95.6%]` | `0.9931` | `0.9893` |
+| `multi-session` | 133 | `48.1%` | `50.4%` | `63.2%` | `64.7%` | **`67.7%` (`90/133`)** | `+3.0 pts` | `[59.3%, 75.0%]` | `0.9646` | `0.9713` |
+| `temporal-reasoning` | 133 | `49.6%` | `59.4%` | `64.7%` | `64.7%` | **`62.4%` (`83/133`)** | `-2.2 pts` | `[53.9%, 70.2%]` | `0.9454` | `0.9525` |
+| `single-session-preference` | 30 | `33.3%` | `40.0%` | `50.0%` | `46.7%` | **`60.0%` (`18/30`)** | **`+13.3 pts`** | `[42.3%, 75.4%]` | `0.9667` | `0.9216` |
 
 ### Reproduce
 
@@ -59,16 +65,16 @@ python -m benchmarks.academic.longmemeval.dual_pareto \
 
 ## CodeMemBench (`SPEC-015` — 60-Task Sealed Heldout, Deterministic Offline)
 
-Re-verified on `INIT-034` (`SqliteRepository` + `UnifiedRetrievalPipeline` offline deterministic mode, `0` LLM calls, `$0.00` spend, median context `122` tokens, `p95 = 340` tokens):
+Re-verified on `INIT-035` (`SqliteRepository` + `UnifiedRetrievalPipeline` offline deterministic mode, `0` LLM calls, `$0.00` spend, median context `122.5` tokens, `p95 = 340.1` tokens):
 
 | Category | Heldout (`n=60`) | SPEC-015 Target | Heldout p50 (ms) | Status |
 | --- | ---: | ---: | ---: | --- |
-| `superseded_decision` | `100.0%` (`12/12`) | `>= 80%` | `4.61` | PASS |
-| `exact_needle` | `100.0%` (`12/12`) | `>= 85%` | `5.53` | PASS |
-| `multi_hop_dependency` | `100.0%` (`12/12`) | `>= 80%` | `5.88` | PASS |
-| `cite_or_refuse` | `100.0%` (`12/12`) | `>= 80%` | `4.64` | PASS |
-| `procedural_tip_transfer` | `100.0%` (`12/12`) | `>= 80%` | `5.06` | PASS |
-| **Overall** | **`100.0%` (`60/60`)** | **`p50 < 200ms`** | **`5.20` (`p95 7.50`)** | **PASS** |
+| `superseded_decision` | `100.0%` (`12/12`) | `>= 80%` | `5.11` | PASS |
+| `exact_needle` | `100.0%` (`12/12`) | `>= 85%` | `6.97` | PASS |
+| `multi_hop_dependency` | `100.0%` (`12/12`) | `>= 80%` | `7.72` | PASS |
+| `cite_or_refuse` | `100.0%` (`12/12`) | `>= 80%` | `5.87` | PASS |
+| `procedural_tip_transfer` | `100.0%` (`12/12`) | `>= 80%` | `7.18` | PASS |
+| **Overall** | **`100.0%` (`60/60`)** | **`p50 < 200ms`** | **`6.62` (`p95 10.85`)** | **PASS** |
 
 Reproduce:
 

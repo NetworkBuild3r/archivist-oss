@@ -424,6 +424,58 @@ async def get_relevant_context(
         except Exception as e:
             logger.debug("graph_facts extraction failed: %s", e)
 
+    # --- Step 4b (INIT-035/SPEC-002): reserve budget for graph_facts & framing ---
+    # Downstream clients (e.g. MCP callers assembling `[Memory N | date=...]`)
+    # add ~16 tokens of header framing per source and append `[Knowledge Graph Facts]`
+    # from the remaining `max_tokens` headroom. When `graph_facts` are present or
+    # sources+framing exceed `resolved_budget`, re-pack `raw_sources` into the
+    # remaining budget so `graph_facts` are never starved and tail sources are
+    # never clipped, while preserving every real `memory_id` in `sources`.
+    if raw_sources and resolved_budget >= 800:
+        framing_reserve = min(len(packed_sources) * 16, int(resolved_budget * 0.08))
+        facts_tokens = 0
+        if graph_facts:
+            facts_block = "[Knowledge Graph Facts]\n" + "\n".join(f"- {f}" for f in graph_facts)
+            facts_tokens = min(
+                count_tokens(facts_block) + 8,
+                max(120, int(resolved_budget * 0.25)),
+            )
+            # If graph_facts alone exceed the 25% cap, trim lowest-priority tail facts
+            if count_tokens(facts_block) + 8 > facts_tokens:
+                trimmed_facts: list[str] = []
+                acc_toks = count_tokens("[Knowledge Graph Facts]\n") + 8
+                for f in graph_facts:
+                    ft = count_tokens(f"- {f}\n")
+                    if acc_toks + ft > facts_tokens and trimmed_facts:
+                        break
+                    trimmed_facts.append(f)
+                    acc_toks += ft
+                graph_facts = trimmed_facts
+                facts_tokens = acc_toks
+
+        if total_tokens + framing_reserve + facts_tokens > resolved_budget:
+            source_budget = max(200, resolved_budget - framing_reserve - facts_tokens)
+            _prefer_u = bool(
+                retrieval_result.get("retrieval_trace", {})
+                .get("cognitive_assist", {})
+                .get("prefer_user_turns", False)
+            )
+            repacked = pack_context(
+                raw_sources,
+                max_tokens=source_budget,
+                tier_policy=tier_policy,
+                l0_budget_share=CONTEXT_L0_BUDGET_SHARE,
+                min_full_results=CONTEXT_MIN_FULL_RESULTS,
+                query=task_description,
+                reference_time=reference_time or as_of,
+                prefer_user_turns=_prefer_u,
+            )
+            packed_sources = repacked.sources
+            total_tokens = repacked.total_tokens
+            over_budget = repacked.over_budget
+            tier_dist = repacked.tier_distribution
+            savings_pct = repacked.token_savings_pct
+
     # --- Step 5: procedural tips already fetched concurrently in Step 1 ---
 
     # --- Build output ---

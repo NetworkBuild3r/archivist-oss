@@ -462,10 +462,12 @@ async def lifespan(_app: Starlette):
                 # so graceful shutdown doesn't leak pooled sockets (INIT-022/SPEC-007, M6).
                 from archivist.features.embeddings import aclose_embed_client
                 from archivist.features.llm import aclose_llm_client
+                from archivist.retrieval.cognitive_assist import aclose_assist_client
 
                 await aclose_embed_client()
                 await aclose_llm_client()
-                logger.info("HTTP clients closed (embeddings, llm)")
+                await aclose_assist_client()
+                logger.info("HTTP clients closed (embeddings, llm, cognitive_assist)")
     finally:
         streamable_http_session_manager = None
 

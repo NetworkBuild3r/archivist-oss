@@ -1653,6 +1653,15 @@ async def recursive_retrieve(
             except Exception as e:
                 logger.warning("HyDE failed: %s", e)
 
+        # INIT-035/SPEC-005: deterministic compound sub-query splitting (<0.5ms,
+        # zero LLM calls) embedded inside the same embed_batch() call so
+        # two-event temporal/comparison queries recall both clauses cleanly.
+        from archivist.retrieval.cognitive_assist import detect_compound_subqueries
+
+        for _sub_q in detect_compound_subqueries(query):
+            if _sub_q not in query_variants:
+                query_variants.append(_sub_q)
+
         query_vecs: list[list[float] | None] = []
         try:
             query_vecs = list(await embed_batch(query_variants))
@@ -1921,12 +1930,17 @@ async def recursive_retrieve(
     _t_post = time.monotonic()
 
     if RERANKER_ENABLED:
+        # INIT-035: `coarse` already merges all `vec_results` + `literal_hits` +
+        # `_registry_hits`, collapses child passage chunks back to canonical parent
+        # memories (`collapse_children_to_parents`), and applies `_prerank`. Passing
+        # raw uncollapsed `vec_results` here previously leaked duplicate child
+        # passage chunks into the reranker pool and crowded out distinct parents.
         outcome = await _run_reranker_pipeline(
             query,
-            vec_results=vec_results,
+            vec_results=[coarse],
             bm25_hits=bm25_hits,
-            literal_hits=literal_hits,
-            registry_hits=_registry_hits,
+            literal_hits=[],
+            registry_hits=[],
             detected_entities=detected_entities,
             vector_limit=vector_limit,
             n_coarse=n_coarse,
@@ -2005,6 +2019,22 @@ async def recursive_retrieve(
     # Cap how many chunks we refine (per-request limit)
     enriched = enriched[:limit]
 
+    # INIT-035/SPEC-003 & SPEC-005: Complexity-gated listwise distractor pruning
+    # and lazy-cached verbatim-verified structured fact extraction. Simple/code
+    # queries return immediately in <0.5ms with zero I/O.
+    from archivist.retrieval.cognitive_assist import run_cognitive_assist
+
+    _assist = await run_cognitive_assist(
+        query,
+        enriched,
+        namespace=namespace,
+        max_tokens=max_tokens or 4000,
+        reference_time=reference_time or as_of,
+    )
+    enriched = _assist.candidates
+    if _assist.elapsed_ms > 0:
+        _stage_timings["cognitive_assist_ms"] = _assist.elapsed_ms
+
     # If max_tokens specified, use tier-aware packing instead of greedy truncation.
     _pre_pack = list(enriched)
     _packed_ctx = None
@@ -2017,6 +2047,7 @@ async def recursive_retrieve(
             min_full_results=CONTEXT_MIN_FULL_RESULTS,
             query=query,
             reference_time=reference_time or as_of,
+            prefer_user_turns=_assist.prefer_user_turns,
         )
         enriched = _packed_ctx.sources
 
@@ -2148,6 +2179,20 @@ async def recursive_retrieve(
         for r in enriched:
             if "tier_text" not in r:
                 r["tier_text"] = select_tier(r, tier)
+        _rt = _retrieval_trace(**_common_trace)
+        if _assist.structured_facts:
+            _rt["graph_context"] = list(_assist.structured_facts)
+        if _assist.used_pruner or _assist.used_fact_extractor:
+            _rt["cognitive_assist"] = {
+                "used_pruner": _assist.used_pruner,
+                "pruned_count": _assist.pruned_count,
+                "prefer_user_turns": _assist.prefer_user_turns,
+                "fact_count": len(_assist.structured_facts),
+                "fact_cache_hits": _assist.fact_cache_hits,
+                "fact_cache_misses": _assist.fact_cache_misses,
+                "elapsed_ms": _assist.elapsed_ms,
+                "route_reasons": _assist.route_reasons,
+            }
         no_refine: dict[str, Any] = {
             "answer": "",
             "over_budget": _over_budget,
@@ -2155,7 +2200,7 @@ async def recursive_retrieve(
             "chunks_searched": n_coarse,
             "chunks_after_threshold": len(filtered),
             "agents_scoped": agent_ids or ([agent_id] if agent_id else []),
-            "retrieval_trace": _retrieval_trace(**_common_trace),
+            "retrieval_trace": _rt,
         }
         _attach_stage0(no_refine, stage0_inventory, auto_type, user_memory_type)
         attach_stable_memories(no_refine)

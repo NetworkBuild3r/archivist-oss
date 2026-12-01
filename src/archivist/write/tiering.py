@@ -264,6 +264,7 @@ def _extract_dialogue_l1_window(
     query: str,
     max_tokens: int,
     anchor_hint: str = "",
+    max_assistant_tokens: int | None = None,
 ) -> str:
     """Turn-aware deterministic L1 distillation for multi-turn dialogues (INIT-033/SPEC-001).
 
@@ -332,6 +333,19 @@ def _extract_dialogue_l1_window(
                     factor = 2.0 if sc > 0.0 else 1.0
                     sc += factor * (overlap / max(len(anchor_terms), 1))
         scores.append(sc)
+
+    # Tie-breaker bonus for user turns carrying personal facts, preferences,
+    # tools, counts, or temporal markers so tight budgets never drop causal
+    # preference/fact turns in favor of generic conversational filler
+    # (INIT-035/SPEC-001).
+    _USER_SIGNAL_RE = re.compile(
+        r"\b(?:prefer|favorite|favourite|love|enjoy|hate|dislike|allergic|"
+        r"using|switched\s+to|bought|purchased|started|finished|attended|"
+        r"moved\s+to|living\s+in|working\s+on|practicing|learning|"
+        r"yesterday|tomorrow|last\s+(?:week|month|night|monday|tuesday|"
+        r"wednesday|thursday|friday|saturday|sunday)|\d+\s*(?:days?|weeks?|months?|hours?|minutes?|\$))\b",
+        re.IGNORECASE,
+    )
 
     # Lazy token counts: only tokenize turns actually considered for packing
     # instead of eagerly tokenizing every verbose unselected assistant essay.
@@ -416,15 +430,26 @@ def _extract_dialogue_l1_window(
             for ui in user_indices:
                 _try_add_turn(ui, allow_window=False)
         else:
-            ranked_users = sorted(user_indices, key=lambda i: (scores[i], -i), reverse=True)
+            ranked_users = sorted(
+                user_indices,
+                key=lambda i: (
+                    scores[i] + (0.35 if _USER_SIGNAL_RE.search(turn_lowers[i]) else 0.0),
+                    -i,
+                ),
+                reverse=True,
+            )
             for rank_pos, ui in enumerate(ranked_users):
                 # Allow sentence-windowing on the single top user turn if it alone
                 # exceeds the entire budget.
                 _try_add_turn(ui, allow_window=(rank_pos == 0))
 
         # Spend leftover budget on the most relevant assistant turn(s), windowed
-        # cleanly around query/anchor terms.
+        # cleanly around query/anchor terms. Cap unmatched continuity replies
+        # (or explicit max_assistant_tokens from cognitive_assist) so verbose
+        # assistant essays never crowd out user facts (INIT-035/SPEC-001/003).
         rem = avail - used
+        if max_assistant_tokens is not None:
+            rem = min(rem, max(0, max_assistant_tokens))
         if rem >= 45 and asst_indices:
             ranked_asst = sorted(asst_indices, key=lambda i: (scores[i], -i), reverse=True)
             # If no assistant turn matched directly, fall back to the reply right
@@ -436,16 +461,22 @@ def _extract_dialogue_l1_window(
 
             positive_asst = [i for i in ranked_asst if scores[i] > 0.0]
             candidates = positive_asst[:2] if positive_asst else ranked_asst[:1]
+            asst_budget_left = rem
             for pos, ai in enumerate(candidates):
-                rem_now = avail - used
+                rem_now = min(avail - used, asst_budget_left)
                 if rem_now < 40:
                     break
-                cap = (
-                    rem_now
-                    if len(candidates) == 1 or pos == len(candidates) - 1
-                    else max(80, int(rem_now * 0.60))
-                )
+                if not positive_asst:
+                    cap = min(rem_now, 160)
+                else:
+                    cap = (
+                        rem_now
+                        if len(candidates) == 1 or pos == len(candidates) - 1
+                        else max(80, int(rem_now * 0.60))
+                    )
+                before_used = used
                 _try_add_turn(ai, cap=cap, allow_window=True)
+                asst_budget_left -= max(0, used - before_used)
 
     if not selected:
         # Degenerate ultra-tight budget fallback.
@@ -460,9 +491,16 @@ def _extract_dialogue_l1_window(
     ordered = sorted(selected.items(), key=lambda kv: kv[0])
     parts: list[str] = []
     prev_idx = -1
+    omit_asst_ellipses = max_assistant_tokens == 0
     for idx, txt in ordered:
         if prev_idx >= 0:
-            parts.append("\n\n" if idx == prev_idx + 1 else "\n...\n")
+            if idx == prev_idx + 1 or (
+                omit_asst_ellipses
+                and all(turns[k][0] == "assistant" for k in range(prev_idx + 1, idx))
+            ):
+                parts.append("\n\n")
+            else:
+                parts.append("\n...\n")
         parts.append(txt)
         prev_idx = idx
     body = "".join(parts)
@@ -476,6 +514,7 @@ def extract_l1_query_window(
     query: str,
     max_tokens: int = 300,
     anchor_hint: str = "",
+    max_assistant_tokens: int | None = None,
 ) -> str:
     """Extract a deterministic BM25/term-centered L1 snippet around query terms.
 
@@ -494,14 +533,21 @@ def extract_l1_query_window(
     cleaned = (text or "").strip()
     if not cleaned or max_tokens <= 0:
         return ""
-    if count_tokens(cleaned) <= max_tokens:
+    if max_assistant_tokens is None and count_tokens(cleaned) <= max_tokens:
         return cleaned
 
     lead_heading, turns = _parse_dialogue_turns(cleaned)
     if turns:
         return _extract_dialogue_l1_window(
-            lead_heading, turns, query, max_tokens=max_tokens, anchor_hint=anchor_hint
+            lead_heading,
+            turns,
+            query,
+            max_tokens=max_tokens,
+            anchor_hint=anchor_hint,
+            max_assistant_tokens=max_assistant_tokens,
         )
+    if count_tokens(cleaned) <= max_tokens:
+        return cleaned
 
     return _extract_sentence_l1_window(
         cleaned, query, max_tokens=max_tokens, anchor_hint=anchor_hint

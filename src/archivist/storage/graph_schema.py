@@ -842,6 +842,9 @@ async def init_schema_async() -> None:
 
     if (GRAPH_BACKEND or "sqlite").lower() != "postgres":
         init_schema()
+        from archivist.storage.structured_facts import _ensure_structured_facts_schema
+
+        _ensure_structured_facts_schema()
         return
 
     from pathlib import Path

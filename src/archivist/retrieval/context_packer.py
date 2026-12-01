@@ -78,6 +78,7 @@ def pack_context(
     min_full_results: int = 3,
     query: str = "",
     reference_time: str = "",
+    prefer_user_turns: bool = False,
 ) -> PackedContext:
     """Pack *results* into a token budget using the specified tier policy.
 
@@ -138,6 +139,7 @@ def pack_context(
         min_full_results,
         query=query,
         reference_time=reference_time,
+        prefer_user_turns=prefer_user_turns,
     )
 
 
@@ -190,8 +192,11 @@ def _estimate_grounding_reserve(
         if c_iso:
             dates.append(c_iso)
     if not ref_iso and len(set(dates)) < 2:
-        return 0
-    return min(int(max_tokens * 0.08), len(dates) * 32)
+        # Reserve a modest budget only for inline relative-date annotations on
+        # single-date sets (no [Timeline: ...] header added without >=2 dates
+        # or reference_time).
+        return min(int(max_tokens * 0.04), 64) if dates else 0
+    return min(int(max_tokens * 0.08), max(1, len(dates)) * 36)
 
 
 def _format_day_gap(prev_iso: str, curr_iso: str) -> str:
@@ -241,7 +246,7 @@ def _apply_temporal_grounding(
         resolved_dates.append(c_iso)
 
     distinct_dates = sorted({d for d in resolved_dates if d})
-    if not ref_iso and len(distinct_dates) < 2:
+    if not ref_iso and not distinct_dates:
         return budget
 
     # Chronological rank mapping (1-indexed oldest → newest) + prior distinct date.
@@ -259,6 +264,7 @@ def _apply_temporal_grounding(
             prev_distinct_date[idx] = last_seen_date
         last_seen_date = d_curr
 
+    add_timeline_header = bool(ref_iso or len(distinct_dates) >= 2)
     remaining = max(0, max_tokens - budget)
     for idx, (item, c_iso) in enumerate(zip(packed, resolved_dates)):
         if not c_iso:
@@ -267,6 +273,19 @@ def _apply_temporal_grounding(
         if not cur_text or cur_text.startswith("[Timeline: "):
             continue
         cur_toks = count_tokens(cur_text)
+        annotated_body = annotate_relative_dates(cur_text, c_iso)
+
+        if not add_timeline_header:
+            # Single-date memory without reference_time: only apply inline
+            # relative-date annotations if relative cues were actually present.
+            if annotated_body != cur_text:
+                ann_toks = count_tokens(annotated_body)
+                extra = ann_toks - cur_toks
+                if extra <= remaining:
+                    item["tier_text"] = annotated_body
+                    budget += extra
+                    remaining -= extra
+            continue
 
         try:
             dow = datetime.strptime(c_iso, "%Y-%m-%d").strftime("%a")
@@ -294,7 +313,6 @@ def _apply_temporal_grounding(
                 parts.append(delta_str)
 
         header = f"[Timeline: {' | '.join(parts)}]"
-        annotated_body = annotate_relative_dates(cur_text, c_iso)
         full_cand = f"{header}\n{annotated_body}"
         full_toks = count_tokens(full_cand)
         extra = full_toks - cur_toks
@@ -369,6 +387,7 @@ def _pack_adaptive(
     min_full: int,
     query: str = "",
     reference_time: str = "",
+    prefer_user_turns: bool = False,
 ) -> PackedContext:
     """4-pass adaptive packing: L0 coverage → top-K L1 floor → top-K L2 → tail L1.
 
@@ -419,9 +438,17 @@ def _pack_adaptive(
             continue
         raw_l2 = select_tier(slot["result"], "l2")
         anchor_hint = str(slot["result"].get("matched_passage") or "")
-        if (query or anchor_hint) and raw_l2 and count_tokens(raw_l2) > l1_floor_cap:
+        if (
+            (query or anchor_hint)
+            and raw_l2
+            and (count_tokens(raw_l2) > l1_floor_cap or prefer_user_turns)
+        ):
             l1_text = extract_l1_query_window(
-                raw_l2, query, max_tokens=l1_floor_cap, anchor_hint=anchor_hint
+                raw_l2,
+                query,
+                max_tokens=l1_floor_cap,
+                anchor_hint=anchor_hint,
+                max_assistant_tokens=0 if prefer_user_turns else None,
             )
         else:
             l1_text = _best_tier_text(slot["result"], "l1", query=query)
@@ -456,6 +483,13 @@ def _pack_adaptive(
     for slot in top_slots:
         if remaining_cap <= 0:
             break
+        if prefer_user_turns:
+            # INIT-035/SPEC-003: cognitive pruner confirmed answer lives in user
+            # turns (multi-session/temporal/update) — skip full-L2 expansion so
+            # verbose assistant essays never bloat the packed context; Pass 3b
+            # expands all user turns cleanly with capped assistant continuity.
+            skipped_oversized_top = True
+            continue
         l2_text = _best_tier_text(slot["result"], "l2", query=query)
         l2_toks = count_tokens(l2_text)
         delta = l2_toks - slot["tokens"]
@@ -496,22 +530,28 @@ def _pack_adaptive(
     # ONLY when tail slots (#6-#10) are themselves competitively scored (so low-
     # scoring distractors never steal tokens from top-ranked sessions).
     competitive_floor = top_score * 0.75 if top_score > 0.0 else 0.0
-    floor_slots = [
-        slot
-        for idx, slot in enumerate(slots[:l1_floor_k])
-        if slot["tier"] == "l1"
-        and (idx < min_full or float(slot["result"].get("score") or 0.0) >= competitive_floor)
-    ]
-    if len(floor_slots) > 1 and top_score > 0.0:
-        # Restrict expansion to genuinely competitive top slots when #1/#2 dominate
-        # much weaker #3+ distractors.
-        strong_floor = [
+    if prefer_user_turns:
+        # All slots in a pruner-filtered user-turn pool are verified relevant;
+        # let every L1 slot expand cleanly so late user turns are never starved
+        # while unused token budget sits idle.
+        floor_slots = [slot for slot in slots if slot["tier"] == "l1"]
+    else:
+        floor_slots = [
             slot
-            for idx, slot in enumerate(floor_slots)
-            if idx == 0 or float(slot["result"].get("score") or 0.0) >= competitive_floor
+            for idx, slot in enumerate(slots[:l1_floor_k])
+            if slot["tier"] == "l1"
+            and (idx < min_full or float(slot["result"].get("score") or 0.0) >= competitive_floor)
         ]
-        if strong_floor:
-            floor_slots = strong_floor
+        if len(floor_slots) > 1 and top_score > 0.0 and len(results) > 4:
+            # Restrict expansion to genuinely competitive top slots when #1/#2 dominate
+            # much weaker #3+ distractors in unpruned pools.
+            strong_floor = [
+                slot
+                for idx, slot in enumerate(floor_slots)
+                if idx == 0 or float(slot["result"].get("score") or 0.0) >= competitive_floor
+            ]
+            if strong_floor:
+                floor_slots = strong_floor
 
     competitive_tail_l0 = [
         slot
@@ -555,7 +595,11 @@ def _pack_adaptive(
             target_toks = slot["tokens"] + share
             anchor_hint = str(slot["result"].get("matched_passage") or "")
             expanded_text = extract_l1_query_window(
-                l2_text, query, max_tokens=target_toks, anchor_hint=anchor_hint
+                l2_text,
+                query,
+                max_tokens=target_toks,
+                anchor_hint=anchor_hint,
+                max_assistant_tokens=0 if prefer_user_turns else None,
             )
             expanded_toks = count_tokens(expanded_text)
             delta = expanded_toks - slot["tokens"]
@@ -592,9 +636,13 @@ def _pack_adaptive(
                 # tail slots (#6-#10) up to ~460 tokens for full user-turn coverage.
                 tail_slot_cap = max(260, min(480, l1_floor_cap * 2 + 60))
                 target_toks = max(120, min(tail_slot_cap, slot["tokens"] + tail_share))
-                if count_tokens(raw_l2) > target_toks:
+                if count_tokens(raw_l2) > target_toks or prefer_user_turns:
                     l1_text = extract_l1_query_window(
-                        raw_l2, query, max_tokens=target_toks, anchor_hint=anchor_hint
+                        raw_l2,
+                        query,
+                        max_tokens=target_toks,
+                        anchor_hint=anchor_hint,
+                        max_assistant_tokens=0 if prefer_user_turns else None,
                     )
                 else:
                     l1_text = raw_l2
