@@ -369,3 +369,53 @@ def parse_temporal_query(
         needles=needles,
         seed_terms=seed_terms,
     )
+
+
+_HEADER_DATE_RE = re.compile(
+    r"(?<![0-9])((?:19|20)\d{2})[-/](0[1-9]|1[0-2])[-/](0[1-9]|[12]\d|3[01])(?![0-9])"
+)
+
+
+def normalize_date_str(raw: object) -> str:
+    """Validate and normalize a ``YYYY-MM-DD`` or ``YYYY/MM/DD`` date string.
+
+    Returns ``"YYYY-MM-DD"`` on valid calendar dates, or ``""`` otherwise.
+    """
+    if not raw or not isinstance(raw, str):
+        return ""
+    m = _HEADER_DATE_RE.search(raw.strip()[:32])
+    if not m:
+        return ""
+    candidate = f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+    try:
+        datetime.strptime(candidate, "%Y-%m-%d")
+    except ValueError:
+        return ""
+    return candidate
+
+
+def extract_content_date_from_text(text: str) -> str:
+    """Extract a ``YYYY-MM-DD`` content date from the leading header line of *text*.
+
+    INIT-032/SPEC-001: explicitly stored sessions, daily logs, and dated notes
+    frequently carry their true event date in a leading heading/header line
+    (e.g. ``# Session 14 (id) — 2023/05/09 (Tue) 19:21`` or ``Date: 2023-05-09``).
+    Only the first non-empty line (up to 240 chars) is inspected so arbitrary
+    dates mentioned mid-body are never mistaken for the document's own date.
+    """
+    if not text:
+        return ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        m = _HEADER_DATE_RE.search(stripped[:240])
+        if not m:
+            return ""
+        candidate = f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+        try:
+            datetime.strptime(candidate, "%Y-%m-%d")
+        except ValueError:
+            return ""
+        return candidate
+    return ""

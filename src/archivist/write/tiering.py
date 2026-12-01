@@ -274,15 +274,19 @@ def extract_l1_query_window(
         seg_lower = seg.lower()
         if len(query_lower) >= 4 and query_lower in seg_lower:
             score += 2.0
-        # INIT-031/SPEC-003: semantic passage anchor boost (skip leading header line).
+        # INIT-031/SPEC-003 + INIT-032: semantic passage anchor boost (skip leading header).
+        # Give full boost when the segment also matches query terms, and a bounded
+        # fallback boost when lexical score is 0 so semantic paraphrases still anchor
+        # cleanly without letting unrelated assistant chunks override a direct query match.
         if anchor_lower and not (idx == 0 and _HEADING_PREFIX_RE.match(seg)):
             if len(seg_lower) >= 15 and seg_lower in anchor_lower:
-                score += 3.5
+                score += 3.0 if score > 0.0 else 1.5
             elif anchor_terms:
                 seg_set = set(toks)
                 overlap = len(seg_set & anchor_terms)
                 if overlap >= 2:
-                    score += 2.0 * (overlap / max(len(seg_set), 1))
+                    factor = 2.0 if score > 0.0 else 1.0
+                    score += factor * (overlap / max(len(seg_set), 1))
         scores.append(score)
 
     best_idx = max(range(n_segs), key=lambda i: scores[i])
@@ -290,19 +294,28 @@ def extract_l1_query_window(
         # No query terms or anchor hint matched — return leading sentences.
         return extract_l1_query_window(cleaned, "", max_tokens=max_tokens)
 
-    anchor_toks = count_tokens(segments[best_idx])
-    if anchor_toks > max_tokens:
-        return _window_around_single_segment(segments[best_idx], q_unique, max_tokens)
-
-    # INIT-030/SPEC-001: preserve a leading markdown heading (e.g. session date/title)
-    # when the query-centered window starts mid-document so temporal ordering is kept.
+    # INIT-030/SPEC-001 + INIT-032/SPEC-001: always preserve a leading markdown
+    # heading (e.g. session date/title) when the query-centered window starts
+    # mid-document so temporal ordering and event dates are never stripped.
     lead_heading = ""
     heading_reserve = 0
-    if best_idx > 0 and _HEADING_PREFIX_RE.match(segments[0]):
-        h_toks = count_tokens(segments[0])
-        if h_toks + 1 <= max_tokens // 4 and anchor_toks + h_toks + 1 <= max_tokens:
-            lead_heading = segments[0]
+    if best_idx > 0 and _HEADING_PREFIX_RE.match(segments[0]) and max_tokens >= 32:
+        h_cap = min(max(16, max_tokens // 3), 40)
+        h_cand = segments[0]
+        h_toks = count_tokens(h_cand)
+        if h_toks > h_cap:
+            h_cand = _truncate_to_tokens(h_cand, h_cap)
+            h_toks = count_tokens(h_cand)
+        if h_cand and h_toks + 1 < max_tokens:
+            lead_heading = h_cand
             heading_reserve = h_toks + 1
+
+    anchor_toks = count_tokens(segments[best_idx])
+    if anchor_toks > max_tokens - heading_reserve:
+        window = _window_around_single_segment(
+            segments[best_idx], q_unique, max_tokens - heading_reserve
+        )
+        return f"{lead_heading}\n{window}" if lead_heading else window
 
     # Expand a contiguous window around the highest-scoring anchor sentence
     # in O(N) using cached per-segment token counts rather than re-tokenizing

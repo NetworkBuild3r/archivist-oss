@@ -174,13 +174,23 @@ async def collapse_children_to_parents(
                     # Start from child metadata (keeps source_trace, team, etc.) and
                     # overlay authoritative parent text + envelope from memory_chunks.
                     entry = dict(h)
+                    _parent_text = p_row.get("text") or h.get("text", "")
+                    _parent_date = p_row.get("date") or h.get("date", "")
+                    _parent_cdate = h.get("content_date", "")
+                    if not _parent_cdate and _parent_text:
+                        from archivist.retrieval.temporal_parser import (
+                            extract_content_date_from_text,
+                        )
+
+                        _parent_cdate = extract_content_date_from_text(_parent_text)
                     entry.update(
                         {
                             "id": canonical_id,
                             "qdrant_id": canonical_id,
-                            "text": p_row.get("text") or h.get("text", ""),
+                            "text": _parent_text,
                             "file_path": p_row.get("file_path") or h.get("file_path", ""),
-                            "date": p_row.get("date") or h.get("date", ""),
+                            "date": _parent_date,
+                            "content_date": _parent_cdate,
                             "agent_id": p_row.get("agent_id") or h.get("agent_id", ""),
                             "namespace": p_row.get("namespace") or h.get("namespace", ""),
                             "memory_type": p_row.get("memory_type") or h.get("memory_type", ""),

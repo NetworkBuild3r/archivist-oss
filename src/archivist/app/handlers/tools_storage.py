@@ -1005,6 +1005,17 @@ async def _handle_store_inner(
         _topics = detect_topics(text)
         _detected_topic = _topics[0] if _topics else ""
 
+    from archivist.retrieval.temporal_parser import (
+        extract_content_date_from_text,
+        normalize_date_str,
+    )
+
+    now = datetime.now(UTC)
+    indexed_at = now.strftime("%Y-%m-%d")
+    explicit_date = normalize_date_str(arguments.get("content_date") or arguments.get("date") or "")
+    content_date = explicit_date or extract_content_date_from_text(text)
+    effective_date = content_date or indexed_at
+
     embed_input = text
     from archivist.core.config import CONTEXTUAL_AUGMENTATION_ENABLED
 
@@ -1013,7 +1024,7 @@ async def _handle_store_inner(
             text,
             agent_id=agent_id,
             file_path=f"explicit/{agent_id}",
-            date=datetime.now(UTC).strftime("%Y-%m-%d"),
+            date=effective_date,
             thought_type=thought_type,
             topic=_detected_topic,
             actor_id=actor_id,
@@ -1058,7 +1069,6 @@ async def _handle_store_inner(
     stage_timings["embed_ms"] = round((time.monotonic() - _t_embed) * 1000, 1)
     m.observe(m.STORE_EMBED_MS, stage_timings["embed_ms"])
     client = qdrant_client()
-    now = datetime.now(UTC)
     checksum = compute_memory_checksum(text, agent_id, namespace)
 
     ttl_expires_at = compute_ttl(namespace, importance=importance)
@@ -1068,7 +1078,9 @@ async def _handle_store_inner(
         "text": text,
         "file_path": f"explicit/{agent_id}",
         "file_type": "explicit",
-        "date": now.strftime("%Y-%m-%d"),
+        "date": effective_date,
+        "content_date": content_date,
+        "indexed_at": indexed_at,
         "team": TEAM_MAP.get(agent_id, "unknown"),
         "chunk_index": 0,
         "namespace": namespace,
@@ -1144,7 +1156,7 @@ async def _handle_store_inner(
                     mc,
                     agent_id=agent_id,
                     file_path=f"explicit/{agent_id}",
-                    date=now.strftime("%Y-%m-%d"),
+                    date=effective_date,
                 )
                 for mc in _micro_chunks
             ]
@@ -1158,7 +1170,9 @@ async def _handle_store_inner(
                 "text": mc,
                 "file_path": f"explicit/{agent_id}",
                 "file_type": "explicit",
-                "date": now.strftime("%Y-%m-%d"),
+                "date": effective_date,
+                "content_date": content_date,
+                "indexed_at": indexed_at,
                 "team": TEAM_MAP.get(agent_id, "unknown"),
                 "chunk_index": mi + 1,
                 "namespace": namespace,
@@ -1240,7 +1254,7 @@ async def _handle_store_inner(
                     chunk_index=mc_payload.get("chunk_index", 0),
                     agent_id=agent_id,
                     namespace=namespace,
-                    date=now.strftime("%Y-%m-%d"),
+                    date=effective_date,
                     memory_type=arguments.get("memory_type", "general"),
                     actor_id=actor_id,
                     actor_type=actor_type,

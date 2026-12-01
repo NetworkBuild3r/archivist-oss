@@ -253,12 +253,22 @@ def _pack_adaptive(
             l1_upgraded += 1
 
     # Pass 3: upgrade top-min_full results to full L2 when remaining budget permits.
+    # INIT-032/SPEC-002: when multiple top candidates have competitive scores
+    # (multi-evidence / multi-session / knowledge-update / temporal queries),
+    # cap any single item's full-L2 consumption at ~35% of max_tokens so one
+    # oversized rank-#1 session cannot consume ~68% of the budget and starve
+    # ranks #2-#10. Lone dominant rank-#1 winners still get unrestricted L2.
+    top_slots = [slot for slot in slots if slot["tier"] in ("l1", "l0")][:min_full]
+    top_score = float(results[0].get("score") or 0.0) if results else 0.0
+    second_score = float(results[1].get("score") or 0.0) if len(results) >= 2 else 0.0
+    is_multi_evidence = len(results) >= 2 and top_score > 0.0 and second_score >= top_score * 0.85
+    single_item_l2_cap = max(200, int(max_tokens * 0.35)) if is_multi_evidence else max_tokens
+
     # Guard against rank inversion (INIT-031): if a higher-ranked slot (#1) is
     # oversized and cannot fit full L2, do not let a slightly smaller lower-ranked
     # slot (#2/#3) monopolize remaining_cap with a giant full L2 — leave the pool
-    # for Pass 3b's rank-weighted 3:2:1 expansion (still allowing compact <=2x floor
+    # for Pass 3b's rank-weighted expansion (still allowing compact <=2x floor
     # memories at #2/#3 to take full L2).
-    top_slots = [slot for slot in slots if slot["tier"] in ("l1", "l0")][:min_full]
     skipped_oversized_top = False
     for slot in top_slots:
         if remaining_cap <= 0:
@@ -266,6 +276,9 @@ def _pack_adaptive(
         l2_text = _best_tier_text(slot["result"], "l2", query=query)
         l2_toks = count_tokens(l2_text)
         delta = l2_toks - slot["tokens"]
+        if l2_toks > single_item_l2_cap:
+            skipped_oversized_top = True
+            continue
         if skipped_oversized_top and l2_toks > l1_floor_cap * 2:
             continue
         if delta <= remaining_cap:
@@ -294,27 +307,63 @@ def _pack_adaptive(
             remaining_cap -= toks
             l0_used += toks
 
-    # Pass 3b: proportional query-window expansion for oversized top-min_full slots.
-    # If a top-min_full document is too large for full L2 (e.g. a 3,200-token session),
-    # spend remaining_cap widening its centered L1 window (rank-weighted 3:2:1) rather
-    # than abandoning rank #1 at a narrow 500-token snippet and spending leftover budget
-    # on lower-ranked tail distractors.
-    truncated_top = [slot for slot in top_slots if slot["tier"] == "l1"]
-    if truncated_top and remaining_cap > 0 and query:
-        n_trunc = len(truncated_top)
+    # Pass 3b: proportional query-window expansion for oversized top-K slots.
+    # INIT-032/SPEC-002: widen competitive truncated slots across top l1_floor_k
+    # (ranks #1-#5) instead of only min_full (#1-#3), and reserve a tail L1 pool
+    # ONLY when tail slots (#6-#10) are themselves competitively scored (so low-
+    # scoring distractors never steal tokens from top-ranked sessions).
+    competitive_floor = top_score * 0.75 if top_score > 0.0 else 0.0
+    floor_slots = [
+        slot
+        for idx, slot in enumerate(slots[:l1_floor_k])
+        if slot["tier"] == "l1"
+        and (idx < min_full or float(slot["result"].get("score") or 0.0) >= competitive_floor)
+    ]
+    if len(floor_slots) > 1 and top_score > 0.0:
+        # Restrict expansion to genuinely competitive top slots when #1/#2 dominate
+        # much weaker #3+ distractors.
+        strong_floor = [
+            slot
+            for idx, slot in enumerate(floor_slots)
+            if idx == 0 or float(slot["result"].get("score") or 0.0) >= competitive_floor
+        ]
+        if strong_floor:
+            floor_slots = strong_floor
+
+    competitive_tail_l0 = [
+        slot
+        for slot in slots[l1_floor_k:]
+        if slot["tier"] == "l0"
+        and (top_score <= 0.0 or float(slot["result"].get("score") or 0.0) >= top_score * 0.72)
+    ][:5]
+    tail_l1_reserve = 0
+    if (
+        competitive_tail_l0
+        and remaining_cap >= 1200
+        and (query or any(s["result"].get("matched_passage") for s in competitive_tail_l0))
+    ):
+        tail_l1_reserve = min(900, remaining_cap // 3)
+
+    if (
+        floor_slots
+        and remaining_cap > tail_l1_reserve
+        and (query or any(s["result"].get("matched_passage") for s in floor_slots))
+    ):
+        n_trunc = len(floor_slots)
         weights = [n_trunc - i for i in range(n_trunc)]
         total_weight = sum(weights)
-        pool = remaining_cap
-        for idx, (slot, w) in enumerate(zip(truncated_top, weights)):
-            if remaining_cap <= 0:
+        pool = remaining_cap - tail_l1_reserve
+        pool_left = pool
+        for idx, (slot, w) in enumerate(zip(floor_slots, weights)):
+            if pool_left <= 0 or remaining_cap <= 0:
                 break
             l2_text = select_tier(slot["result"], "l2")
             if not l2_text:
                 continue
             share = (
-                remaining_cap
+                min(pool_left, remaining_cap)
                 if idx == n_trunc - 1
-                else min(remaining_cap, int(pool * (w / total_weight)))
+                else min(pool_left, remaining_cap, int(pool * (w / total_weight)))
             )
             if share <= 0:
                 continue
@@ -332,22 +381,45 @@ def _pack_adaptive(
                     slot["tier"] = "l2"
                 budget += delta
                 remaining_cap -= delta
+                pool_left -= delta
 
-    # Pass 4: upgrade remaining tail L0 slots to L1 in score order while budget allows.
-    for slot in slots:
-        if remaining_cap <= 0:
-            break
-        if slot["tier"] != "l0":
-            continue
-        l1_text = _best_tier_text(slot["result"], "l1", query=query)
-        l1_toks = count_tokens(l1_text)
-        delta = l1_toks - slot["tokens"]
-        if delta <= remaining_cap:
-            slot["tier"] = "l1"
-            slot["text"] = l1_text
-            slot["tokens"] = l1_toks
-            budget += delta
-            remaining_cap -= delta
+    # Pass 4: upgrade remaining tail L0 slots (#6+) to passage-anchored L1 in
+    # score order using proportional caps so ranks #6-#10 all get evidence windows
+    # rather than letting #6 consume the entire tail pool.
+    remaining_tail_l0 = [slot for slot in slots if slot["tier"] == "l0"]
+    if remaining_tail_l0 and remaining_cap > 0:
+        n_tail = min(len(remaining_tail_l0), 5)
+        tail_weights = [n_tail - i for i in range(n_tail)]
+        tail_weight_sum = sum(tail_weights)
+        tail_pool = remaining_cap
+        for idx, slot in enumerate(remaining_tail_l0):
+            if remaining_cap <= 0:
+                break
+            raw_l2 = select_tier(slot["result"], "l2")
+            anchor_hint = str(slot["result"].get("matched_passage") or "")
+            if (query or anchor_hint) and raw_l2 and idx < n_tail:
+                tail_share = (
+                    remaining_cap
+                    if idx == n_tail - 1
+                    else min(remaining_cap, int(tail_pool * (tail_weights[idx] / tail_weight_sum)))
+                )
+                target_toks = max(120, min(l1_floor_cap + 60, slot["tokens"] + tail_share))
+                if count_tokens(raw_l2) > target_toks:
+                    l1_text = extract_l1_query_window(
+                        raw_l2, query, max_tokens=target_toks, anchor_hint=anchor_hint
+                    )
+                else:
+                    l1_text = raw_l2
+            else:
+                l1_text = _best_tier_text(slot["result"], "l1", query=query)
+            l1_toks = count_tokens(l1_text)
+            delta = l1_toks - slot["tokens"]
+            if delta <= remaining_cap:
+                slot["tier"] = "l2" if raw_l2 and l1_text == raw_l2.strip() else "l1"
+                slot["text"] = l1_text
+                slot["tokens"] = l1_toks
+                budget += delta
+                remaining_cap -= delta
 
     # Assemble output — drop slots that have no text (budget entirely exhausted)
     packed: list[dict] = []

@@ -92,6 +92,7 @@ from archivist.storage.collection_router import collection_for
 from archivist.storage.fts_search import merge_vector_and_bm25, search_bm25
 from archivist.storage.graph import lookup_needle_tokens
 from archivist.storage.graph_retrieval import (
+    apply_recency_tiebreaker,
     apply_temporal_decay,
     build_entity_fact_results,
     extract_entity_mentions,
@@ -1080,6 +1081,9 @@ async def _run_legacy_pipeline(
     n_synthetic_hits = sum(1 for r in coarse if r.get("synthetic_match"))
 
     # Stage 1c: Temporal decay (v0.5, intent-aware v1.9; bypassed when halflife <= 0)
+    # When full temporal decay is off (default 0), apply the bounded corpus-relative
+    # recency tie-breaker (INIT-032/SPEC-001) so superseding updates break close
+    # ties cleanly without penalizing archival corpora or historical queries.
     temporal_applied = False
     if TEMPORAL_DECAY_HALFLIFE_DAYS > 0:
         coarse = apply_temporal_decay(
@@ -1089,6 +1093,11 @@ async def _run_legacy_pipeline(
             reference_time=reference_time or as_of or None,
         )
         temporal_applied = True
+    else:
+        coarse = apply_recency_tiebreaker(
+            coarse,
+            temporal_intent=temporal_intent,
+        )
 
     # Stage 1d-1e: Hand-tuned hotness + importance scoring (dead XGBoost LTR deleted in INIT-023/SPEC-002)
     ltr_used = False

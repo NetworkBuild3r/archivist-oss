@@ -471,16 +471,25 @@ async def lifespan(_app: Starlette):
 
 
 async def curator_queue_drain_loop():
-    """Periodically drain the curator write-ahead queue."""
+    """Periodically drain the curator write-ahead queue.
+
+    INIT-032/SPEC-003: when a full batch is drained (backlog remaining), yield
+    briefly and immediately drain the next batch instead of sleeping the full
+    ``CURATOR_QUEUE_DRAIN_INTERVAL`` (30s) so hard-delete cascades keep pace
+    under sustained write/delete churn.
+    """
+    batch_limit = 50
     logger.info("Curator queue drain loop started (interval: %ds)", CURATOR_QUEUE_DRAIN_INTERVAL)
     while True:
+        drained_full_batch = False
         try:
-            applied = await drain_curator_queue(limit=50)
+            applied = await drain_curator_queue(limit=batch_limit)
             if applied:
                 logger.info("Curator queue: drained %d operations", len(applied))
+                drained_full_batch = len(applied) >= batch_limit
         except Exception as e:
             logger.error("Curator queue drain error: %s", e)
-        await asyncio.sleep(CURATOR_QUEUE_DRAIN_INTERVAL)
+        await asyncio.sleep(0.05 if drained_full_batch else CURATOR_QUEUE_DRAIN_INTERVAL)
 
 
 async def run_initial_index():

@@ -631,13 +631,33 @@ async def soft_delete_memory(memory_id: str, namespace: str) -> dict:
 
     cancelled_outbox, has_inflight_outbox = await cancel_pending_outbox_upserts(memory_id)
 
-    # 1a. Mark primary point as deleted in Qdrant.
+    # 1a-1b. Resolve child IDs in O(1) via memory_points when available (INIT-032/SPEC-003)
+    # so we can mark primary + children deleted by exact point ID in one Qdrant call and
+    # immediately hide child passage chunks from FTS5 BM25, avoiding two full-collection
+    # Qdrant Filter payload scans on every delete under high churn.
+    known_child_ids: list[str] = []
+    has_point_registry = False
+    try:
+        mp_rows = await lookup_memory_points(memory_id)
+        if mp_rows:
+            has_point_registry = True
+            known_child_ids = [
+                str(r["qdrant_id"])
+                for r in mp_rows
+                if r.get("qdrant_id") and str(r["qdrant_id"]) != memory_id
+            ]
+    except Exception as _mp_err:
+        logger.debug("soft_delete.memory_points lookup skipped for %s: %s", memory_id, _mp_err)
+
+    primary_and_children = [memory_id, *known_child_ids]
+
+    # 1a. Mark primary point (plus known children when registered) as deleted in Qdrant.
     await asyncio.to_thread(
         _qdrant_set_payload,
         client,
         col,
         deleted_payload,
-        [memory_id],
+        primary_and_children if has_point_registry else [memory_id],
         "soft_delete_primary",
         memory_id,
         failed_steps,
@@ -657,7 +677,7 @@ async def soft_delete_memory(memory_id: str, namespace: str) -> dict:
                 txn.enqueue_qdrant_set_payload(
                     collection=col,
                     payload=deleted_payload,
-                    ids=[memory_id],
+                    ids=primary_and_children,
                     memory_id=memory_id,
                 )
         except Exception as _ob_err:
@@ -667,31 +687,37 @@ async def soft_delete_memory(memory_id: str, namespace: str) -> dict:
                 _ob_err,
             )
 
-    # 1b. Mark child points (micro-chunks + reverse HyDE) as deleted.
-    await asyncio.to_thread(
-        _qdrant_set_payload,
-        client,
-        col,
-        deleted_payload,
-        Filter(must=[FieldCondition(key="parent_id", match=MatchValue(value=memory_id))]),
-        "soft_delete_micro_chunks",
-        memory_id,
-        failed_steps,
-    )
-    await asyncio.to_thread(
-        _qdrant_set_payload,
-        client,
-        col,
-        deleted_payload,
-        Filter(must=[FieldCondition(key="source_memory_id", match=MatchValue(value=memory_id))]),
-        "soft_delete_reverse_hyde",
-        memory_id,
-        failed_steps,
-    )
+    # 1b. Legacy fallback: when no memory_points rows exist (pre-Phase-2 memories),
+    # mark child points via Qdrant filter scan.
+    if not has_point_registry:
+        await asyncio.to_thread(
+            _qdrant_set_payload,
+            client,
+            col,
+            deleted_payload,
+            Filter(must=[FieldCondition(key="parent_id", match=MatchValue(value=memory_id))]),
+            "soft_delete_micro_chunks",
+            memory_id,
+            failed_steps,
+        )
+        await asyncio.to_thread(
+            _qdrant_set_payload,
+            client,
+            col,
+            deleted_payload,
+            Filter(
+                must=[FieldCondition(key="source_memory_id", match=MatchValue(value=memory_id))]
+            ),
+            "soft_delete_reverse_hyde",
+            memory_id,
+            failed_steps,
+        )
 
-    # 2. Exclude the primary FTS entry; children cleaned by the hard-cascade.
+    # 2. Exclude primary + all known child FTS entries immediately so deleted
+    # passage/micro chunks never pollute or slow down BM25 queries before the
+    # background hard-cascade runs (INIT-032/SPEC-003).
     try:
-        await set_fts_excluded_batch([memory_id], 1)
+        await set_fts_excluded_batch(primary_and_children, 1)
     except Exception as e:
         logger.warning("soft_delete.fts_excluded failed for %s: %s", memory_id, e)
 
