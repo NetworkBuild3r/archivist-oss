@@ -16,7 +16,9 @@ When enabled:
     with the same HNSW config and payload indexes as the primary
 """
 
+import hashlib
 import logging
+import re
 import threading
 
 from archivist.core.config import (
@@ -34,14 +36,22 @@ logger = logging.getLogger("archivist.collection_router")
 _MAX_KNOWN_COLLECTIONS = 1024
 _known_collections: set[str] = set()
 _known_lock = threading.Lock()
+_SAFE_NS_SLUG_RE = re.compile(r"[^a-z0-9_-]+")
 
 
 def collection_for(namespace: str) -> str:
-    """Return the Qdrant collection name for a given namespace."""
+    """Return the Qdrant collection name for a given namespace.
+
+    INIT-038/SPEC-003 (SECFIND-020): uses a URL-safe slug paired with a
+    12-char SHA-256 hex digest of the exact namespace string so distinct
+    namespaces (e.g. ``team/alpha`` vs ``team_alpha`` vs ``Team Alpha``)
+    never collide on the same shard and URL/path characters are never emitted.
+    """
     if not NAMESPACE_SHARDING_ENABLED or SINGLE_COLLECTION_MODE or not namespace:
         return QDRANT_COLLECTION
-    safe_ns = namespace.replace("/", "_").replace(" ", "_").lower()
-    return f"{QDRANT_COLLECTION}_{safe_ns}"
+    slug = _SAFE_NS_SLUG_RE.sub("_", namespace.lower()).strip("_")[:48] or "ns"
+    digest = hashlib.sha256(namespace.encode("utf-8")).hexdigest()[:12]
+    return f"{QDRANT_COLLECTION}_{slug}_{digest}"
 
 
 def collections_for_query(namespace: str = "") -> list[str]:

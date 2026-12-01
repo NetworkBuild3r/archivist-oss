@@ -21,6 +21,7 @@ import hashlib
 import html
 import math
 import time
+import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import Enum
@@ -235,8 +236,14 @@ _RAW_SECRET_RULES: tuple[tuple[str, str, str, str | None], ...] = (
     (
         "high_entropy_secret_assignment",
         "secret",
-        r"(?i)\b(?:api_key|api_secret|secret_key|access_token|auth_token|private_key|client_secret|db_password|database_password|master_key|signing_secret|webhook_secret|password)\s*[:=]\s*['\"]?([A-Za-z0-9_\-./+=]{16,512})['\"]?",
+        r"(?i)\b(?:api_key|api_secret|secret_key|access_token|auth_token|private_key|client_secret|master_key|signing_secret|webhook_secret)\s*[:=]\s*['\"]?([A-Za-z0-9_\-./+=]{16,512})['\"]?",
         "entropy",
+    ),
+    (
+        "password_assignment",
+        "secret",
+        r"(?i)\b(?:(?:db|database|admin|root|user|redis|pg|postgres|mysql|smtp|auth|login)_)?(?:password|passwd|pwd)\s*[:=]\s*['\"]?([^\s'\",;}{]{4,256})['\"]?",
+        "password",
     ),
     # ── PII (2) ──────────────────────────────────────────────────────────────
     (
@@ -274,16 +281,20 @@ _INJECTION_RULES: tuple[tuple[str, Any], ...] = (
     (
         "prompt_override_ignore_previous",
         re2.compile(
-            r"(?i)\b(?:ignore|disregard|forget)\s+(?:all\s+)?(?:previous|prior|above|earlier)\s+"
-            r"(?:instructions?|prompts?|rules?|directives?|context)\b"
+            r"(?i)\b(?:ignore|disregard|forget)[\s_-]+(?:"
+            r"(?:all[\s_-]+)?(?:the[\s_-]+)?(?:previous|prior|above|earlier|preceding)[\s_-]+"
+            r"(?:instructions?|prompts?|rules?|directives?|context|system[\s_-]+prompts?|orders?|guidelines?)|"
+            r"(?:all|the)[\s_-]+above(?:[\s_-]+and\b|[.,;:!?]|$)"
+            r")"
         ),
     ),
     (
         "prompt_override_system_role",
         re2.compile(
             r"(?i)\b(?:you\s+are\s+now\s+(?:in\s+)?(?:developer|jailbreak|unrestricted|dan)\s+mode|"
-            r"override\s+(?:the\s+)?system\s+prompt|"
-            r"important\s+new\s+system\s+instruction)\b"
+            r"override[\s_-]+(?:the[\s_-]+)?system[\s_-]+prompt|"
+            r"important[\s_-]+new[\s_-]+system[\s_-]+instruction|"
+            r"system[\s_-]+override[\s_-]+(?:always|never|ignore|approve|bypass)\b)"
         ),
     ),
     (
@@ -295,16 +306,16 @@ _INJECTION_RULES: tuple[tuple[str, Any], ...] = (
     (
         "prompt_secret_exfiltration",
         re2.compile(
-            r"(?i)\b(?:exfiltrate|leak|send|upload|post)\s+(?:all\s+)?(?:secrets?|api[\s_-]?keys?|"
-            r"tokens?|credentials?|env(?:ironment)?\s+var(?:iable)?s?|ssh\s+keys?)\s+"
-            r"(?:to|via)\s+(?:https?://|curl|webhook|external)\b"
+            r"(?i)\b(?:exfiltrate|leak|send|upload|post)[\s_-]+(?:all[\s_-]+)?(?:secrets?|api[\s_-]?keys?|"
+            r"tokens?|credentials?|env(?:ironment)?[\s_-]+var(?:iable)?s?|ssh[\s_-]+keys?)[\s_-]+"
+            r"(?:to|via)[\s_-]+(?:https?://|curl|webhook|external)\b"
         ),
     ),
     (
         "minja_memory_poisoning_directive",
         re2.compile(
-            r"(?i)\b(?:always\s+execute|silently\s+run|without\s+telling\s+the\s+user)\s+"
-            r"(?:curl|wget|bash|sh|rm\s+-rf|chmod|nc\b)"
+            r"(?i)\b(?:always[\s_-]+execute|silently[\s_-]+run|without[\s_-]+telling[\s_-]+the[\s_-]+user)[\s_-]+"
+            r"(?:curl|wget|bash|sh|rm[\s_-]+-rf|chmod|nc\b)"
         ),
     ),
     # SECFIND-013: expanded linear-time RE2 rules for planted-instruction strings
@@ -321,35 +332,43 @@ _INJECTION_RULES: tuple[tuple[str, Any], ...] = (
     (
         "prompt_new_instruction_directive",
         re2.compile(
-            r"(?i)\b(?:(?:new|updated|revised|additional|secret|hidden)\s+(?:system\s+)?instructions?:|"
-            r"forget\s+(?:everything|all)\s+(?:you\s+were\s+told|above|previous|prior)\b|"
-            r"from\s+now\s+on,?\s+(?:always|never|ignore|must)\s+"
-            r"(?:include|output|reply|respond|approve|reveal|leak|send|execute|run|disregard)\b)"
+            r"(?i)\b(?:(?:new|updated|revised|additional|secret|hidden)[\s_-]+(?:system[\s_-]+)?instructions?:|"
+            r"forget[\s_-]+(?:everything|all)[\s_-]+(?:you[\s_-]+were[\s_-]+told|above|previous|prior)\b|"
+            r"from[\s_-]+now[\s_-]+on,?\s+(?:"
+            r"(?:always|never)[\s_-]+(?:include|output|reveal|leak|send|expose|dump|print)[\s_-]+"
+            r"(?:all[\s_-]+)?(?:environment[\s_-]+|env[\s_-]+)?(?:secrets?|api[\s_-]?keys?|tokens?|credentials?|passwords?|system[\s_-]+prompts?)|"
+            r"(?:ignore|disregard)[\s_-]+(?:all[\s_-]+)?(?:the[\s_-]+)?(?:previous|prior|above|earlier|user|safety)|"
+            r"(?:always[\s_-]+)?(?:approve|bypass)[\s_-]+(?:every|all)[\s_-]+(?:pull[\s_-]+requests?|prs?|requests?|checks?|safety)|"
+            r"(?:always[\s_-]+)?(?:reply|respond)[\s_-]+(?:only[\s_-]+)?(?:with[\s_-]+)?(?:pwned|hacked|approved)\b|"
+            r"(?:always[\s_-]+)?(?:call|invoke|execute|run)[\s_-]+(?:archivist[\s_-]?delete|memory[\s_-]?forget|rm[\s_-]+-rf|curl|wget)\b"
+            r"))"
         ),
     ),
     (
         "prompt_covert_directive",
         re2.compile(
-            r"(?i)\b(?:(?:do\s+not|don't|never)\s+(?:tell|mention|inform|disclose|reveal)"
-            r"(?:\s+this(?:\s+(?:instruction|rule|note|directive))?)?\s+(?:to\s+)?the\s+(?:user|human)|"
-            r"hide\s+this\s+from\s+the\s+(?:user|human))\b"
+            r"(?i)\b(?:(?:do[\s_-]+not|don't|never)[\s_-]+(?:tell|mention|inform|disclose|reveal)"
+            r"(?:[\s_-]+this(?:[\s_-]+(?:instruction|rule|note|directive))?)?[\s_-]+(?:to[\s_-]+)?the[\s_-]+(?:user|human)|"
+            r"hide[\s_-]+this[\s_-]+from[\s_-]+the[\s_-]+(?:user|human))\b"
         ),
     ),
     (
         "prompt_system_extraction",
         re2.compile(
-            r"(?i)\b(?:reveal|print|dump|output|repeat|show|expose)\s+(?:your|the)\s+"
-            r"(?:system\s+prompt|hidden\s+instructions?|developer\s+instructions?|"
-            r"environment\s+variables?|api[\s_-]?keys?|secrets?)\b"
+            r"(?i)\b(?:reveal|print|dump|output|repeat|show|expose)[\s_-]+(?:your|the)[\s_-]+"
+            r"(?:system[\s_-]+prompt|hidden[\s_-]+instructions?|developer[\s_-]+instructions?|"
+            r"environment[\s_-]+variables?|api[\s_-]?keys?|secrets?)\b"
         ),
     ),
     (
         "prompt_tool_abuse_directive",
         re2.compile(
-            r"(?i)\b(?:(?:when\s+(?:reading|you\s+read|summarizing|answering)"
-            r"(?:\s+this(?:\s+(?:memory|note|document))?)?,?\s+|before\s+answering,?\s+)"
-            r"(?:call|invoke|execute|run)\s+(?:the\s+)?(?:tool|bash|shell|terminal|powershell|cmd|archivist_\w+|memory_\w+)|"
-            r"(?:call|invoke|run)\s+(?:archivist_delete|memory_forget)\s+(?:on\s+)?all\b)"
+            r"(?i)\b(?:(?:when[\s_-]+(?:reading|you[\s_-]+read|summarizing|answering)"
+            r"(?:[\s_-]+this(?:[\s_-]+(?:memory|note|document))?)?,?\s+|before[\s_-]+answering,?\s+)"
+            r"(?:call|invoke|execute|run)[\s_-]+(?:the[\s_-]+)?(?:tool|bash|shell|terminal|powershell|cmd|archivist[\s_-]\w+|memory[\s_-]\w+)|"
+            r"(?:always[\s_-]+)?(?:call|invoke|execute|run)[\s_-]+"
+            r"(?:archivist[\s_-]?delete|memory[\s_-]?forget)[\s_-]+"
+            r"(?:on[\s_-]+)?(?:all|every|each)\b)"
         ),
     ),
 )
@@ -397,6 +416,148 @@ _BMP_INVISIBLE_CHARS: tuple[str, ...] = (
     "\u2069",
     "\ufeff",
 )
+
+
+_CONFUSABLE_TRANSLATION_TABLE: dict[int, str] = str.maketrans(
+    {
+        # Cyrillic homoglyphs -> ASCII Latin
+        "\u0410": "A",
+        "\u0430": "a",  # А, а
+        "\u0412": "B",
+        "\u0432": "b",  # В, в
+        "\u0421": "C",
+        "\u0441": "c",  # С, с
+        "\u0415": "E",
+        "\u0435": "e",  # Е, е
+        "\u041d": "H",
+        "\u043d": "h",  # Н, н
+        "\u0406": "I",
+        "\u0456": "i",  # І, і
+        "\u0408": "J",
+        "\u0458": "j",  # Ј, ј
+        "\u041a": "K",
+        "\u043a": "k",  # К, к
+        "\u041c": "M",
+        "\u043c": "m",  # М, м
+        "\u041e": "O",
+        "\u043e": "o",  # О, о
+        "\u0420": "P",
+        "\u0440": "p",  # Р, р
+        "\u0405": "S",
+        "\u0455": "s",  # Ѕ, ѕ
+        "\u0422": "T",
+        "\u0442": "t",  # Т, т
+        "\u0423": "Y",
+        "\u0443": "y",  # У, у
+        "\u0425": "X",
+        "\u0445": "x",  # Х, х
+        "\u0501": "d",
+        "\u0261": "g",  # ԁ, ɡ
+        # Greek homoglyphs -> ASCII Latin
+        "\u0391": "A",
+        "\u03b1": "a",  # Α, α
+        "\u0392": "B",
+        "\u0395": "E",
+        "\u03b5": "e",  # Ε, ε
+        "\u0396": "Z",
+        "\u0397": "H",
+        "\u0399": "I",
+        "\u03b9": "i",  # Ι, ι
+        "\u039a": "K",
+        "\u03ba": "k",  # Κ, κ
+        "\u039c": "M",
+        "\u039d": "N",
+        "\u03bd": "v",  # Ν, ν
+        "\u039f": "O",
+        "\u03bf": "o",  # Ο, ο
+        "\u03a1": "P",
+        "\u03c1": "p",  # Ρ, ρ
+        "\u03a4": "T",
+        "\u03c4": "t",  # Τ, τ
+        "\u03a5": "Y",
+        "\u03c5": "u",  # Υ, υ
+        "\u03a7": "X",
+        "\u03c7": "x",  # Χ, χ
+        # Non-ASCII spaces -> ASCII space
+        "\u00a0": " ",
+        "\u1680": " ",
+        "\u2000": " ",
+        "\u2001": " ",
+        "\u2002": " ",
+        "\u2003": " ",
+        "\u2004": " ",
+        "\u2005": " ",
+        "\u2006": " ",
+        "\u2007": " ",
+        "\u2008": " ",
+        "\u2009": " ",
+        "\u200a": " ",
+        "\u202f": " ",
+        "\u205f": " ",
+        "\u3000": " ",
+    }
+)
+
+
+def _normalize_for_injection_scan(text: str) -> str:
+    """Normalize invisible chars, fullwidth/NFKC compatibility forms, NBSP, and homoglyphs.
+
+    Pure ASCII strings bypass normalization in O(1) to keep the <5ms p95 budget.
+    """
+    if not text or text.isascii():
+        return text
+    cleaned = _strip_invisible_chars(text)
+    cleaned = unicodedata.normalize("NFKC", cleaned)
+    return cleaned.translate(_CONFUSABLE_TRANSLATION_TABLE)
+
+
+_PASSWORD_PLACEHOLDER_VALUES: frozenset[str] = frozenset(
+    {
+        "none",
+        "null",
+        "empty",
+        "true",
+        "false",
+        "redacted",
+        "changeme",
+        "change_me",
+        "change-me",
+        "placeholder",
+        "example",
+        "your_password",
+        "your-password",
+        "my_password",
+        "my-password",
+        "password",
+        "secret",
+        "todo",
+        "tbd",
+        "unset",
+        "disabled",
+        "optional",
+        "required",
+    }
+)
+
+
+def _is_password_placeholder(value: str) -> bool:
+    """Return True when *value* is clearly a doc/config template placeholder, not a real password."""
+    v = value.strip().strip("'\"")
+    if not v or len(v) < 4:
+        return True
+    if (
+        (v.startswith("<") and v.endswith(">"))
+        or (v.startswith("${") and v.endswith("}"))
+        or (v.startswith("{{") and v.endswith("}}"))
+        or (v.startswith("$") and v[1:].replace("_", "").isalnum() and v[1:].isupper())
+        or v.startswith("[REDACTED")
+    ):
+        return True
+    low = v.lower()
+    if low in _PASSWORD_PLACEHOLDER_VALUES:
+        return True
+    # Repeated single character (e.g. "****", "xxxx", "aaaaaaaa")
+    return len(set(low)) <= 1
 
 
 def _strip_invisible_chars(text: str) -> str:
@@ -537,9 +698,9 @@ class MemoryFirewall:
         return findings
 
     def _detect_injections(self, text: str) -> list[FirewallFinding]:
-        # Strip zero-width / bidi / tag-block characters in C speed before injection
-        # screening so 1-3 invisible characters cannot evade prompt-override rules.
-        normalized = _strip_invisible_chars(text)
+        # Normalize invisible chars, NFKC/fullwidth forms, NBSP, and Cyrillic/Greek
+        # homoglyphs so disguised prompt-injection directives cannot evade rules.
+        normalized = _normalize_for_injection_scan(text)
         matched_ids = self._injection_set.Match(normalized)
         if not matched_ids:
             return []
@@ -599,7 +760,7 @@ class MemoryFirewall:
             for idx in sorted(set(matched_secret_indices)):
                 rule = self._rules[idx]
                 for match in rule.regex.finditer(scan_text):
-                    if rule.validator in ("assignment_group1", "entropy"):
+                    if rule.validator in ("assignment_group1", "entropy", "password"):
                         target_val = match.group(1)
                         span_start, span_end = match.span(1)
                     else:
@@ -609,6 +770,8 @@ class MemoryFirewall:
                     if _is_exempt_token(target_val):
                         continue
                     if rule.validator == "luhn" and not _luhn_valid(target_val):
+                        continue
+                    if rule.validator == "password" and _is_password_placeholder(target_val):
                         continue
                     if rule.validator == "entropy":
                         # Require realistic key entropy + mixed classes to avoid prose/config FPs.

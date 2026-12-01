@@ -771,8 +771,12 @@ async def _handle_deref(arguments: dict) -> list[TextContent]:
 
     if not points:
         if last_err is not None:
-            logger.exception("archivist_deref failed for memory_id=%s", memory_id, exc_info=last_err)
-            return error_response({"error": "internal_error", "message": "Failed to retrieve memory"})
+            logger.exception(
+                "archivist_deref failed for memory_id=%s", memory_id, exc_info=last_err
+            )
+            return error_response(
+                {"error": "internal_error", "message": "Failed to retrieve memory"}
+            )
         return error_response({"error": "not_found", "memory_id": memory_id})
 
     p = points[0]

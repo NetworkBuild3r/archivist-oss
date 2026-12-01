@@ -107,15 +107,34 @@ async def lookup_needle_tokens(query: str, namespace: str = "", agent_id: str = 
             results: list[dict] = []
             seen_ids: set[str] = set()
             for tok in tokens:
-                where = "WHERE token = ?"
+                where = "WHERE nr.token = ?"
                 params: list = [tok]
                 if namespace:
-                    where += " AND namespace = ?"
+                    where += " AND nr.namespace = ?"
                     params.append(namespace)
                 if agent_id:
-                    where += " AND agent_id = ?"
+                    where += " AND nr.agent_id = ?"
                     params.append(agent_id)
-                cur = await conn.execute(f"SELECT * FROM needle_registry {where}", params)
+                # INIT-038/SPEC-004 (SECFIND-028): exclude rows whose memory_chunk
+                # has been suppressed, and cap result rows per token. (FTS-only
+                # is_excluded rows remain gated by the downstream payload/cascade filter.)
+                sql_filtered = (
+                    "SELECT nr.* FROM needle_registry nr "
+                    f"{where} "
+                    "AND NOT EXISTS ("
+                    "  SELECT 1 FROM memory_chunks mc "
+                    "  WHERE mc.qdrant_id = nr.memory_id "
+                    "    AND COALESCE(mc.is_suppressed, 0) != 0"
+                    ") LIMIT 100"
+                )
+                try:
+                    cur = await conn.execute(sql_filtered, params)
+                except Exception:
+                    # Minimal test DBs without memory_chunks table fall back cleanly.
+                    cur = await conn.execute(
+                        f"SELECT nr.* FROM needle_registry nr {where} LIMIT 100",
+                        params,
+                    )
                 for row in await cur.fetchall():
                     r = dict(row)
                     if r["memory_id"] not in seen_ids:

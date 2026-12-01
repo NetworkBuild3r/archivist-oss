@@ -68,12 +68,20 @@ async def _fetch_top_entities(conn, namespace: str, limit: int = 10) -> list[str
             """
             SELECT DISTINCT e.name, e.mention_count
             FROM entities e
-            JOIN facts f ON f.entity_id = e.id AND f.is_active = 1
-            JOIN memory_chunks mc ON mc.file_path = f.source_file AND mc.namespace = ?
+            JOIN facts f ON f.entity_id = e.id
+                AND f.is_active = 1
+                AND COALESCE(f.is_suppressed, 0) = 0
+                AND f.namespace = ?
+                AND f.source_file <> ''
+            JOIN memory_chunks mc ON mc.file_path = f.source_file
+                AND mc.namespace = ?
+                AND COALESCE(mc.is_excluded, 0) = 0
+                AND COALESCE(mc.is_suppressed, 0) = 0
+            WHERE e.namespace = ?
             ORDER BY e.mention_count DESC
             LIMIT ?
             """,
-            (namespace, limit),
+            (namespace, namespace, namespace, limit),
         )
         if rows:
             return [r["name"] for r in rows]
@@ -107,6 +115,8 @@ async def _fetch_inventory(namespace: str) -> NamespaceInventory:
                 SELECT memory_type, COUNT(*) AS cnt
                 FROM memory_chunks
                 WHERE namespace = ?
+                  AND COALESCE(is_excluded, 0) = 0
+                  AND COALESCE(is_suppressed, 0) = 0
                 GROUP BY memory_type
                 """,
                 (namespace,),
@@ -116,6 +126,8 @@ async def _fetch_inventory(namespace: str) -> NamespaceInventory:
                 """
                 SELECT memory_type, COUNT(*) AS cnt
                 FROM memory_chunks
+                WHERE COALESCE(is_excluded, 0) = 0
+                  AND COALESCE(is_suppressed, 0) = 0
                 GROUP BY memory_type
                 """
             )

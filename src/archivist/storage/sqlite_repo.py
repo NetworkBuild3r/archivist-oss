@@ -583,14 +583,43 @@ class SqliteRepository:
         with self._write_lock:
             wconn = self._wconn()
             existing = wconn.execute(
-                "SELECT id FROM v3_chunks WHERE id = ? AND tenant_id = ? AND scope_id = ?",
+                "SELECT id, content, tags_json, suppressed FROM v3_chunks "
+                "WHERE id = ? AND tenant_id = ? AND scope_id = ?",
                 (chunk_id, tid, sid),
             ).fetchone()
             if existing is None:
                 return False
 
+            chunk_content = str(existing["content"] or "")
+            was_active = not bool(existing["suppressed"])
+            try:
+                raw_tags = json.loads(str(existing["tags_json"] or "[]"))
+                chunk_tags = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else []
+            except Exception:
+                chunk_tags = []
+
             try:
                 with wconn:
+                    # Collect entity IDs referenced by facts/relationships tied to this chunk
+                    # before suppressing them so orphaned entities can be cleaned up.
+                    fact_eids = [
+                        int(r["entity_id"])
+                        for r in wconn.execute(
+                            "SELECT DISTINCT entity_id FROM v3_facts "
+                            "WHERE source_chunk_id = ? AND tenant_id = ? AND scope_id = ?",
+                            (chunk_id, tid, sid),
+                        ).fetchall()
+                    ]
+                    rel_rows = wconn.execute(
+                        "SELECT source_entity_id, target_entity_id FROM v3_relationships "
+                        "WHERE source_chunk_id = ? AND tenant_id = ? AND scope_id = ?",
+                        (chunk_id, tid, sid),
+                    ).fetchall()
+                    linked_eids: set[int] = set(fact_eids)
+                    for r in rel_rows:
+                        linked_eids.add(int(r["source_entity_id"]))
+                        linked_eids.add(int(r["target_entity_id"]))
+
                     wconn.execute("DELETE FROM v3_chunks_fts WHERE chunk_id = ?", (chunk_id,))
                     wconn.execute("DELETE FROM v3_needles WHERE chunk_id = ?", (chunk_id,))
                     self.vector_index.delete(wconn, chunk_id)
@@ -624,6 +653,67 @@ class SqliteRepository:
                             "UPDATE v3_relationships SET suppressed = 1, expired_at = COALESCE(expired_at, ?) "
                             "WHERE source_chunk_id = ? AND tenant_id = ? AND scope_id = ?",
                             (now_iso, chunk_id, tid, sid),
+                        )
+
+                    # Decrement/prune entities that were created for this forgotten chunk
+                    # (both deterministic memory_save entities and fact/rel-linked entities).
+                    if was_active and chunk_content:
+                        from archivist.write.pre_extractor import extract_index_entities
+
+                        for ent in extract_index_entities(chunk_content, tags=chunk_tags, limit=12):
+                            erow = wconn.execute(
+                                "SELECT id FROM v3_entities "
+                                "WHERE tenant_id = ? AND scope_id = ? AND name = ?",
+                                (tid, sid, ent["name"]),
+                            ).fetchone()
+                            if erow is not None:
+                                eid = int(erow["id"])
+                                linked_eids.add(eid)
+                                wconn.execute(
+                                    "UPDATE v3_entities SET mention_count = MAX(mention_count - 1, 0) "
+                                    "WHERE id = ? AND tenant_id = ? AND scope_id = ?",
+                                    (eid, tid, sid),
+                                )
+
+                    for eid in linked_eids:
+                        wconn.execute(
+                            "DELETE FROM v3_entities "
+                            "WHERE id = ? AND tenant_id = ? AND scope_id = ? "
+                            "AND mention_count <= 0 "
+                            "AND NOT EXISTS ("
+                            "  SELECT 1 FROM v3_facts f "
+                            "  WHERE f.entity_id = v3_entities.id"
+                            ") "
+                            "AND NOT EXISTS ("
+                            "  SELECT 1 FROM v3_relationships r "
+                            "  WHERE r.source_entity_id = v3_entities.id "
+                            "     OR r.target_entity_id = v3_entities.id"
+                            ")",
+                            (eid, tid, sid),
+                        )
+
+                    # If no active chunks remain in this scope, prune any orphaned entities
+                    # that have no referencing facts or relationships (preserving FK integrity
+                    # for soft-suppressed rows).
+                    rem_row = wconn.execute(
+                        "SELECT COUNT(*) AS cnt FROM v3_chunks "
+                        "WHERE tenant_id = ? AND scope_id = ? AND suppressed = 0",
+                        (tid, sid),
+                    ).fetchone()
+                    if rem_row is not None and int(rem_row["cnt"]) == 0:
+                        wconn.execute(
+                            "DELETE FROM v3_entities "
+                            "WHERE tenant_id = ? AND scope_id = ? "
+                            "AND NOT EXISTS ("
+                            "  SELECT 1 FROM v3_facts f "
+                            "  WHERE f.entity_id = v3_entities.id"
+                            ") "
+                            "AND NOT EXISTS ("
+                            "  SELECT 1 FROM v3_relationships r "
+                            "  WHERE r.source_entity_id = v3_entities.id "
+                            "     OR r.target_entity_id = v3_entities.id"
+                            ")",
+                            (tid, sid),
                         )
                 self.vector_index.on_commit()
             except Exception:
@@ -1071,6 +1161,17 @@ class SqliteRepository:
         with self._write_lock:
             wconn = self._wconn()
             with wconn:
+                # INIT-038/SPEC-004 (SECFIND-023): verify entity_id is owned by (tid, sid)
+                # so one tenant/scope cannot attach facts to another tenant's entity.
+                owner = wconn.execute(
+                    "SELECT 1 FROM v3_entities WHERE id = ? AND tenant_id = ? AND scope_id = ?",
+                    (entity_id, tid, sid),
+                ).fetchone()
+                if owner is None:
+                    raise PermissionError(
+                        f"entity_id={entity_id} does not belong to ({tid}, {sid})"
+                    )
+
                 if supersedes_id is not None:
                     prev = wconn.execute(
                         "SELECT id, trust_tier, invalid_at FROM v3_facts "
@@ -1118,9 +1219,11 @@ class SqliteRepository:
                 fid = int(cur.lastrowid or 0)
                 row = wconn.execute(
                     "SELECT f.*, e.name AS entity_name "
-                    "FROM v3_facts f JOIN v3_entities e ON e.id = f.entity_id "
-                    "WHERE f.id = ?",
-                    (fid,),
+                    "FROM v3_facts f "
+                    "JOIN v3_entities e ON e.id = f.entity_id "
+                    "AND e.tenant_id = f.tenant_id AND e.scope_id = f.scope_id "
+                    "WHERE f.id = ? AND f.tenant_id = ? AND f.scope_id = ?",
+                    (fid, tid, sid),
                 ).fetchone()
         if row is None:
             raise RuntimeError(f"Inserted fact {fid} not found")
@@ -1192,6 +1295,19 @@ class SqliteRepository:
         with self._write_lock:
             wconn = self._wconn()
             with wconn:
+                # INIT-038/SPEC-004 (SECFIND-023): verify both endpoint entities belong
+                # to (tid, sid) before inserting/updating a relationship.
+                for label, eid in (
+                    ("source_entity_id", source_entity_id),
+                    ("target_entity_id", target_entity_id),
+                ):
+                    owner = wconn.execute(
+                        "SELECT 1 FROM v3_entities WHERE id = ? AND tenant_id = ? AND scope_id = ?",
+                        (eid, tid, sid),
+                    ).fetchone()
+                    if owner is None:
+                        raise PermissionError(f"{label}={eid} does not belong to ({tid}, {sid})")
+
                 target_prev_id = supersedes_id
                 existing_active = wconn.execute(
                     "SELECT id, trust_tier FROM v3_relationships "
@@ -1258,9 +1374,11 @@ class SqliteRepository:
                         "SELECT r.*, e1.name AS source_name, e2.name AS target_name "
                         "FROM v3_relationships r "
                         "JOIN v3_entities e1 ON e1.id = r.source_entity_id "
+                        "AND e1.tenant_id = r.tenant_id AND e1.scope_id = r.scope_id "
                         "JOIN v3_entities e2 ON e2.id = r.target_entity_id "
-                        "WHERE r.id = ?",
-                        (rid,),
+                        "AND e2.tenant_id = r.tenant_id AND e2.scope_id = r.scope_id "
+                        "WHERE r.id = ? AND r.tenant_id = ? AND r.scope_id = ?",
+                        (rid, tid, sid),
                     ).fetchone()
                     if row is None:
                         raise RuntimeError(f"Updated relationship {rid} not found")
@@ -1296,9 +1414,11 @@ class SqliteRepository:
                     "SELECT r.*, e1.name AS source_name, e2.name AS target_name "
                     "FROM v3_relationships r "
                     "JOIN v3_entities e1 ON e1.id = r.source_entity_id "
+                    "AND e1.tenant_id = r.tenant_id AND e1.scope_id = r.scope_id "
                     "JOIN v3_entities e2 ON e2.id = r.target_entity_id "
-                    "WHERE r.id = ?",
-                    (rid,),
+                    "AND e2.tenant_id = r.tenant_id AND e2.scope_id = r.scope_id "
+                    "WHERE r.id = ? AND r.tenant_id = ? AND r.scope_id = ?",
+                    (rid, tid, sid),
                 ).fetchone()
         if row is None:
             raise RuntimeError(f"Inserted relationship {rid} not found")

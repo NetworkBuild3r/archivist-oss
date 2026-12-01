@@ -514,13 +514,52 @@ class PostgresRepository:
         pool = self._require_pool()
         async with pool.acquire() as conn, conn.transaction():
             existing = await conn.fetchrow(
-                "SELECT id FROM v3_chunks WHERE id = $1 AND tenant_id = $2 AND scope_id = $3",
+                "SELECT id, content, tags_json, suppressed FROM v3_chunks "
+                "WHERE id = $1 AND tenant_id = $2 AND scope_id = $3",
                 chunk_id,
                 tid,
                 sid,
             )
             if existing is None:
                 return False
+
+            chunk_content = (
+                str(existing.get("content") or "")
+                if isinstance(existing, dict)
+                else str(existing["content"] or "")
+            )
+            was_active = not bool(
+                existing.get("suppressed") if isinstance(existing, dict) else existing["suppressed"]
+            )
+            raw_tags_str = (
+                str(existing.get("tags_json") or "[]")
+                if isinstance(existing, dict)
+                else str(existing["tags_json"] or "[]")
+            )
+            try:
+                raw_tags = json.loads(raw_tags_str)
+                chunk_tags = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else []
+            except Exception:
+                chunk_tags = []
+
+            fact_rows = await conn.fetch(
+                "SELECT DISTINCT entity_id FROM v3_facts "
+                "WHERE source_chunk_id = $1 AND tenant_id = $2 AND scope_id = $3",
+                chunk_id,
+                tid,
+                sid,
+            )
+            rel_rows = await conn.fetch(
+                "SELECT source_entity_id, target_entity_id FROM v3_relationships "
+                "WHERE source_chunk_id = $1 AND tenant_id = $2 AND scope_id = $3",
+                chunk_id,
+                tid,
+                sid,
+            )
+            linked_eids: set[int] = {int(r["entity_id"]) for r in fact_rows}
+            for r in rel_rows:
+                linked_eids.add(int(r["source_entity_id"]))
+                linked_eids.add(int(r["target_entity_id"]))
 
             await conn.execute("DELETE FROM v3_needles WHERE chunk_id = $1", chunk_id)
             await conn.execute("DELETE FROM v3_chunk_vectors WHERE chunk_id = $1", chunk_id)
@@ -570,6 +609,71 @@ class PostgresRepository:
                     "WHERE source_chunk_id = $2 AND tenant_id = $3 AND scope_id = $4",
                     now_iso,
                     chunk_id,
+                    tid,
+                    sid,
+                )
+
+            # Decrement/prune entities that were created for this forgotten chunk.
+            if was_active and chunk_content:
+                from archivist.write.pre_extractor import extract_index_entities
+
+                for ent in extract_index_entities(chunk_content, tags=chunk_tags, limit=12):
+                    erow = await conn.fetchrow(
+                        "SELECT id FROM v3_entities "
+                        "WHERE tenant_id = $1 AND scope_id = $2 AND name = $3",
+                        tid,
+                        sid,
+                        ent["name"],
+                    )
+                    if erow is not None:
+                        eid = int(erow["id"])
+                        linked_eids.add(eid)
+                        await conn.execute(
+                            "UPDATE v3_entities SET mention_count = GREATEST(mention_count - 1, 0) "
+                            "WHERE id = $1 AND tenant_id = $2 AND scope_id = $3",
+                            eid,
+                            tid,
+                            sid,
+                        )
+
+            for eid in linked_eids:
+                await conn.execute(
+                    "DELETE FROM v3_entities "
+                    "WHERE id = $1 AND tenant_id = $2 AND scope_id = $3 "
+                    "AND mention_count <= 0 "
+                    "AND NOT EXISTS ("
+                    "  SELECT 1 FROM v3_facts f "
+                    "  WHERE f.entity_id = v3_entities.id"
+                    ") "
+                    "AND NOT EXISTS ("
+                    "  SELECT 1 FROM v3_relationships r "
+                    "  WHERE r.source_entity_id = v3_entities.id "
+                    "     OR r.target_entity_id = v3_entities.id"
+                    ")",
+                    eid,
+                    tid,
+                    sid,
+                )
+
+            rem_cnt = await conn.fetchval(
+                "SELECT COUNT(*) FROM v3_chunks "
+                "WHERE tenant_id = $1 AND scope_id = $2 AND suppressed = 0",
+                tid,
+                sid,
+            )
+            if rem_cnt is not None and int(rem_cnt) == 0:
+                await conn.execute(
+                    "DELETE FROM v3_entities "
+                    "WHERE tenant_id = $1 AND scope_id = $2 "
+                    "AND NOT EXISTS ("
+                    "  SELECT 1 FROM v3_facts f "
+                    "  WHERE f.entity_id = v3_entities.id"
+                    ") "
+                    "AND NOT EXISTS ("
+                    "  SELECT 1 FROM v3_relationships r "
+                    "  WHERE r.source_entity_id = v3_entities.id "
+                    "     OR r.target_entity_id = v3_entities.id"
+                    ")",
                     tid,
                     sid,
                 )
@@ -887,6 +991,16 @@ class PostgresRepository:
 
         pool = self._require_pool()
         async with pool.acquire() as conn, conn.transaction():
+            # INIT-038/SPEC-004 (SECFIND-023): verify entity_id belongs to (tid, sid).
+            owner = await conn.fetchrow(
+                "SELECT 1 FROM v3_entities WHERE id = $1 AND tenant_id = $2 AND scope_id = $3",
+                entity_id,
+                tid,
+                sid,
+            )
+            if owner is None:
+                raise PermissionError(f"entity_id={entity_id} does not belong to ({tid}, {sid})")
+
             if supersedes_id is not None:
                 prev = await conn.fetchrow(
                     "SELECT id, trust_tier FROM v3_facts "
@@ -936,9 +1050,13 @@ class PostgresRepository:
             )
             row = await conn.fetchrow(
                 "SELECT f.*, e.name AS entity_name "
-                "FROM v3_facts f JOIN v3_entities e ON e.id = f.entity_id "
-                "WHERE f.id = $1",
+                "FROM v3_facts f "
+                "JOIN v3_entities e ON e.id = f.entity_id "
+                "AND e.tenant_id = f.tenant_id AND e.scope_id = f.scope_id "
+                "WHERE f.id = $1 AND f.tenant_id = $2 AND f.scope_id = $3",
                 fid,
+                tid,
+                sid,
             )
         if row is None:
             raise RuntimeError(f"Inserted fact {fid} not found")
@@ -975,6 +1093,20 @@ class PostgresRepository:
 
         pool = self._require_pool()
         async with pool.acquire() as conn, conn.transaction():
+            # INIT-038/SPEC-004 (SECFIND-023): verify both endpoint entities belong to (tid, sid).
+            for label, eid in (
+                ("source_entity_id", source_entity_id),
+                ("target_entity_id", target_entity_id),
+            ):
+                owner = await conn.fetchrow(
+                    "SELECT 1 FROM v3_entities WHERE id = $1 AND tenant_id = $2 AND scope_id = $3",
+                    eid,
+                    tid,
+                    sid,
+                )
+                if owner is None:
+                    raise PermissionError(f"{label}={eid} does not belong to ({tid}, {sid})")
+
             target_prev_id = supersedes_id
             existing_active = await conn.fetchrow(
                 "SELECT id, trust_tier FROM v3_relationships "
@@ -1054,9 +1186,13 @@ class PostgresRepository:
                     "SELECT r.*, e1.name AS source_name, e2.name AS target_name "
                     "FROM v3_relationships r "
                     "JOIN v3_entities e1 ON e1.id = r.source_entity_id "
+                    "AND e1.tenant_id = r.tenant_id AND e1.scope_id = r.scope_id "
                     "JOIN v3_entities e2 ON e2.id = r.target_entity_id "
-                    "WHERE r.id = $1",
+                    "AND e2.tenant_id = r.tenant_id AND e2.scope_id = r.scope_id "
+                    "WHERE r.id = $1 AND r.tenant_id = $2 AND r.scope_id = $3",
                     rid,
+                    tid,
+                    sid,
                 )
                 if row is None:
                     raise RuntimeError(f"Updated relationship {rid} not found")
@@ -1090,9 +1226,13 @@ class PostgresRepository:
                 "SELECT r.*, e1.name AS source_name, e2.name AS target_name "
                 "FROM v3_relationships r "
                 "JOIN v3_entities e1 ON e1.id = r.source_entity_id "
+                "AND e1.tenant_id = r.tenant_id AND e1.scope_id = r.scope_id "
                 "JOIN v3_entities e2 ON e2.id = r.target_entity_id "
-                "WHERE r.id = $1",
+                "AND e2.tenant_id = r.tenant_id AND e2.scope_id = r.scope_id "
+                "WHERE r.id = $1 AND r.tenant_id = $2 AND r.scope_id = $3",
                 rid,
+                tid,
+                sid,
             )
         if row is None:
             raise RuntimeError(f"Inserted relationship {rid} not found")
@@ -1380,6 +1520,13 @@ class PostgresRepository:
 
         pool = self._require_pool()
         async with pool.acquire() as conn, conn.transaction():
+            # INIT-038/SPEC-004 (SECFIND-023): serialize per-(tenant, scope) audit
+            # chain appends across concurrent workers/replicas so prev_hash never forks.
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
+                tid,
+                sid,
+            )
             prev_row = await conn.fetchrow(
                 "SELECT entry_hash FROM v3_audit_events "
                 "WHERE tenant_id = $1 AND scope_id = $2 "
@@ -2138,6 +2285,13 @@ class PostgresRepository:
             )
             audit_eid = f"aud_{uuid.uuid4().hex[:16]}"
             payload_json = json.dumps(audit_payload, sort_keys=True, separators=(",", ":"))
+            # INIT-038/SPEC-004 (SECFIND-023): serialize per-(tenant, scope) audit
+            # chain appends before reading prev_hash.
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
+                tid,
+                sid,
+            )
             prev_row = await conn.fetchrow(
                 "SELECT entry_hash FROM v3_audit_events "
                 "WHERE tenant_id = $1 AND scope_id = $2 "

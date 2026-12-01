@@ -277,7 +277,9 @@ async def graph_context_for_entities(
         for eid in unvisited:
             for f in all_facts.get(eid, []):
                 fact_ns = f.get("namespace") or ""
-                if allowed_ns is not None and fact_ns and fact_ns not in allowed_ns:
+                # INIT-038/SPEC-002 (SECFIND-021): fail closed — empty-namespace
+                # facts must not bypass namespace isolation.
+                if allowed_ns is not None and fact_ns not in allowed_ns:
                     continue
                 context_items.append(
                     {
@@ -296,7 +298,7 @@ async def graph_context_for_entities(
 
             for r in all_rels.get(eid, []):
                 rel_ns = r.get("namespace") or ""
-                if allowed_ns is not None and rel_ns and rel_ns not in allowed_ns:
+                if allowed_ns is not None and rel_ns not in allowed_ns:
                     continue
                 context_items.append(
                     {
@@ -574,7 +576,7 @@ def merge_graph_context_into_results(
                     "file_type": "graph",
                     "date": gi.get("created_at", "")[:10] if gi.get("created_at") else "",
                     "team": "",
-                    "namespace": "",
+                    "namespace": gi.get("namespace", ""),
                     "chunk_index": 0,
                     "parent_id": None,
                     "is_parent": False,

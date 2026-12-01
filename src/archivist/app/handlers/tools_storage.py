@@ -1001,12 +1001,14 @@ async def _handle_store_inner(
                 },
             )
         if dedup and dedup.action == "delete_old":
+            allowed_delete_ids = {str(eid) for eid in (dedup.existing_ids or []) if eid}
             for d in dedup.decisions:
-                if d.get("decision") == "delete":
+                target_id = str(d.get("existing_id") or "").strip()
+                if d.get("decision") == "delete" and target_id and target_id in allowed_delete_ids:
                     await curator_queue.enqueue(
                         "archive_memory",
                         {
-                            "memory_ids": [d.get("existing_id", "")],
+                            "memory_ids": [target_id],
                             "namespace": namespace,
                             "reason": "superseded",
                         },

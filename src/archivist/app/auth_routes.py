@@ -36,6 +36,8 @@ logger = logging.getLogger("archivist.auth.routes")
 # ---------------------------------------------------------------------------
 
 AUTH_ENROLL_RATE_LIMIT = int(os.environ.get("ARCHIVIST_AUTH_ENROLL_RATE_LIMIT", "20"))
+AUTH_ENROLL_IP_CEILING = int(os.environ.get("ARCHIVIST_AUTH_ENROLL_IP_CEILING", "300"))
+AUTH_ENROLL_TOKEN_RATE_LIMIT = int(os.environ.get("ARCHIVIST_AUTH_ENROLL_TOKEN_RATE_LIMIT", "5"))
 AUTH_ROTATE_RATE_LIMIT = int(os.environ.get("ARCHIVIST_AUTH_ROTATE_RATE_LIMIT", "10"))
 AUTH_RATE_WINDOW_SECONDS = float(os.environ.get("ARCHIVIST_AUTH_RATE_WINDOW_SECONDS", "60"))
 
@@ -47,6 +49,42 @@ class _SlidingWindowRateLimiter:
         self._max_keys = max_keys
         self._lock = threading.Lock()
         self._buckets: dict[str, deque[float]] = {}
+
+    def is_limited(self, key: str, *, limit: int, window_seconds: float) -> tuple[bool, int]:
+        """Check whether *key* is currently at/above *limit* without recording an event."""
+        if limit <= 0 or window_seconds <= 0:
+            return False, 0
+        now = time.monotonic()
+        cutoff = now - window_seconds
+        with self._lock:
+            dq = self._buckets.get(key)
+            if not dq:
+                return False, 0
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if len(dq) >= limit:
+                retry_after = max(1, math.ceil(dq[0] + window_seconds - now))
+                return True, retry_after
+            return False, 0
+
+    def record(self, key: str, *, window_seconds: float) -> None:
+        """Record a single event against *key*."""
+        if window_seconds <= 0:
+            return
+        now = time.monotonic()
+        cutoff = now - window_seconds
+        with self._lock:
+            if len(self._buckets) >= self._max_keys and key not in self._buckets:
+                stale = [k for k, dq in self._buckets.items() if not dq or dq[-1] <= cutoff]
+                for k in stale:
+                    del self._buckets[k]
+                if len(self._buckets) >= self._max_keys:
+                    oldest_key = next(iter(self._buckets))
+                    del self._buckets[oldest_key]
+            dq = self._buckets.setdefault(key, deque())
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            dq.append(now)
 
     def check_and_record(self, key: str, *, limit: int, window_seconds: float) -> tuple[bool, int]:
         if limit <= 0 or window_seconds <= 0:
@@ -119,22 +157,42 @@ def _auth_error_response(exc: AuthError) -> JSONResponse:
 
 
 async def handle_auth_enroll(request: Request) -> JSONResponse:
-    """POST /auth/enroll — atomically exchange a 1-time ``arch_en_`` token for an ``arch_ag_`` key."""
+    """POST /auth/enroll — atomically exchange a 1-time ``arch_en_`` token for an ``arch_ag_`` key.
+
+    Rate-limiting strategy:
+    - High per-IP ceiling (``AUTH_ENROLL_IP_CEILING``, default 300/min) allows large
+      corporate NAT/proxy rollouts while still capping raw request floods.
+    - Failed/invalid attempts are strictly bounded per IP (``AUTH_ENROLL_RATE_LIMIT``,
+      default 20/min) AND per token hash (``AUTH_ENROLL_TOKEN_RATE_LIMIT``, default 5/min).
+    - Valid one-time tokens (256-bit cryptographic entropy) are NOT blocked by prior
+      junk calls from the same shared office/proxy IP.
+    """
+    import hashlib
+
     ip = _client_ip(request)
-    allowed, retry_after = _AUTH_RATE_LIMITER.check_and_record(
-        f"enroll:ip:{ip}",
-        limit=AUTH_ENROLL_RATE_LIMIT,
+    # 1. Hard per-IP flood ceiling (supports 200+ concurrent corporate NAT enrollments)
+    ip_ceiling = max(AUTH_ENROLL_IP_CEILING, AUTH_ENROLL_RATE_LIMIT)
+    all_ok, all_retry = _AUTH_RATE_LIMITER.check_and_record(
+        f"enroll:ip_all:{ip}",
+        limit=ip_ceiling,
         window_seconds=AUTH_RATE_WINDOW_SECONDS,
     )
-    if not allowed:
+    if not all_ok:
         return JSONResponse(
             {
                 "error": "rate_limited",
                 "detail": "Too many enrollment attempts; retry later.",
             },
             status_code=429,
-            headers={"Retry-After": str(retry_after)},
+            headers={"Retry-After": str(all_retry)},
         )
+
+    fail_key = f"enroll:ip_fail:{ip}"
+    ip_fail_limited, fail_retry = _AUTH_RATE_LIMITER.is_limited(
+        fail_key,
+        limit=AUTH_ENROLL_RATE_LIMIT,
+        window_seconds=AUTH_RATE_WINDOW_SECONDS,
+    )
 
     body: dict[str, Any] = {}
     try:
@@ -144,6 +202,16 @@ async def handle_auth_enroll(request: Request) -> JSONResponse:
             if isinstance(parsed, dict):
                 body = parsed
     except Exception:
+        _AUTH_RATE_LIMITER.record(fail_key, window_seconds=AUTH_RATE_WINDOW_SECONDS)
+        if ip_fail_limited:
+            return JSONResponse(
+                {
+                    "error": "rate_limited",
+                    "detail": "Too many enrollment attempts; retry later.",
+                },
+                status_code=429,
+                headers={"Retry-After": str(fail_retry)},
+            )
         return JSONResponse(
             {"error": "invalid_json", "detail": "Expected JSON object"}, status_code=400
         )
@@ -153,12 +221,39 @@ async def handle_auth_enroll(request: Request) -> JSONResponse:
         enroll_token = _extract_bearer(request)
 
     if not enroll_token:
+        _AUTH_RATE_LIMITER.record(fail_key, window_seconds=AUTH_RATE_WINDOW_SECONDS)
+        if ip_fail_limited:
+            return JSONResponse(
+                {
+                    "error": "rate_limited",
+                    "detail": "Too many enrollment attempts; retry later.",
+                },
+                status_code=429,
+                headers={"Retry-After": str(fail_retry)},
+            )
         return JSONResponse(
             {
                 "error": "missing_enrollment_token",
                 "detail": "Provide enrollment_token in JSON body or Authorization header",
             },
             status_code=400,
+        )
+
+    # 2. Per-token-hash throttle to prevent repeated replay of a single token
+    tok_digest = hashlib.sha256(enroll_token.encode("utf-8")).hexdigest()[:16]
+    tok_ok, tok_retry = _AUTH_RATE_LIMITER.check_and_record(
+        f"enroll:tok:{tok_digest}",
+        limit=AUTH_ENROLL_TOKEN_RATE_LIMIT,
+        window_seconds=AUTH_RATE_WINDOW_SECONDS,
+    )
+    if not tok_ok:
+        return JSONResponse(
+            {
+                "error": "rate_limited",
+                "detail": "Too many enrollment attempts for this token; retry later.",
+            },
+            status_code=429,
+            headers={"Retry-After": str(tok_retry)},
         )
 
     service = get_auth_service()
@@ -168,6 +263,16 @@ async def handle_auth_enroll(request: Request) -> JSONResponse:
             ingress=_extract_ingress(request),
         )
     except AuthError as exc:
+        _AUTH_RATE_LIMITER.record(fail_key, window_seconds=AUTH_RATE_WINDOW_SECONDS)
+        if ip_fail_limited:
+            return JSONResponse(
+                {
+                    "error": "rate_limited",
+                    "detail": "Too many enrollment attempts; retry later.",
+                },
+                status_code=429,
+                headers={"Retry-After": str(fail_retry)},
+            )
         return _auth_error_response(exc)
 
     return JSONResponse(

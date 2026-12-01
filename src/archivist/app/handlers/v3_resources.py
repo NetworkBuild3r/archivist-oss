@@ -184,19 +184,18 @@ def read_resource_uri(uri: str | AnyUrl) -> str:
 
     # 1. archivist://health
     if remainder == "health":
+        from archivist.app.handlers.scope_resolver import get_request_context
+        from archivist.core.rbac import is_permissive_mode
+
         err, allowed_scopes = _authorize_resource_read(None)
         if err is not None:
             return json.dumps(err, indent=2, ensure_ascii=False)
         store = get_local_store()
-        payload = store.stats()
-        if allowed_scopes is not None and isinstance(payload.get("scopes"), dict):
-            import fnmatch
-
-            payload["scopes"] = {
-                s: cnt
-                for s, cnt in payload["scopes"].items()
-                if any(fnmatch.fnmatchcase(s, pat) for pat in allowed_scopes)
-            }
+        payload = store.stats(allowed_scopes=allowed_scopes)
+        ctx = get_request_context()
+        # Never expose local filesystem db_path to non-admin callers in strict mode.
+        if not is_permissive_mode() and not getattr(ctx, "is_admin", False):
+            payload.pop("db_path", None)
         payload["version"] = __version__
         return json.dumps(payload, indent=2, ensure_ascii=False)
 
@@ -220,11 +219,11 @@ def read_resource_uri(uri: str | AnyUrl) -> str:
 
     # 2. archivist://stats/savings
     if remainder == "stats/savings":
-        err, _allowed = _authorize_resource_read(None)
+        err, allowed_scopes = _authorize_resource_read(None)
         if err is not None:
             return json.dumps(err, indent=2, ensure_ascii=False)
         store = get_local_store()
-        stats = store.stats()
+        stats = store.stats(allowed_scopes=allowed_scopes)
         active = int(stats.get("active_memories", 0))
         stored_tokens = int(stats.get("total_stored_tokens", 0))
         estimated_l0_tokens = active * 25

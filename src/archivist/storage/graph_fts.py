@@ -280,7 +280,7 @@ async def _delete_fts_rows_async(conn, rows):
             logger.debug("FTS shadow-row delete (exact) failed for rowid %s: %s", row["rowid"], _e)
 
 
-async def delete_fts_chunks_by_file(file_path: str):
+async def delete_fts_chunks_by_file(file_path: str, *, namespace: str = ""):
     """Remove all FTS5 entries and memory_chunks rows for a given file path.
 
     FTS5 index cleanup is best-effort — memory_chunks rows are always deleted
@@ -292,16 +292,16 @@ async def delete_fts_chunks_by_file(file_path: str):
     from archivist.storage.sqlite_pool import pool
 
     is_postgres = (GRAPH_BACKEND or "sqlite").lower() == "postgres"
+    where = "file_path = ? AND namespace = ?" if namespace else "file_path = ?"
+    params: tuple = (file_path, namespace) if namespace else (file_path,)
     try:
         async with pool.write() as conn:
             if not is_postgres:
                 rows = await (
-                    await conn.execute(
-                        "SELECT rowid FROM memory_chunks WHERE file_path = ?", (file_path,)
-                    )
+                    await conn.execute(f"SELECT rowid FROM memory_chunks WHERE {where}", params)
                 ).fetchall()
                 await _delete_fts_rows_async(conn, rows)
-            await conn.execute("DELETE FROM memory_chunks WHERE file_path = ?", (file_path,))
+            await conn.execute(f"DELETE FROM memory_chunks WHERE {where}", params)
     except Exception as e:
         logging.getLogger("archivist.graph").warning("FTS delete failed for %s: %s", file_path, e)
 
