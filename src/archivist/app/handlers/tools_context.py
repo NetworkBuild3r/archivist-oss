@@ -7,7 +7,16 @@ import logging
 
 from mcp.types import TextContent, Tool
 
-from ._common import error_response, require_caller, require_rbac, success_response
+from ._common import (
+    can_caller_read_hit,
+    error_response,
+    is_unrestricted_owner,
+    readable_namespaces_for_caller,
+    require_caller,
+    require_rbac,
+    resolve_caller,
+    success_response,
+)
 
 logger = logging.getLogger("archivist.mcp")
 
@@ -186,7 +195,12 @@ TOOLS: list[Tool] = [
 
 async def _handle_get_context(arguments: dict) -> list[TextContent]:
     """Assemble token-budgeted context for one agent query."""
-    from archivist.core.rbac import get_namespace_for_agent
+    from archivist.core.rbac import (
+        can_read_agent_memory,
+        check_access,
+        get_namespace_for_agent,
+        is_permissive_mode,
+    )
     from archivist.retrieval.context_api import (
         RelevantContext,
         format_context_for_prompt,
@@ -194,27 +208,58 @@ async def _handle_get_context(arguments: dict) -> list[TextContent]:
         resolve_context_max_tokens,
     )
 
-    agent_id = (arguments.get("agent_id") or "").strip()
+    caller = resolve_caller(arguments)
+    if err := require_caller(caller):
+        return err
+
+    agent_id = (arguments.get("agent_id") or "").strip() or caller
     task = (arguments.get("task_description") or "").strip()
     namespace = (arguments.get("namespace") or "").strip()
     mode = (arguments.get("mode") or "normal").strip().lower()
     if mode not in ("normal", "bootstrap"):
         mode = "normal"
 
-    if err := require_caller(agent_id):
-        return err
     if not task:
         return error_response({"error": "task_description is required"})
 
-    # INIT-004/SPEC-007 M1 — bootstrap mirrors index/wake_up: resolve home ns
-    # when omitted so RBAC cannot be skipped by leaving namespace empty.
+    # INIT-004/SPEC-007 M1 + INIT-037/SPEC-001 — always resolve bootstrap home namespace
+    # so RBAC is checked unconditionally when mode == "bootstrap".
     if mode == "bootstrap" and not namespace and agent_id:
         namespace = get_namespace_for_agent(agent_id)
 
-    # INIT-003/SPEC-005 — RBAC/namespace gate remains on the handler
-    # INIT-004/SPEC-004 — bootstrap cannot bypass namespace RBAC
-    if namespace:
-        denied = require_rbac(agent_id, "read", namespace)
+    if not is_permissive_mode():
+        if agent_id != caller and not can_read_agent_memory(caller, agent_id):
+            return error_response(
+                {
+                    "error": "access_denied",
+                    "reason": f"Agent '{caller}' lacks read access for agent '{agent_id}'",
+                    "caller_agent_id": caller,
+                }
+            )
+
+        if namespace:
+            denied = require_rbac(caller, "read", namespace)
+            if denied:
+                return denied
+        elif not is_unrestricted_owner(caller):
+            readable = readable_namespaces_for_caller(caller)
+            if not readable:
+                return error_response(
+                    {
+                        "error": "access_denied",
+                        "reason": f"Agent '{caller}' lacks read permission for any namespace",
+                        "caller_agent_id": caller,
+                    }
+                )
+            concrete = [ns for ns in readable if not any(ch in ns for ch in "*?[")]
+            if len(readable) == 1 and len(concrete) == 1:
+                namespace = concrete[0]
+            else:
+                home_ns = get_namespace_for_agent(agent_id)
+                if home_ns and check_access(caller, "read", home_ns).allowed:
+                    namespace = home_ns
+    elif namespace:
+        denied = require_rbac(caller, "read", namespace)
         if denied:
             return denied
 
@@ -246,18 +291,74 @@ async def _handle_get_context(arguments: dict) -> list[TextContent]:
             sensitivity=(arguments.get("sensitivity") or ""),
             mode=mode,
         )
-    except Exception as exc:
+    except Exception:
         logger.exception("archivist_get_context failed")
-        return error_response({"error": str(exc)})
+        return error_response({"error": "internal_error", "message": "Context retrieval failed"})
+
+    sources = list(ctx.sources)
+    memories = list(ctx.memories)
+    provenance = list(ctx.provenance)
+    answer = ctx.answer
+    graph_facts = list(ctx.graph_facts)
+
+    # SECFIND-013: always exclude quarantined memories from default context reads.
+    def _is_quarantined_memory_dict(m: dict) -> bool:
+        raw_prov = m.get("provenance")
+        prov = raw_prov if isinstance(raw_prov, dict) else {}
+        return bool(m.get("quarantined") or prov.get("quarantined")) or (
+            str(m.get("trust_tier") or prov.get("trust_tier") or "") == "T3_QUARANTINED"
+        )
+
+    quarantined_ids = {
+        str(m.get("id") or "")
+        for m in memories
+        if isinstance(m, dict) and _is_quarantined_memory_dict(m)
+    }
+    if quarantined_ids:
+        sources = [c for c in sources if c.memory_id not in quarantined_ids]
+        memories = [
+            m for m in memories if isinstance(m, dict) and not _is_quarantined_memory_dict(m)
+        ]
+        provenance = [pid for pid in provenance if pid not in quarantined_ids]
+        answer = ""
+
+    if not is_permissive_mode():
+        filtered_sources = [
+            c
+            for c in sources
+            if can_caller_read_hit(caller, namespace=c.namespace, agent_id=c.agent_id)
+        ]
+        filtered_memories = []
+        for m in memories:
+            if not isinstance(m, dict):
+                continue
+            raw_prov = m.get("provenance")
+            prov = raw_prov if isinstance(raw_prov, dict) else {}
+            m_ns = str(m.get("namespace") or prov.get("namespace") or "")
+            m_aid = str(m.get("agent_id") or prov.get("agent_id") or prov.get("agent") or "")
+            if can_caller_read_hit(caller, namespace=m_ns, agent_id=m_aid):
+                filtered_memories.append(m)
+        if len(filtered_sources) != len(sources) or len(filtered_memories) != len(memories):
+            sources = filtered_sources
+            memories = filtered_memories
+            allowed_ids = {c.memory_id for c in sources} | {
+                str(m.get("id") or "") for m in memories
+            }
+            provenance = [pid for pid in provenance if pid in allowed_ids]
+            answer = ""
+        # SECFIND-012: unscoped graph_facts come from a global graph query and lack
+        # per-fact namespace attribution — unconditionally clear for non-owners.
+        if not namespace and not is_unrestricted_owner(caller):
+            graph_facts = []
 
     payload: dict = {
         "agent_id": agent_id,
         "task_description": task,
         "mode": ctx.mode or mode,
-        "answer": ctx.answer,
+        "answer": answer,
         # INIT-003/SPEC-005 — canonical stable recall shape
         # INIT-004/SPEC-004 — empty memories[] is success (GR-CE-003)
-        "memories": list(ctx.memories),
+        "memories": memories,
         "sources": [
             {
                 "memory_id": c.memory_id,
@@ -268,12 +369,12 @@ async def _handle_get_context(arguments: dict) -> list[TextContent]:
                 "date": c.date,
                 "agent_id": c.agent_id,
             }
-            for c in ctx.sources
+            for c in sources
         ],
-        "graph_facts": ctx.graph_facts,
+        "graph_facts": graph_facts,
         "tips": ctx.tips,
         # Safe id list only — never secrets
-        "provenance": list(ctx.provenance),
+        "provenance": provenance,
         "context_status": {
             "mode": ctx.mode or mode,
             "total_tokens": ctx.total_tokens,
@@ -286,23 +387,40 @@ async def _handle_get_context(arguments: dict) -> list[TextContent]:
     }
 
     if arguments.get("format_for_prompt"):
-        payload["prompt_text"] = format_context_for_prompt(ctx)
+        from dataclasses import replace
+
+        # SECFIND-012: always format the post-filtered context, never the raw ctx.
+        filtered_ctx = replace(
+            ctx,
+            answer=answer,
+            sources=sources,
+            graph_facts=graph_facts,
+            provenance=provenance,
+            memories=memories,
+        )
+        payload["prompt_text"] = format_context_for_prompt(filtered_ctx)
 
     return success_response(payload, default=str)
 
 
 async def _handle_handoff(arguments: dict) -> list[TextContent]:
     """Create a HandoffPacket for agent-to-agent task transfer."""
-    from archivist.core.rbac import get_namespace_for_agent, is_permissive_mode
+    from archivist.core.rbac import (
+        can_read_agent_memory,
+        get_namespace_for_agent,
+        is_permissive_mode,
+    )
     from archivist.retrieval.context_api import HandoffPacket, create_handoff_packet
 
-    agent_id = (arguments.get("agent_id") or "").strip()
+    caller = resolve_caller(arguments)
+    if err := require_caller(caller):
+        return err
+
+    agent_id = (arguments.get("agent_id") or "").strip() or caller
     session_id = (arguments.get("session_id") or "").strip()
     receiving = (arguments.get("receiving_agent_id") or "").strip()
     namespace = (arguments.get("namespace") or "").strip()
 
-    if err := require_caller(agent_id):
-        return err
     if not session_id:
         return error_response({"error": "session_id is required"})
     if not receiving:
@@ -310,8 +428,16 @@ async def _handle_handoff(arguments: dict) -> list[TextContent]:
 
     effective_ns = namespace
     if not is_permissive_mode():
+        if agent_id != caller and not can_read_agent_memory(caller, agent_id):
+            return error_response(
+                {
+                    "error": "access_denied",
+                    "reason": f"Agent '{caller}' lacks read access for agent '{agent_id}'",
+                    "caller_agent_id": caller,
+                }
+            )
         effective_ns = namespace or get_namespace_for_agent(agent_id)
-        if denied := require_rbac(agent_id, "read", effective_ns):
+        if denied := require_rbac(caller, "read", effective_ns):
             return denied
 
     try:
@@ -322,49 +448,125 @@ async def _handle_handoff(arguments: dict) -> list[TextContent]:
             max_tokens=int(arguments.get("max_tokens") or 4000),
             namespace=effective_ns,
         )
-    except Exception as exc:
+    except Exception:
         logger.exception("archivist_handoff failed")
-        return error_response({"error": str(exc)})
+        return error_response({"error": "internal_error", "message": "Handoff creation failed"})
 
     return success_response(dataclasses.asdict(packet), default=str)
 
 
+def _screen_handoff_text(value: str, field_name: str) -> tuple[str, str | None]:
+    """Run MemoryFirewall over a handoff text field; return (sanitized, reject_reason)."""
+    from archivist.security.firewall import screen_and_sanitize
+    from archivist.security.trust_tiers import TrustTier
+
+    text = str(value or "")
+    if not text.strip():
+        return text, None
+    fw = screen_and_sanitize(text, trust_tier=TrustTier.T2_EXTERNAL)
+    if fw.quarantined or not fw.allowed:
+        reasons = ", ".join(fw.quarantine_reasons) or "policy_blocked"
+        return "", f"Handoff field '{field_name}' blocked by MemoryFirewall ({reasons})"
+    return fw.text, None
+
+
 async def _handle_receive_handoff(arguments: dict) -> list[TextContent]:
     """Inject a HandoffPacket into the receiving agent's ephemeral session memory."""
+    from archivist.core.rbac import get_namespace_for_agent, is_permissive_mode
     from archivist.retrieval.context_api import HandoffPacket, receive_handoff_packet
 
-    agent_id = (arguments.get("agent_id") or "").strip()
+    caller = resolve_caller(arguments)
+    if err := require_caller(caller):
+        return err
+
+    agent_id = (arguments.get("agent_id") or "").strip() or caller
     session_id = (arguments.get("session_id") or "").strip()
     raw_packet = arguments.get("handoff_packet") or {}
 
-    if err := require_caller(agent_id):
-        return err
     if not session_id:
         return error_response({"error": "session_id is required"})
-    if not raw_packet:
+    if not raw_packet or not isinstance(raw_packet, dict):
         return error_response({"error": "handoff_packet is required"})
+
+    if not is_permissive_mode():
+        target_ns = get_namespace_for_agent(agent_id)
+        if denied := require_rbac(caller, "write", target_ns):
+            return denied
+        pkt_to = str(raw_packet.get("to_agent") or "").strip()
+        if pkt_to and pkt_to != agent_id:
+            return error_response(
+                {
+                    "error": "access_denied",
+                    "reason": (
+                        f"Handoff packet target '{pkt_to}' does not match receiving agent '{agent_id}'"
+                    ),
+                    "caller_agent_id": caller,
+                }
+            )
+
+    summary, reject = _screen_handoff_text(raw_packet.get("session_summary", ""), "session_summary")
+    if reject:
+        return error_response({"error": "firewall_quarantined", "reason": reject})
+
+    sanitized_goals: list[str] = []
+    for idx, goal in enumerate(raw_packet.get("active_goals", []) or []):
+        clean, reject = _screen_handoff_text(str(goal), f"active_goals[{idx}]")
+        if reject:
+            return error_response({"error": "firewall_quarantined", "reason": reject})
+        sanitized_goals.append(clean)
+
+    sanitized_questions: list[str] = []
+    for idx, q in enumerate(raw_packet.get("open_questions", []) or []):
+        clean, reject = _screen_handoff_text(str(q), f"open_questions[{idx}]")
+        if reject:
+            return error_response({"error": "firewall_quarantined", "reason": reject})
+        sanitized_questions.append(clean)
+
+    sanitized_notes: list[dict] = []
+    for idx, note in enumerate(raw_packet.get("ephemeral_notes", []) or []):
+        if not isinstance(note, dict):
+            continue
+        clean_val, reject = _screen_handoff_text(
+            str(note.get("value", "")), f"ephemeral_notes[{idx}].value"
+        )
+        if reject:
+            return error_response({"error": "firewall_quarantined", "reason": reject})
+        clean_note = dict(note)
+        clean_note["value"] = clean_val
+        sanitized_notes.append(clean_note)
+
+    raw_snapshot = raw_packet.get("knowledge_snapshot", {})
+    sanitized_snapshot = dict(raw_snapshot) if isinstance(raw_snapshot, dict) else {}
+    if isinstance(sanitized_snapshot.get("facts"), list):
+        clean_facts: list[str] = []
+        for idx, fact in enumerate(sanitized_snapshot["facts"]):
+            clean_fact, reject = _screen_handoff_text(str(fact), f"knowledge_snapshot.facts[{idx}]")
+            if reject:
+                return error_response({"error": "firewall_quarantined", "reason": reject})
+            clean_facts.append(clean_fact)
+        sanitized_snapshot["facts"] = clean_facts
 
     try:
         packet = HandoffPacket(
             from_agent=raw_packet.get("from_agent", ""),
             to_agent=raw_packet.get("to_agent", agent_id),
-            session_summary=raw_packet.get("session_summary", ""),
-            active_goals=raw_packet.get("active_goals", []),
-            open_questions=raw_packet.get("open_questions", []),
+            session_summary=summary,
+            active_goals=sanitized_goals,
+            open_questions=sanitized_questions,
             key_memory_ids=raw_packet.get("key_memory_ids", []),
-            knowledge_snapshot=raw_packet.get("knowledge_snapshot", {}),
+            knowledge_snapshot=sanitized_snapshot,
             token_count=raw_packet.get("token_count", 0),
             created_at=raw_packet.get("created_at", ""),
-            ephemeral_notes=raw_packet.get("ephemeral_notes", []),
+            ephemeral_notes=sanitized_notes,
         )
         result = await receive_handoff_packet(
             packet=packet,
             receiving_agent_id=agent_id,
             session_id=session_id,
         )
-    except Exception as exc:
+    except Exception:
         logger.exception("archivist_receive_handoff failed")
-        return error_response({"error": str(exc)})
+        return error_response({"error": "internal_error", "message": "Handoff receive failed"})
 
     return success_response(result, default=str)
 

@@ -8,6 +8,11 @@ body and never logged (see :func:`redact_archivist_tokens`).
 from __future__ import annotations
 
 import logging
+import math
+import os
+import threading
+import time
+from collections import deque
 from typing import Any
 
 from starlette.requests import Request
@@ -17,6 +22,7 @@ from starlette.routing import Route
 from archivist.app.handlers.scope_resolver import get_request_context
 from archivist.security.auth_service import (
     AuthError,
+    classify_ingress,
     get_auth_service,
     redact_archivist_tokens,
 )
@@ -25,9 +31,67 @@ from archivist.security.trust_tiers import RequestContext
 logger = logging.getLogger("archivist.auth.routes")
 
 
+# ---------------------------------------------------------------------------
+# Sliding-window rate limiter for /auth/enroll & /auth/rotate (INIT-037/SPEC-004)
+# ---------------------------------------------------------------------------
+
+AUTH_ENROLL_RATE_LIMIT = int(os.environ.get("ARCHIVIST_AUTH_ENROLL_RATE_LIMIT", "20"))
+AUTH_ROTATE_RATE_LIMIT = int(os.environ.get("ARCHIVIST_AUTH_ROTATE_RATE_LIMIT", "10"))
+AUTH_RATE_WINDOW_SECONDS = float(os.environ.get("ARCHIVIST_AUTH_RATE_WINDOW_SECONDS", "60"))
+
+
+class _SlidingWindowRateLimiter:
+    """Bounded in-memory sliding-window rate limiter (per-IP / per-credential)."""
+
+    def __init__(self, *, max_keys: int = 10_000) -> None:
+        self._max_keys = max_keys
+        self._lock = threading.Lock()
+        self._buckets: dict[str, deque[float]] = {}
+
+    def check_and_record(self, key: str, *, limit: int, window_seconds: float) -> tuple[bool, int]:
+        if limit <= 0 or window_seconds <= 0:
+            return True, 0
+        now = time.monotonic()
+        cutoff = now - window_seconds
+        with self._lock:
+            if len(self._buckets) >= self._max_keys and key not in self._buckets:
+                # Evict stale buckets first to keep memory strictly bounded.
+                stale = [k for k, dq in self._buckets.items() if not dq or dq[-1] <= cutoff]
+                for k in stale:
+                    del self._buckets[k]
+                if len(self._buckets) >= self._max_keys:
+                    oldest_key = next(iter(self._buckets))
+                    del self._buckets[oldest_key]
+            dq = self._buckets.setdefault(key, deque())
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if len(dq) >= limit:
+                retry_after = max(1, math.ceil(dq[0] + window_seconds - now))
+                return False, retry_after
+            dq.append(now)
+            return True, 0
+
+    def reset(self) -> None:
+        with self._lock:
+            self._buckets.clear()
+
+
+_AUTH_RATE_LIMITER = _SlidingWindowRateLimiter()
+
+
+def reset_auth_rate_limiter() -> None:
+    """Clear in-memory auth endpoint rate-limit state (for tests)."""
+    _AUTH_RATE_LIMITER.reset()
+
+
+def _client_ip(request: Request) -> str:
+    if request.client and request.client.host:
+        return str(request.client.host)
+    return "unknown"
+
+
 def _extract_ingress(request: Request) -> str:
-    raw = request.headers.get("x-archivist-ingress", "").strip().lower()
-    return "external" if raw == "external" else "internal"
+    return classify_ingress(_client_ip(request), request.headers)
 
 
 def _extract_bearer(request: Request) -> str:
@@ -56,6 +120,22 @@ def _auth_error_response(exc: AuthError) -> JSONResponse:
 
 async def handle_auth_enroll(request: Request) -> JSONResponse:
     """POST /auth/enroll — atomically exchange a 1-time ``arch_en_`` token for an ``arch_ag_`` key."""
+    ip = _client_ip(request)
+    allowed, retry_after = _AUTH_RATE_LIMITER.check_and_record(
+        f"enroll:ip:{ip}",
+        limit=AUTH_ENROLL_RATE_LIMIT,
+        window_seconds=AUTH_RATE_WINDOW_SECONDS,
+    )
+    if not allowed:
+        return JSONResponse(
+            {
+                "error": "rate_limited",
+                "detail": "Too many enrollment attempts; retry later.",
+            },
+            status_code=429,
+            headers={"Retry-After": str(retry_after)},
+        )
+
     body: dict[str, Any] = {}
     try:
         raw_body = await request.body()
@@ -108,6 +188,22 @@ async def handle_auth_enroll(request: Request) -> JSONResponse:
 
 async def handle_auth_rotate(request: Request) -> JSONResponse:
     """POST /auth/rotate — self-rotate the caller's active bearer credential."""
+    ip = _client_ip(request)
+    ip_ok, retry_after = _AUTH_RATE_LIMITER.check_and_record(
+        f"rotate:ip:{ip}",
+        limit=AUTH_ROTATE_RATE_LIMIT,
+        window_seconds=AUTH_RATE_WINDOW_SECONDS,
+    )
+    if not ip_ok:
+        return JSONResponse(
+            {
+                "error": "rate_limited",
+                "detail": "Too many credential rotation attempts; retry later.",
+            },
+            status_code=429,
+            headers={"Retry-After": str(retry_after)},
+        )
+
     ctx = _ctx_from_request(request)
     if not ctx.credential_id:
         return JSONResponse(
@@ -116,6 +212,21 @@ async def handle_auth_rotate(request: Request) -> JSONResponse:
                 "detail": "Authenticate with an active arch_ag_ or arch_ad_ bearer credential",
             },
             status_code=401,
+        )
+
+    cred_ok, cred_retry = _AUTH_RATE_LIMITER.check_and_record(
+        f"rotate:cred:{ctx.credential_id}",
+        limit=AUTH_ROTATE_RATE_LIMIT,
+        window_seconds=AUTH_RATE_WINDOW_SECONDS,
+    )
+    if not cred_ok:
+        return JSONResponse(
+            {
+                "error": "rate_limited",
+                "detail": "Too many credential rotation attempts; retry later.",
+            },
+            status_code=429,
+            headers={"Retry-After": str(cred_retry)},
         )
 
     grace_seconds = 600

@@ -33,7 +33,8 @@ def authed_client(monkeypatch):
     import archivist.app.main as main
 
     monkeypatch.setattr(main, "_startup", _noop_startup)
-    monkeypatch.setattr(main, "ARCHIVIST_API_KEY", "test-secret-key", raising=False)
+    monkeypatch.setattr(main, "ARCHIVIST_API_KEY", "test-mcp-key", raising=False)
+    monkeypatch.setattr(main, "ARCHIVIST_ADMIN_API_KEY", "test-secret-key", raising=False)
     with TestClient(main.app) as c:
         yield c
 

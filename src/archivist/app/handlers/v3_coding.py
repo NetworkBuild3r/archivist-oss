@@ -256,6 +256,203 @@ def _json_text(payload: dict[str, Any]) -> list[TextContent]:
     return [TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))]
 
 
+def _resolve_coding_caller(arguments: dict[str, Any]) -> tuple[str, Any]:
+    """Return ``(caller_id, RequestContext)`` for coding-surface handlers (INIT-037/SPEC-002)."""
+    ctx = get_request_context()
+    if ctx.is_verified_zero_trust:
+        return (ctx.principal_id or "").strip(), ctx
+    arg_caller = str(arguments.get("caller_agent_id") or arguments.get("agent_id") or "").strip()
+    return arg_caller or (ctx.principal_id or "").strip(), ctx
+
+
+def _authorize_coding_write_scope(
+    scope: str,
+    arguments: dict[str, Any],
+    *,
+    allow_delete_perm: bool = False,
+) -> dict[str, Any] | None:
+    """Enforce write/delete RBAC on *scope* for coding-surface handlers (INIT-037/SPEC-002)."""
+    from archivist.core.rbac import check_access, is_permissive_mode
+
+    caller, ctx = _resolve_coding_caller(arguments)
+    if ctx.principal_revoked:
+        return {
+            "error": "access_denied",
+            "reason": f"Principal '{ctx.principal_id}' is revoked",
+        }
+    if is_permissive_mode():
+        return None
+    if not caller:
+        return {
+            "error": "access_denied",
+            "reason": "Authenticated caller identity is required.",
+        }
+    pol = check_access(caller, "write", scope, ctx=ctx)
+    if pol.allowed:
+        return None
+    if allow_delete_perm and check_access(caller, "delete", scope, ctx=ctx).allowed:
+        return None
+    return {
+        "error": "access_denied",
+        "reason": pol.reason or f"Access denied for write on scope '{scope}'",
+    }
+
+
+def _authorize_coding_read_scopes(
+    scopes: list[str],
+    arguments: dict[str, Any],
+    *,
+    explicit_scope: str | None,
+) -> tuple[dict[str, Any] | None, list[str], bool]:
+    """Enforce read RBAC for coding-surface handlers (INIT-037/SPEC-002).
+
+    Returns ``(error_payload, authorized_scopes, needs_glob_expansion)``:
+    - ``error_payload`` is non-None on denial (fail closed).
+    - ``authorized_scopes`` is the concrete scope list (or ``["*"]`` for unrestricted callers).
+    - ``needs_glob_expansion`` is True when authorized_scopes contains glob patterns that must
+      be expanded against existing store/repo scopes before querying.
+    """
+    from archivist.app.handlers._common import readable_namespaces_for_caller
+    from archivist.core.rbac import check_access, is_permissive_mode
+
+    caller, ctx = _resolve_coding_caller(arguments)
+    if ctx.principal_revoked:
+        return (
+            {
+                "error": "access_denied",
+                "reason": f"Principal '{ctx.principal_id}' is revoked",
+            },
+            [],
+            False,
+        )
+    if is_permissive_mode():
+        return None, list(scopes), False
+    if not caller:
+        return (
+            {
+                "error": "access_denied",
+                "reason": "Authenticated caller identity is required.",
+            },
+            [],
+            False,
+        )
+
+    is_wildcard = any(s.strip() in ("*", "all") for s in scopes)
+    if is_wildcard:
+        if check_access(caller, "read", "*", ctx=ctx).allowed:
+            return None, ["*"], False
+        readable = readable_namespaces_for_caller(caller)
+        if not readable:
+            return (
+                {
+                    "error": "access_denied",
+                    "reason": f"Caller '{caller}' has no readable scopes.",
+                },
+                [],
+                False,
+            )
+        has_glob = any(any(ch in ns for ch in "*?[") for ns in readable)
+        return None, readable, has_glob
+
+    # Explicit concrete scope request: fail closed on primary scope if unauthorized.
+    if explicit_scope and str(explicit_scope).strip() and scopes:
+        primary = scopes[0]
+        pol = check_access(caller, "read", primary, ctx=ctx)
+        if not pol.allowed:
+            return (
+                {
+                    "error": "access_denied",
+                    "reason": pol.reason or f"Access denied for read on scope '{primary}'",
+                },
+                [],
+                False,
+            )
+
+    allowed = [s for s in scopes if check_access(caller, "read", s, ctx=ctx).allowed]
+    if not allowed:
+        target = scopes[0] if scopes else "default"
+        return (
+            {
+                "error": "access_denied",
+                "reason": f"Caller '{caller}' lacks read permission for scope '{target}'",
+            },
+            [],
+            False,
+        )
+    return None, allowed, False
+
+
+def _authorize_coding_inspect_scope(
+    scope: str | None,
+    arguments: dict[str, Any],
+) -> tuple[dict[str, Any] | None, list[str] | None]:
+    """Authorize coding-surface ``memory_inspect`` reads honoring YAML-RBAC caller args (SECFIND-015)."""
+    from archivist.app.handlers._common import readable_namespaces_for_caller
+    from archivist.core.rbac import check_access, is_permissive_mode
+
+    caller, ctx = _resolve_coding_caller(arguments)
+    if ctx.principal_revoked:
+        return (
+            {
+                "error": "access_denied",
+                "reason": f"Principal '{ctx.principal_id}' is revoked",
+            },
+            None,
+        )
+    if is_permissive_mode():
+        return None, None
+    if not caller:
+        return (
+            {
+                "error": "access_denied",
+                "reason": "Authenticated caller identity is required.",
+            },
+            None,
+        )
+    if scope is not None and scope not in ("", "all", "*"):
+        pol = check_access(caller, "read", scope, ctx=ctx)
+        if not pol.allowed:
+            return (
+                {
+                    "error": "access_denied",
+                    "reason": pol.reason or f"Access denied for read on scope '{scope}'",
+                },
+                None,
+            )
+        return None, [scope]
+    if check_access(caller, "read", "*", ctx=ctx).allowed:
+        return None, None
+    readable = readable_namespaces_for_caller(caller)
+    if not readable:
+        return (
+            {
+                "error": "access_denied",
+                "reason": f"Caller '{caller}' has no readable scopes.",
+            },
+            None,
+        )
+    return None, readable
+
+
+def _enumeration_safe_denial() -> dict[str, str]:
+    """Uniform denial that avoids leaking foreign scope names on ID probes (SECFIND-017)."""
+    return {
+        "error": "access_denied",
+        "reason": "Access denied or memory not found",
+    }
+
+
+def _expand_glob_scopes_for_caller(
+    candidate_scopes: list[str],
+    arguments: dict[str, Any],
+) -> list[str]:
+    """Filter candidate concrete scopes to those *caller* can read."""
+    from archivist.core.rbac import check_access
+
+    caller, ctx = _resolve_coding_caller(arguments)
+    return [s for s in candidate_scopes if check_access(caller, "read", s, ctx=ctx).allowed]
+
+
 # ---------------------------------------------------------------------------
 # Handlers
 # ---------------------------------------------------------------------------
@@ -272,12 +469,41 @@ async def _handle_memory_context(arguments: dict[str, Any]) -> list[TextContent]
     explicit_scope = arguments.get("scope")
     as_of = arguments.get("as_of")
     scopes = await resolve_read_scopes_async(str(explicit_scope) if explicit_scope else None)
+    auth_err, scopes, needs_expansion = _authorize_coding_read_scopes(
+        scopes,
+        arguments,
+        explicit_scope=str(explicit_scope) if explicit_scope else None,
+    )
+    if auth_err is not None:
+        return _json_text(auth_err)
 
     pipeline = await get_unified_pipeline()
     if pipeline is not None:
         from archivist.retrieval.pipeline import RetrievalRequest
 
         tenant_id = _resolve_tenant_id()
+        if needs_expansion:
+            repo = await get_storage_repository()
+            candidate_scopes: list[str] = []
+            if repo is not None:
+                inv = await repo.list_scope_inventory(tenant_id=tenant_id, scope_id=None, limit=1)
+                candidate_scopes = list((inv.scopes or {}).keys())
+            scopes = _expand_glob_scopes_for_caller(candidate_scopes, arguments)
+            if not scopes:
+                return _json_text(
+                    {
+                        "query": query,
+                        "scopes": [],
+                        "context": "",
+                        "token_count": 0,
+                        "abstained": True,
+                        "abstain_reason": "no_matching_memories",
+                        "sources": [],
+                        "graph_facts": [],
+                        "graph_relationships": [],
+                        "timing_ms": {},
+                    }
+                )
         resp = await pipeline.retrieve(
             RetrievalRequest(
                 query=query,
@@ -303,6 +529,22 @@ async def _handle_memory_context(arguments: dict[str, Any]) -> list[TextContent]
         )
 
     store = await asyncio.to_thread(get_local_store)
+    if needs_expansion:
+        stats = await asyncio.to_thread(store.stats)
+        candidate_scopes = list((stats.get("scopes") or {}).keys())
+        scopes = _expand_glob_scopes_for_caller(candidate_scopes, arguments)
+        if not scopes:
+            return _json_text(
+                {
+                    "query": query,
+                    "scopes": [],
+                    "context": "",
+                    "token_count": 0,
+                    "abstained": True,
+                    "abstain_reason": "no_matching_memories",
+                    "sources": [],
+                }
+            )
     result = await asyncio.to_thread(
         store.build_context,
         query,
@@ -323,6 +565,9 @@ async def _handle_memory_save(arguments: dict[str, Any]) -> list[TextContent]:
     tags = [str(t) for t in tags_raw] if isinstance(tags_raw, list) else []
 
     scope = await resolve_write_scope_async(str(explicit_scope) if explicit_scope else None)
+    auth_err = _authorize_coding_write_scope(scope, arguments)
+    if auth_err is not None:
+        return _json_text(auth_err)
     ctx = get_request_context()
 
     repo = await get_storage_repository()
@@ -469,12 +714,28 @@ async def _handle_memory_search(arguments: dict[str, Any]) -> list[TextContent]:
     explicit_scope = arguments.get("scope")
     kind = arguments.get("kind")
     scopes = await resolve_read_scopes_async(str(explicit_scope) if explicit_scope else None)
+    auth_err, scopes, needs_expansion = _authorize_coding_read_scopes(
+        scopes,
+        arguments,
+        explicit_scope=str(explicit_scope) if explicit_scope else None,
+    )
+    if auth_err is not None:
+        return _json_text(auth_err)
 
     pipeline = await get_unified_pipeline()
     if pipeline is not None:
         from archivist.retrieval.pipeline import RetrievalRequest
 
         tenant_id = _resolve_tenant_id()
+        if needs_expansion:
+            repo = await get_storage_repository()
+            candidate_scopes: list[str] = []
+            if repo is not None:
+                inv = await repo.list_scope_inventory(tenant_id=tenant_id, scope_id=None, limit=1)
+                candidate_scopes = list((inv.scopes or {}).keys())
+            scopes = _expand_glob_scopes_for_caller(candidate_scopes, arguments)
+            if not scopes:
+                return _json_text({"query": query, "scopes": [], "count": 0, "results": []})
         resp = await pipeline.retrieve(
             RetrievalRequest(
                 query=query,
@@ -510,6 +771,12 @@ async def _handle_memory_search(arguments: dict[str, Any]) -> list[TextContent]:
         )
 
     store = await asyncio.to_thread(get_local_store)
+    if needs_expansion:
+        stats = await asyncio.to_thread(store.stats)
+        candidate_scopes = list((stats.get("scopes") or {}).keys())
+        scopes = _expand_glob_scopes_for_caller(candidate_scopes, arguments)
+        if not scopes:
+            return _json_text({"query": query, "scopes": [], "count": 0, "results": []})
     hits = await asyncio.to_thread(
         store.search_memories,
         query,
@@ -541,11 +808,29 @@ async def _handle_memory_search(arguments: dict[str, Any]) -> list[TextContent]:
 
 
 async def _handle_memory_forget(arguments: dict[str, Any]) -> list[TextContent]:
+    from archivist.core.rbac import is_permissive_mode
+
     memory_id = str(arguments.get("memory_id") or "").strip()
     if not memory_id:
         return _json_text({"error": "memory_id is required"})
     mode = str(arguments.get("mode") or "suppress").strip().lower()
     reason = arguments.get("reason")
+
+    caller, ctx = _resolve_coding_caller(arguments)
+    if ctx.principal_revoked:
+        return _json_text(
+            {
+                "error": "access_denied",
+                "reason": f"Principal '{ctx.principal_id}' is revoked",
+            }
+        )
+    if not is_permissive_mode() and not caller:
+        return _json_text(
+            {
+                "error": "access_denied",
+                "reason": "Authenticated caller identity is required.",
+            }
+        )
 
     repo = await get_storage_repository()
     if repo is not None:
@@ -559,6 +844,11 @@ async def _handle_memory_forget(arguments: dict[str, Any]) -> list[TextContent]:
                     "found": False,
                 }
             )
+        auth_err = _authorize_coding_write_scope(
+            existing.scope_id, arguments, allow_delete_perm=True
+        )
+        if auth_err is not None:
+            return _json_text(_enumeration_safe_denial())
         found = await repo.delete_or_suppress_chunk(
             memory_id,
             tenant_id=tenant_id,
@@ -575,6 +865,20 @@ async def _handle_memory_forget(arguments: dict[str, Any]) -> list[TextContent]:
         )
 
     store = await asyncio.to_thread(get_local_store)
+    if not is_permissive_mode():
+        existing_mem = await asyncio.to_thread(store.get_memory, memory_id)
+        if existing_mem is None:
+            return _json_text(
+                {
+                    "memory_id": memory_id,
+                    "mode": mode,
+                    "found": False,
+                }
+            )
+        owner_scope = str(existing_mem.get("scope") or "").strip()
+        auth_err = _authorize_coding_write_scope(owner_scope, arguments, allow_delete_perm=True)
+        if auth_err is not None:
+            return _json_text(_enumeration_safe_denial())
     result = await asyncio.to_thread(
         store.forget_memory,
         memory_id,
@@ -593,17 +897,15 @@ async def _handle_memory_inspect(arguments: dict[str, Any]) -> list[TextContent]
     limit = max(1, min(int(arguments.get("limit") or 20), MAX_INSPECT_LIMIT))
     include_quarantined = bool(arguments.get("include_quarantined", False))
 
-    from archivist.app.handlers.v3_resources import _authorize_resource_read
-
     repo = await get_storage_repository()
     if repo is not None:
         tenant_id = _resolve_tenant_id()
         if memory_id:
             chunk = await repo.get_chunk(str(memory_id).strip(), tenant_id=tenant_id)
             if chunk is not None:
-                err, _ = _authorize_resource_read(chunk.scope_id)
+                err, _ = _authorize_coding_inspect_scope(chunk.scope_id, arguments)
                 if err is not None:
-                    return _json_text(err)
+                    return _json_text(_enumeration_safe_denial())
             return _json_text(
                 {
                     "memory": (
@@ -626,7 +928,7 @@ async def _handle_memory_inspect(arguments: dict[str, Any]) -> list[TextContent]
         scope_filter = str(explicit_scope).strip() if explicit_scope else None
         if scope_filter is None:
             scope_filter = await resolve_write_scope_async(None)
-        err, _ = _authorize_resource_read(scope_filter)
+        err, _ = _authorize_coding_inspect_scope(scope_filter, arguments)
         if err is not None:
             return _json_text(err)
         inv = await repo.list_scope_inventory(
@@ -699,15 +1001,15 @@ async def _handle_memory_inspect(arguments: dict[str, Any]) -> list[TextContent]
         )
         mem = result.get("memory")
         if isinstance(mem, dict) and mem.get("scope"):
-            err, _ = _authorize_resource_read(str(mem["scope"]))
+            err, _ = _authorize_coding_inspect_scope(str(mem["scope"]), arguments)
             if err is not None:
-                return _json_text(err)
+                return _json_text(_enumeration_safe_denial())
         return _json_text(result)
 
     scope_filter_local: str | None = str(explicit_scope).strip() if explicit_scope else None
     if scope_filter_local is None:
         scope_filter_local = await resolve_write_scope_async(None)
-    err, allowed_scopes = _authorize_resource_read(scope_filter_local)
+    err, allowed_scopes = _authorize_coding_inspect_scope(scope_filter_local, arguments)
     if err is not None:
         return _json_text(err)
     result = await asyncio.to_thread(

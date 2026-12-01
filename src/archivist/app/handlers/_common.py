@@ -5,7 +5,12 @@ import logging
 
 from mcp.types import TextContent
 
-from archivist.core.rbac import check_access, is_permissive_mode
+from archivist.core.rbac import (
+    can_read_agent_memory,
+    check_access,
+    is_permissive_mode,
+    list_accessible_namespaces,
+)
 
 logger = logging.getLogger("archivist.mcp")
 
@@ -153,6 +158,174 @@ _MISSING_CALLER_NEXT_STEPS = [
     "Re-issue the call with agent_id='<your_agent_id>' set to your unique agent identifier.",
     "Call archivist_get_reference_docs() to see required parameters for every tool.",
 ]
+
+
+def is_unrestricted_owner(caller: str) -> bool:
+    """Return True when *caller* is a verified zero-trust owner with no namespace ceiling."""
+    ctx = _active_zero_trust_ctx()
+    return (
+        ctx is not None
+        and not ctx.principal_revoked
+        and ctx.principal_id == caller
+        and ctx.role == "owner"
+        and not ctx.namespace_ceiling
+    )
+
+
+def is_caller_admin_or_owner(caller: str) -> bool:
+    """Return True when *caller* holds owner/wildcard-admin privileges (INIT-037)."""
+    if is_permissive_mode():
+        return True
+    ctx = _active_zero_trust_ctx()
+    if ctx is not None and not ctx.principal_revoked and ctx.principal_id == caller:
+        if ctx.role == "owner":
+            return True
+    return check_access(caller, "write", "*").allowed
+
+
+def readable_namespaces_for_caller(caller: str) -> list[str]:
+    """Return all namespace names/patterns *caller* is allowed to read (INIT-037)."""
+    readable = [
+        str(entry["namespace"])
+        for entry in list_accessible_namespaces(caller)
+        if entry.get("can_read") and entry.get("namespace")
+    ]
+    ctx = _active_zero_trust_ctx()
+    if (
+        ctx is not None
+        and not ctx.principal_revoked
+        and ctx.principal_id == caller
+        and ctx.role == "owner"
+        and ctx.namespace_ceiling
+    ):
+        for pat in ctx.namespace_ceiling:
+            if pat and pat not in readable:
+                readable.append(pat)
+    return readable
+
+
+def can_caller_read_hit(caller: str, *, namespace: str = "", agent_id: str = "") -> bool:
+    """Return True iff *caller* is authorized to read a hit from (*namespace*, *agent_id*)."""
+    if is_permissive_mode():
+        return True
+    ns = (namespace or "").strip()
+    if ns:
+        return check_access(caller, "read", ns).allowed
+    return can_read_agent_memory(caller, (agent_id or "").strip())
+
+
+def is_quarantined_hit(item: dict) -> bool:
+    """Return True if a retrieval hit is marked quarantined / T3_QUARANTINED (SECFIND-013)."""
+    if not isinstance(item, dict):
+        return False
+    raw_prov = item.get("provenance")
+    prov = raw_prov if isinstance(raw_prov, dict) else {}
+    return bool(item.get("quarantined") or prov.get("quarantined")) or (
+        str(item.get("trust_tier") or prov.get("trust_tier") or "") == "T3_QUARANTINED"
+    )
+
+
+def filter_retrieval_result_for_caller(
+    caller: str,
+    result: dict,
+    *,
+    namespace: str = "",
+) -> dict:
+    """Post-filter a retrieval result dict against quarantine and *caller* RBAC without mutating caches."""
+    if not isinstance(result, dict):
+        return result
+
+    from archivist.retrieval.retrieval_filters import build_stable_memories
+
+    permissive = is_permissive_mode()
+    out = dict(result)
+    dropped = False
+
+    def _hit_allowed(ns: str, aid: str, item: dict) -> bool:
+        if is_quarantined_hit(item):
+            return False
+        if permissive:
+            return True
+        return can_caller_read_hit(caller, namespace=ns, agent_id=aid)
+
+    if "sources" in out and isinstance(out["sources"], list):
+        orig_sources = out["sources"]
+        kept_sources = []
+        for src in orig_sources:
+            if not isinstance(src, dict):
+                continue
+            ns = str(src.get("namespace") or "")
+            aid = str(src.get("agent_id") or src.get("agent") or "")
+            if _hit_allowed(ns, aid, src):
+                kept_sources.append(src)
+        if len(kept_sources) != len(orig_sources):
+            dropped = True
+            out["sources"] = kept_sources
+            out["chunks_relevant"] = len(kept_sources)
+            out["memories"] = build_stable_memories(kept_sources)
+    elif "memories" in out and isinstance(out["memories"], list):
+        orig_mems = out["memories"]
+        kept_mems = []
+        for mem in orig_mems:
+            if not isinstance(mem, dict):
+                continue
+            raw_prov = mem.get("provenance")
+            prov = raw_prov if isinstance(raw_prov, dict) else {}
+            ns = str(mem.get("namespace") or prov.get("namespace") or "")
+            aid = str(mem.get("agent_id") or prov.get("agent_id") or prov.get("agent") or "")
+            if _hit_allowed(ns, aid, mem):
+                kept_mems.append(mem)
+        if len(kept_mems) != len(orig_mems):
+            dropped = True
+            out["memories"] = kept_mems
+            out["chunks_relevant"] = len(kept_mems)
+
+    # SECFIND-012: filter or strip unscoped retrieval_trace.graph_context for non-owners.
+    if not permissive and isinstance(out.get("retrieval_trace"), dict):
+        rt = dict(out["retrieval_trace"])
+        gc = rt.get("graph_context")
+        if isinstance(gc, list) and gc:
+            if not (namespace or "").strip() and not is_unrestricted_owner(caller):
+                filtered_gc = [
+                    item
+                    for item in gc
+                    if isinstance(item, dict)
+                    and not is_quarantined_hit(item)
+                    and (item.get("namespace") or item.get("agent_id"))
+                    and can_caller_read_hit(
+                        caller,
+                        namespace=str(item.get("namespace") or ""),
+                        agent_id=str(item.get("agent_id") or ""),
+                    )
+                ]
+                rt["graph_context"] = filtered_gc
+                out["retrieval_trace"] = rt
+            else:
+                filtered_gc = [
+                    item
+                    for item in gc
+                    if not isinstance(item, dict)
+                    or (
+                        not is_quarantined_hit(item)
+                        and (
+                            not (item.get("namespace") or item.get("agent_id"))
+                            or can_caller_read_hit(
+                                caller,
+                                namespace=str(item.get("namespace") or ""),
+                                agent_id=str(item.get("agent_id") or ""),
+                            )
+                        )
+                    )
+                ]
+                if len(filtered_gc) != len(gc):
+                    rt["graph_context"] = filtered_gc
+                    out["retrieval_trace"] = rt
+
+    if dropped:
+        # Never leak an LLM synthesis derived from unauthorized or quarantined sources.
+        out["answer"] = ""
+
+    return out
 
 
 def error_response(data: dict, **json_kw) -> list[TextContent]:

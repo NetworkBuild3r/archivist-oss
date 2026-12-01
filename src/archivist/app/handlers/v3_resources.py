@@ -301,6 +301,16 @@ def read_resource_uri(uri: str | AnyUrl) -> str:
         # Always verify authorization against the record's actual scope (blocks wildcard bypass).
         err_rec, _allowed_rec = _authorize_resource_read(record["scope"])
         if err_rec is not None:
+            if not scope_clean or scope_clean == "*":
+                # SECFIND-017: do not leak foreign scope names on wildcard ID probes.
+                return json.dumps(
+                    {
+                        "error": "access_denied",
+                        "reason": "Access denied or memory not found",
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
             return json.dumps(err_rec, indent=2, ensure_ascii=False)
         return json.dumps(record, indent=2, ensure_ascii=False)
 

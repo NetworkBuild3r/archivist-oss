@@ -1506,3 +1506,107 @@ def get_auth_service() -> AuthService:
             ),
         )
     return _auth_service
+
+
+# ---------------------------------------------------------------------------
+# Fail-closed HTTP ingress classification (INIT-037/SPEC-004, SECFIND-006)
+# ---------------------------------------------------------------------------
+
+_LOCAL_LOOPBACK_HOSTS: frozenset[str] = frozenset({"localhost", "testclient", "127.0.0.1", "::1"})
+
+
+def _parse_trusted_proxy_networks(raw: str) -> list[Any]:
+    import ipaddress
+
+    nets: list[Any] = []
+    for entry in (raw or "").split(","):
+        item = entry.strip()
+        if not item:
+            continue
+        try:
+            if "/" in item:
+                nets.append(ipaddress.ip_network(item, strict=False))
+            else:
+                ip = ipaddress.ip_address(item)
+                prefix = 32 if ip.version == 4 else 128
+                nets.append(ipaddress.ip_network(f"{ip}/{prefix}", strict=False))
+        except ValueError:
+            logger.warning("Ignoring invalid entry in ARCHIVIST_TRUSTED_PROXY_IPS: %r", item)
+    return nets
+
+
+def _is_loopback_peer(client_host: str) -> bool:
+    import ipaddress
+
+    host = (client_host or "").strip().lower()
+    if host in _LOCAL_LOOPBACK_HOSTS:
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_trusted_proxy_peer(client_host: str, raw_trusted: str) -> bool:
+    import ipaddress
+
+    if not (raw_trusted or "").strip():
+        return False
+    try:
+        peer_ip = ipaddress.ip_address((client_host or "").strip())
+    except ValueError:
+        return False
+    return any(peer_ip in net for net in _parse_trusted_proxy_networks(raw_trusted))
+
+
+def classify_ingress(
+    client_host: str,
+    headers: Any,
+    *,
+    trusted_proxy_ips: str | None = None,
+    default_ingress: str | None = None,
+) -> str:
+    """Classify an HTTP request as ``"internal"`` or ``"external"`` (fail closed).
+
+    - Explicit ``X-Archivist-Ingress: external`` ALWAYS forces ``"external"``.
+    - A peer listed in ``ARCHIVIST_TRUSTED_PROXY_IPS`` is trusted to assert
+      ``X-Archivist-Ingress: internal``; omitting the header fails closed to ``"external"``.
+    - Loopback peers (``127.0.0.1``, ``::1``, ``localhost``, ``testclient``) default
+      to ``"internal"`` unless ``ARCHIVIST_DEFAULT_INGRESS=external``.
+    - All other non-loopback, non-trusted-proxy peers fail closed to ``"external"``
+      (ignoring any spoofed ``X-Archivist-Ingress: internal`` header) unless the
+      operator explicitly opts into ``ARCHIVIST_DEFAULT_INGRESS=internal``.
+    """
+    import os
+
+    raw_hdr = ""
+    if headers is not None:
+        raw_hdr = str(headers.get("x-archivist-ingress", "") or "").strip().lower()
+    if raw_hdr == "external":
+        return "external"
+
+    eff_default = (
+        (
+            os.environ.get("ARCHIVIST_DEFAULT_INGRESS", "")
+            if default_ingress is None
+            else default_ingress
+        )
+        .strip()
+        .lower()
+    )
+    eff_trusted = (
+        os.environ.get("ARCHIVIST_TRUSTED_PROXY_IPS", "")
+        if trusted_proxy_ips is None
+        else trusted_proxy_ips
+    )
+
+    if _is_trusted_proxy_peer(client_host, eff_trusted):
+        return "internal" if raw_hdr == "internal" else "external"
+
+    if _is_loopback_peer(client_host):
+        return "external" if eff_default == "external" else "internal"
+
+    if eff_default == "internal":
+        return "internal"
+
+    return "external"
