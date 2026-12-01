@@ -549,13 +549,15 @@ _CODE_FENCE_SPLIT_RE = re.compile(r"(```[\s\S]*?```)")
 _REL_DATE_CUE_RE = re.compile(
     r"(?:"
     r"\b(?P<dby>the\s+day\s+before\s+yesterday)\b"
+    r"|\b(?P<dat>the\s+day\s+after\s+tomorrow)\b"
     r"|\b(?P<yest>yesterday)\b"
     r"|\b(?P<lnight>last\s+night)\b"
     r"|\b(?P<today>today|this\s+morning|this\s+afternoon|this\s+evening|tonight)\b"
     r"|\b(?P<tom>tomorrow)\b"
-    r"|\b(?P<ago_n>\d{1,2}|a|an|one|two|three|four|five|six|seven|eight|nine|ten)\s+"
-    r"(?P<ago_u>day|days|week|weeks)\s+ago\b"
-    r"|\blast\s+(?P<lwd>monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b"
+    r"|\b(?:a\s+)?(?P<ago_n>\d{1,2}|a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|couple|few)"
+    r"(?:\s+of)?\s+(?P<ago_u>day|days|week|weeks)\s+ago\b"
+    r"|\b(?:last|this\s+past)\s+(?P<lwd>monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b"
+    r"|\bnext\s+(?P<nwd>monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b"
     r")(?!\s*\[\d{4}-\d{2}-\d{2}\])",
     re.IGNORECASE,
 )
@@ -564,10 +566,13 @@ _REL_DATE_CUE_RE = re.compile(
 def annotate_relative_dates(text: str, content_date: str) -> str:
     """Non-destructively annotate unambiguous relative-day cues with ``[YYYY-MM-DD]``.
 
-    INIT-033/SPEC-002: resolves phrases such as ``today``, ``this morning``,
-    ``yesterday``, ``last night``, ``tomorrow``, ``two days ago``,
-    ``3 weeks ago``, and ``last Friday`` against *content_date*. Skips fenced
-    code blocks and is idempotent on already annotated text.
+    INIT-033/SPEC-002 + INIT-035/SPEC-001: resolves exact day/weekday phrases
+    such as ``today``, ``this morning``, ``yesterday``, ``last night``,
+    ``tomorrow``, ``the day after tomorrow``, ``two days ago``, ``a couple of
+    weeks ago``, ``last Friday``, ``this past Wednesday``, and ``next Monday``
+    against *content_date*. Intentionally skips fuzzy calendar ranges
+    (``last month`` / ``last week``) so exact day anchors are never fabricated.
+    Skips fenced code blocks and is idempotent on already annotated text.
     """
     if not text:
         return text
@@ -580,6 +585,8 @@ def annotate_relative_dates(text: str, content_date: str) -> str:
         raw = m.group(0)
         if m.group("dby"):
             resolved = anchor - timedelta(days=2)
+        elif m.group("dat"):
+            resolved = anchor + timedelta(days=2)
         elif m.group("yest") or m.group("lnight"):
             resolved = anchor - timedelta(days=1)
         elif m.group("today"):
@@ -591,7 +598,8 @@ def annotate_relative_dates(text: str, content_date: str) -> str:
             n = int(tok) if tok.isdigit() else _WORD_NUM_MAP.get(tok, 0)
             if n <= 0:
                 return raw
-            days = n * 7 if m.group("ago_u").lower().startswith("week") else n
+            unit = m.group("ago_u").lower()
+            days = n * 7 if unit.startswith("week") else n
             resolved = anchor - timedelta(days=days)
         elif m.group("lwd"):
             wd = _WEEKDAY_MAP[m.group("lwd").lower()]
@@ -599,6 +607,12 @@ def annotate_relative_dates(text: str, content_date: str) -> str:
             if delta == 0:
                 delta = 7
             resolved = anchor - timedelta(days=delta)
+        elif m.group("nwd"):
+            wd = _WEEKDAY_MAP[m.group("nwd").lower()]
+            delta = (wd - anchor.weekday()) % 7
+            if delta == 0:
+                delta = 7
+            resolved = anchor + timedelta(days=delta)
         else:
             return raw
         return f"{raw} [{resolved.isoformat()}]"

@@ -338,6 +338,23 @@ class ArchivistSettings(BaseSettings):
     auto_compress_enabled: bool = False
     # Fraction of budget_used_pct above which auto-compress fires (0.85 = 85%).
     auto_compress_threshold: float = 0.85
+    # ── Cognitive retrieval assist (INIT-035/SPEC-003 & SPEC-005) ────────────
+    # Opt-in accuracy profile (default False to preserve sub-100ms standalone /
+    # ~385ms concurrent deterministic retrieval). When enabled
+    # (COGNITIVE_ASSIST_ENABLED=true), a zero-I/O complexity gate routes
+    # complex multi-session / temporal / preference / update queries through
+    # listwise distractor pruning and lazy-cached verbatim-verified structured
+    # fact extraction using the configured LLM endpoint, while keeping
+    # simple/code queries on the deterministic fast-path. Auto-disables cleanly
+    # when no LLM is reachable.
+    cognitive_assist_enabled: bool = False
+    cognitive_assist_timeout_s: float = Field(default=15.0, ge=1.0, le=120.0)
+    cognitive_assist_max_candidates: int = Field(default=10, ge=2, le=20)
+    cognitive_assist_extract_facts: bool = True
+    cognitive_assist_max_fact_sessions: int = Field(default=5, ge=1, le=10)
+    cognitive_assist_llm_url: str = ""
+    cognitive_assist_llm_model: str = ""
+    cognitive_assist_llm_api_key: str = ""
     # Max in-memory entries across ALL sessions in SessionStore.
     session_store_max_entries: int = Field(default=512, ge=1)
     # Seconds before a SessionStore entry is considered stale and evicted on read.
@@ -993,6 +1010,14 @@ CONTEXT_MIN_FULL_RESULTS = _settings.context_min_full_results
 
 AUTO_COMPRESS_ENABLED = _settings.auto_compress_enabled
 AUTO_COMPRESS_THRESHOLD = _settings.auto_compress_threshold
+COGNITIVE_ASSIST_ENABLED = _settings.cognitive_assist_enabled
+COGNITIVE_ASSIST_TIMEOUT_S = _settings.cognitive_assist_timeout_s
+COGNITIVE_ASSIST_MAX_CANDIDATES = _settings.cognitive_assist_max_candidates
+COGNITIVE_ASSIST_EXTRACT_FACTS = _settings.cognitive_assist_extract_facts
+COGNITIVE_ASSIST_MAX_FACT_SESSIONS = _settings.cognitive_assist_max_fact_sessions
+COGNITIVE_ASSIST_LLM_URL = _settings.cognitive_assist_llm_url
+COGNITIVE_ASSIST_LLM_MODEL = _settings.cognitive_assist_llm_model
+COGNITIVE_ASSIST_LLM_API_KEY = _settings.cognitive_assist_llm_api_key
 SESSION_STORE_MAX_ENTRIES = _settings.session_store_max_entries
 SESSION_STORE_TTL_SECONDS = _settings.session_store_ttl_seconds
 

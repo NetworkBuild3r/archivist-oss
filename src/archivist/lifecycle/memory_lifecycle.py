@@ -36,6 +36,7 @@ from archivist.storage.graph import (
     set_fts_excluded_batch,
 )
 from archivist.storage.qdrant import qdrant_client
+from archivist.storage.structured_facts import delete_structured_facts
 
 logger = logging.getLogger("archivist.memory_lifecycle")
 
@@ -272,6 +273,11 @@ async def _delete_best_effort_rows(memory_id: str) -> int:
         await delete_memory_points(memory_id)
     except Exception as e:
         logger.debug("cascade.memory_points cleanup skipped for %s: %s", memory_id, e)
+
+    try:
+        await delete_structured_facts(memory_id)
+    except Exception as e:
+        logger.debug("cascade.memory_structured_facts cleanup skipped for %s: %s", memory_id, e)
 
     return hotness_count
 
@@ -720,6 +726,14 @@ async def soft_delete_memory(memory_id: str, namespace: str) -> dict:
         await set_fts_excluded_batch(primary_and_children, 1)
     except Exception as e:
         logger.warning("soft_delete.fts_excluded failed for %s: %s", memory_id, e)
+
+    # 2b. Purge any lazy-cached structured facts immediately so tombstoned
+    # memories never leak cached preferences or events into graph_facts
+    # (INIT-035/SPEC-004).
+    try:
+        await delete_structured_facts(memory_id)
+    except Exception as e:
+        logger.debug("soft_delete.structured_facts cleanup skipped for %s: %s", memory_id, e)
 
     # 3. Enqueue the background hard-cascade.
     op_id = await curator_queue.enqueue(
