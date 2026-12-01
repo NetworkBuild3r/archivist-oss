@@ -43,32 +43,42 @@ async def log_memory_event(
     text_hash: str,
     version: int = 0,
     metadata: dict | None = None,
+    *,
+    conn=None,
 ):
-    """Append an immutable entry to the audit log."""
+    """Append an immutable entry to the audit log.
+
+    When *conn* is provided (e.g. an open ``MemoryTransaction`` connection),
+    the insert runs inside the caller's existing transaction instead of
+    acquiring a separate SQLite write lock (INIT-034/SPEC-003).
+    """
     from archivist.storage.sqlite_pool import pool
 
-    await _ensure_audit_schema_async()
+    if conn is None:
+        await _ensure_audit_schema_async()
     entry_id = str(uuid.uuid4())
     now = datetime.now(UTC).isoformat()
     meta_json = json.dumps(metadata or {})
+    params = (
+        entry_id,
+        now,
+        agent_id,
+        action,
+        memory_id,
+        namespace,
+        text_hash,
+        version,
+        meta_json,
+    )
+    sql = """INSERT INTO audit_log (id, timestamp, agent_id, action, memory_id, namespace, text_hash, version, metadata)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"""
 
     try:
-        async with pool.write() as conn:
-            await conn.execute(
-                """INSERT INTO audit_log (id, timestamp, agent_id, action, memory_id, namespace, text_hash, version, metadata)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    entry_id,
-                    now,
-                    agent_id,
-                    action,
-                    memory_id,
-                    namespace,
-                    text_hash,
-                    version,
-                    meta_json,
-                ),
-            )
+        if conn is not None:
+            await conn.execute(sql, params)
+        else:
+            async with pool.write() as _conn:
+                await _conn.execute(sql, params)
     except Exception as e:
         logger.error("Failed to write audit log: %s", e)
 

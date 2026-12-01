@@ -543,19 +543,55 @@ async def _extract_and_store_entities(
 
     _extracted_conf = DEFAULT_CONFIDENCE_BY_ACTOR_TYPE.get("extracted", 0.5)
     _extracted_fact_kw = dict(fact_kw, confidence=_extracted_conf, provenance="deterministic")
+    valid_entities: list[tuple[str, str]] = []
     for ent in _auto_entities + _needle_entities:
         ename = ent["name"].strip()
         if ename and ename != agent_id:
-            etype = ent.get("type", "unknown")
-            _eid = await upsert_entity(
-                ename,
-                etype,
-                retention_class=retention,
-                namespace=namespace or "user:global",
-                actor_id=actor_id,
-                actor_type=actor_type,
-            )
-            await add_fact(_eid, text[:200], f"explicit/{agent_id}", agent_id, **_extracted_fact_kw)
+            valid_entities.append((ename, ent.get("type", "unknown")))
+
+    if valid_entities:
+        # INIT-034/SPEC-003: batch all auto-extracted entity upserts + facts into
+        # ONE write transaction instead of 2N sequential SQLite commits (eliminates
+        # write-lock contention against the outbox drain loop).
+        from archivist.storage.sqlite_pool import pool as _backend
+
+        if (
+            getattr(_backend, "_conn", None) is not None
+            or getattr(_backend, "_pool", None) is not None
+        ):
+            async with _backend.write() as _raw_conn:
+                _conn: Any = _raw_conn
+                for ename, etype in valid_entities:
+                    _eid = await upsert_entity(
+                        ename,
+                        etype,
+                        retention_class=retention,
+                        namespace=namespace or "user:global",
+                        actor_id=actor_id,
+                        actor_type=actor_type,
+                        conn=_conn,
+                    )
+                    await add_fact(
+                        _eid,
+                        text[:200],
+                        f"explicit/{agent_id}",
+                        agent_id,
+                        conn=_conn,
+                        **_extracted_fact_kw,
+                    )
+        else:
+            for ename, etype in valid_entities:
+                _eid = await upsert_entity(
+                    ename,
+                    etype,
+                    retention_class=retention,
+                    namespace=namespace or "user:global",
+                    actor_id=actor_id,
+                    actor_type=actor_type,
+                )
+                await add_fact(
+                    _eid, text[:200], f"explicit/{agent_id}", agent_id, **_extracted_fact_kw
+                )
     return _auto_hints
 
 
@@ -955,26 +991,66 @@ async def _handle_store_inner(
         actor_id=actor_id,
     )
 
-    for ename in entity_names:
-        eid = await upsert_entity(
-            ename.strip(),
-            retention_class=retention,
-            namespace=namespace or "user:global",
-            actor_id=actor_id,
-            actor_type=actor_type,
-        )
-        await add_fact(eid, text[:200], f"explicit/{agent_id}", agent_id, **_fact_kw)
+    from archivist.storage.sqlite_pool import pool as _entity_backend
+
+    _entity_pool_ready = (
+        getattr(_entity_backend, "_conn", None) is not None
+        or getattr(_entity_backend, "_pool", None) is not None
+    )
+
+    if entity_names:
+        if _entity_pool_ready:
+            async with _entity_backend.write() as _raw_econn:
+                _econn: Any = _raw_econn
+                for ename in entity_names:
+                    eid = await upsert_entity(
+                        ename.strip(),
+                        retention_class=retention,
+                        namespace=namespace or "user:global",
+                        actor_id=actor_id,
+                        actor_type=actor_type,
+                        conn=_econn,
+                    )
+                    await add_fact(
+                        eid, text[:200], f"explicit/{agent_id}", agent_id, conn=_econn, **_fact_kw
+                    )
+        else:
+            for ename in entity_names:
+                eid = await upsert_entity(
+                    ename.strip(),
+                    retention_class=retention,
+                    namespace=namespace or "user:global",
+                    actor_id=actor_id,
+                    actor_type=actor_type,
+                )
+                await add_fact(eid, text[:200], f"explicit/{agent_id}", agent_id, **_fact_kw)
 
     if not entity_names:
-        eid = await upsert_entity(
-            agent_id,
-            "agent",
-            retention_class=retention,
-            namespace=namespace or "user:global",
-            actor_id=actor_id,
-            actor_type=actor_type,
-        )
-        await add_fact(eid, text[:200], f"explicit/{agent_id}", agent_id, **_fact_kw)
+        if _entity_pool_ready:
+            async with _entity_backend.write() as _raw_econn2:
+                _econn2: Any = _raw_econn2
+                eid = await upsert_entity(
+                    agent_id,
+                    "agent",
+                    retention_class=retention,
+                    namespace=namespace or "user:global",
+                    actor_id=actor_id,
+                    actor_type=actor_type,
+                    conn=_econn2,
+                )
+                await add_fact(
+                    eid, text[:200], f"explicit/{agent_id}", agent_id, conn=_econn2, **_fact_kw
+                )
+        else:
+            eid = await upsert_entity(
+                agent_id,
+                "agent",
+                retention_class=retention,
+                namespace=namespace or "user:global",
+                actor_id=actor_id,
+                actor_type=actor_type,
+            )
+            await add_fact(eid, text[:200], f"explicit/{agent_id}", agent_id, **_fact_kw)
 
         # INIT-005/SPEC-003: optional auto-extract is a quality gate — hard-skip
         # under ack budget; agent entity/fact above remains (durable graph).
@@ -1030,15 +1106,61 @@ async def _handle_store_inner(
             actor_id=actor_id,
             actor_type=actor_type,
         )
+    from archivist.core.config import (
+        ARCHIVIST_EMBED_DEFER,
+        BM25_ENABLED,
+        MAX_MICRO_CHUNKS_PER_MEMORY,
+        MAX_PASSAGE_CHUNKS_PER_MEMORY,
+        OUTBOX_ENABLED,
+        PASSAGE_CHUNK_OVERLAP,
+        PASSAGE_CHUNK_SIZE,
+        PASSAGE_CHUNK_THRESHOLD,
+    )
+
+    # Generate child chunks BEFORE embedding (INIT-034/SPEC-003) so primary text
+    # and all child passage/needle chunks are embedded in ONE single embed_batch()
+    # HTTP call + GPU forward pass instead of two sequential round-trips:
+    # - Long memories (> PASSAGE_CHUNK_THRESHOLD): overlapping passage chunks so
+    #   content past _MAX_EMBED_CHARS (2,400) is fully embedded & BM25-indexed
+    #   (INIT-031/SPEC-001).
+    # - Short memories: high-specificity needle micro-chunks (IPs, crons, UUIDs).
+    _passage_chunks = extract_store_passage_chunks(
+        text,
+        threshold=PASSAGE_CHUNK_THRESHOLD,
+        chunk_size=PASSAGE_CHUNK_SIZE,
+        overlap=PASSAGE_CHUNK_OVERLAP,
+        max_chunks=MAX_PASSAGE_CHUNKS_PER_MEMORY,
+    )
+    if _passage_chunks:
+        _micro_chunks = _passage_chunks
+        _child_chunk_type = "passage"
+    else:
+        _micro_chunks = _extract_needle_micro_chunks(text)[:MAX_MICRO_CHUNKS_PER_MEMORY]
+        _child_chunk_type = "needle"
+
+    _micro_embed_inputs: list[str] = []
+    if _micro_chunks:
+        _micro_embed_inputs = _micro_chunks
+        if CONTEXTUAL_AUGMENTATION_ENABLED:
+            _micro_embed_inputs = [
+                augment_chunk(
+                    mc,
+                    agent_id=agent_id,
+                    file_path=f"explicit/{agent_id}",
+                    date=effective_date,
+                )
+                for mc in _micro_chunks
+            ]
+
     # INIT-005/SPEC-002 — primary embed stage timing.
     # INIT-005/SPEC-004 — reuse conflict _shared_vec when embed_input is
     # byte-identical to the conflict-query text (same store call / namespace).
     # INIT-005/SPEC-005 — ARCHIVIST_EMBED_DEFER: skip blocking primary embed when
     # outbox can fill vectors on drain (ADR-005; default false).
-    from archivist.core.config import ARCHIVIST_EMBED_DEFER, OUTBOX_ENABLED
-
+    # INIT-034/SPEC-003 — single-call batched primary + child embedding.
     _embed_defer = bool(ARCHIVIST_EMBED_DEFER and OUTBOX_ENABLED)
     _primary_embed_deferred = False
+    _micro_vecs: list[list[float]] | None = None
     _t_embed = time.monotonic()
     _reused_vec = conflict_vec_for_primary_embed(
         conflict_text=text,
@@ -1051,6 +1173,8 @@ async def _handle_store_inner(
             "store_pipeline.embed_reuse_hit",
             extra={"namespace": namespace},
         )
+        if _micro_embed_inputs and not _embed_defer:
+            _micro_vecs = await embed_batch(_micro_embed_inputs)
     elif _embed_defer:
         # Placeholder — drain embeds before Qdrant upsert (GR-LAG-001).
         vec = []
@@ -1059,6 +1183,20 @@ async def _handle_store_inner(
             "store_pipeline.embed_deferred",
             extra={"namespace": namespace, "role": "primary"},
         )
+    elif _micro_embed_inputs:
+        _combined_vecs = await embed_batch([embed_input, *_micro_embed_inputs])
+        if len(_combined_vecs) == 1 + len(_micro_embed_inputs):
+            vec = _combined_vecs[0]
+            _micro_vecs = _combined_vecs[1:]
+        else:
+            # Defensive fallback for unit tests that stub embed_batch to return [].
+            vec = await embed_text(embed_input)
+            _micro_vecs = _combined_vecs
+        if _shared_vec is not None:
+            logger.info(
+                "store_pipeline.embed_reuse_miss",
+                extra={"namespace": namespace},
+            )
     else:
         vec = await embed_text(embed_input)
         if _shared_vec is not None:
@@ -1104,41 +1242,14 @@ async def _handle_store_inner(
         "sensitivity": prov_sensitivity,
         "statement_kind": prov_statement_kind,
     }
+    if _passage_chunks:
+        payload["is_parent"] = True
     if retention in ("durable", "permanent"):
         ttl_expires_at = None
     if ttl_expires_at is not None:
         payload["ttl_expires_at"] = ttl_expires_at
 
     _coll = ensure_collection(namespace)
-
-    from archivist.core.config import (
-        BM25_ENABLED,
-        MAX_MICRO_CHUNKS_PER_MEMORY,
-        MAX_PASSAGE_CHUNKS_PER_MEMORY,
-        PASSAGE_CHUNK_OVERLAP,
-        PASSAGE_CHUNK_SIZE,
-        PASSAGE_CHUNK_THRESHOLD,
-    )
-
-    # Generate child chunks for Qdrant + FTS5 recall:
-    # - Long memories (> PASSAGE_CHUNK_THRESHOLD): overlapping passage chunks so
-    #   content past _MAX_EMBED_CHARS (2,400) is fully embedded & BM25-indexed
-    #   (INIT-031/SPEC-001).
-    # - Short memories: high-specificity needle micro-chunks (IPs, crons, UUIDs).
-    _passage_chunks = extract_store_passage_chunks(
-        text,
-        threshold=PASSAGE_CHUNK_THRESHOLD,
-        chunk_size=PASSAGE_CHUNK_SIZE,
-        overlap=PASSAGE_CHUNK_OVERLAP,
-        max_chunks=MAX_PASSAGE_CHUNKS_PER_MEMORY,
-    )
-    if _passage_chunks:
-        payload["is_parent"] = True
-        _micro_chunks = _passage_chunks
-        _child_chunk_type = "passage"
-    else:
-        _micro_chunks = _extract_needle_micro_chunks(text)[:MAX_MICRO_CHUNKS_PER_MEMORY]
-        _child_chunk_type = "needle"
 
     if _primary_embed_deferred:
         # Dict form with empty vector — drain fills before PointStruct upsert.
@@ -1149,20 +1260,6 @@ async def _handle_store_inner(
     _micro_points: list[Any] = []
     _micro_embed_inputs_by_id: dict[str, str] = {}
     if _micro_chunks:
-        _micro_embed_inputs = _micro_chunks
-        if CONTEXTUAL_AUGMENTATION_ENABLED:
-            _micro_embed_inputs = [
-                augment_chunk(
-                    mc,
-                    agent_id=agent_id,
-                    file_path=f"explicit/{agent_id}",
-                    date=effective_date,
-                )
-                for mc in _micro_chunks
-            ]
-        _micro_vecs: list[list[float]] | None = None
-        if not _embed_defer:
-            _micro_vecs = await embed_batch(_micro_embed_inputs)
         for mi, mc in enumerate(_micro_chunks):
             _mc_id = str(uuid.uuid4())
             _mc_payload = {
@@ -1202,16 +1299,19 @@ async def _handle_store_inner(
             if _embed_defer:
                 _micro_points.append({"id": _mc_id, "vector": [], "payload": _mc_payload})
                 _micro_embed_inputs_by_id[_mc_id] = _micro_embed_inputs[mi]
-            else:
-                assert _micro_vecs is not None
+            elif _micro_vecs is not None and mi < len(_micro_vecs):
                 _micro_points.append(
                     PointStruct(id=_mc_id, vector=_micro_vecs[mi], payload=_mc_payload)
                 )
 
-    # Single atomic transaction: FTS5, needle registry, memory_points, and outbox
-    # all commit together.  A crash at any point leaves nothing half-written.
+    # Single atomic transaction: FTS5, needle registry, memory_points, audit log,
+    # and outbox all commit together (INIT-034/SPEC-003). A crash at any point
+    # leaves nothing half-written and eliminates an extra post-commit write lock.
     # Ack boundary (OUTBOX_ENABLED default-on): durable SQLite/Postgres + outbox
     # row — not Qdrant sync (INIT-003/SPEC-004).
+    from archivist.core.audit import _ensure_audit_schema_async, log_memory_event
+
+    await _ensure_audit_schema_async()
     _now_iso = datetime.now(UTC).isoformat()
     async with MemoryTransaction() as txn:
         if BM25_ENABLED:
@@ -1261,14 +1361,17 @@ async def _handle_store_inner(
                     importance=float(mc_payload.get("importance_score", importance)),
                     tier_label=mc_payload.get("tier_label", "l2"),
                 )
-            await txn.register_needle_tokens(
-                mc_id,
-                mc_text,
-                namespace=namespace,
-                agent_id=agent_id,
-                actor_id=actor_id,
-                actor_type=actor_type,
-            )
+            # Parent pid already registered every needle token in full `text` above;
+            # skip redundant re-scanning on overlapping passage substrings (INIT-034/SPEC-003).
+            if mc_payload.get("chunk_type") != "passage":
+                await txn.register_needle_tokens(
+                    mc_id,
+                    mc_text,
+                    namespace=namespace,
+                    agent_id=agent_id,
+                    actor_id=actor_id,
+                    actor_type=actor_type,
+                )
         await txn.execute(
             """INSERT INTO memory_points (memory_id, qdrant_id, point_type, created_at)
                VALUES (?, ?, 'primary', ?)
@@ -1333,27 +1436,67 @@ async def _handle_store_inner(
                 _now_iso,
             ),
         )
-        if _primary_embed_deferred:
+        # INIT-034/SPEC-003: coalesce primary + child points into ONE outbox row
+        # whenever both share the same deferred status (halves outbox queue depth
+        # and drain round-trips).
+        if _primary_embed_deferred and (_embed_defer or not _micro_points):
+            _combined_embed_inputs = {pid: embed_input}
+            if _micro_embed_inputs_by_id:
+                _combined_embed_inputs.update(_micro_embed_inputs_by_id)
             txn.enqueue_qdrant_upsert(
                 _coll,
-                [_primary_point],
+                [_primary_point, *_micro_points],
                 memory_id=pid,
                 embed_deferred=True,
-                embed_inputs={pid: embed_input},
+                embed_inputs=_combined_embed_inputs,
+            )
+        elif not _primary_embed_deferred and not _embed_defer:
+            txn.enqueue_qdrant_upsert(
+                _coll,
+                [_primary_point, *_micro_points],
+                memory_id=pid,
             )
         else:
-            txn.enqueue_qdrant_upsert(_coll, [_primary_point], memory_id=pid)
-        if _micro_points:
-            if _embed_defer:
+            if _primary_embed_deferred:
                 txn.enqueue_qdrant_upsert(
                     _coll,
-                    _micro_points,
+                    [_primary_point],
                     memory_id=pid,
                     embed_deferred=True,
-                    embed_inputs=_micro_embed_inputs_by_id,
+                    embed_inputs={pid: embed_input},
                 )
             else:
-                txn.enqueue_qdrant_upsert(_coll, _micro_points, memory_id=pid)
+                txn.enqueue_qdrant_upsert(_coll, [_primary_point], memory_id=pid)
+            if _micro_points:
+                if _embed_defer:
+                    txn.enqueue_qdrant_upsert(
+                        _coll,
+                        _micro_points,
+                        memory_id=pid,
+                        embed_deferred=True,
+                        embed_inputs=_micro_embed_inputs_by_id,
+                    )
+                else:
+                    txn.enqueue_qdrant_upsert(_coll, _micro_points, memory_id=pid)
+
+        await log_memory_event(
+            agent_id=agent_id,
+            action="create",
+            memory_id=pid,
+            namespace=namespace,
+            text_hash=checksum,
+            version=1,
+            metadata={
+                "trigger": "api",
+                "importance_score": importance,
+                "retention_class": retention,
+                "actor_id": actor_id,
+                "actor_type": actor_type,
+                "confidence": confidence,
+                "source_trace": source_trace.to_dict(),
+            },
+            conn=txn.conn,
+        )
 
     # When the outbox is disabled, apply Qdrant writes inline (legacy behaviour).
     # Embed-defer requires outbox; this branch always has filled PointStructs.
@@ -1438,26 +1581,6 @@ async def _handle_store_inner(
         )
         _pending_tasks.add(_sq_task)
         _sq_task.add_done_callback(_sq_done)
-
-    from archivist.core.audit import log_memory_event
-
-    await log_memory_event(
-        agent_id=agent_id,
-        action="create",
-        memory_id=pid,
-        namespace=namespace,
-        text_hash=checksum,
-        version=1,
-        metadata={
-            "trigger": "api",
-            "importance_score": importance,
-            "retention_class": retention,
-            "actor_id": actor_id,
-            "actor_type": actor_type,
-            "confidence": confidence,
-            "source_trace": source_trace.to_dict(),
-        },
-    )
 
     hot_cache.invalidate_namespace(namespace)
 

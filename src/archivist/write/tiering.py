@@ -298,14 +298,17 @@ def _extract_dialogue_l1_window(
     anchor_lower = anchor_body.lower()
 
     n_turns = len(turns)
-    turn_tokens_list = [[tok.lower() for tok in _TOKEN_RE.findall(txt)] for _, txt in turns]
+    # INIT-034/SPEC-002: lowercase once per turn in C instead of per-token in Python
+    # (eliminates ~500K str.lower() calls per 20 queries).
+    turn_lowers = [txt.lower() for _, txt in turns]
+    turn_tokens_list = [_TOKEN_RE.findall(tl) for tl in turn_lowers]
     df: dict[str, int] = {}
     for toks in turn_tokens_list:
         for t in set(toks) & q_unique:
             df[t] = df.get(t, 0) + 1
 
     scores: list[float] = []
-    for (_, txt), toks in zip(turns, turn_tokens_list):
+    for txt_lower, toks in zip(turn_lowers, turn_tokens_list):
         if not toks:
             scores.append(0.0)
             continue
@@ -317,7 +320,6 @@ def _extract_dialogue_l1_window(
         for term, tf in tf_counts.items():
             idf = math.log(1.0 + (n_turns / (1.0 + df.get(term, 0))))
             sc += idf * (tf / (tf + 1.2))
-        txt_lower = txt.lower()
         if len(query_lower) >= 4 and query_lower in txt_lower:
             sc += 2.0
         if anchor_lower:
@@ -331,7 +333,17 @@ def _extract_dialogue_l1_window(
                     sc += factor * (overlap / max(len(anchor_terms), 1))
         scores.append(sc)
 
-    tok_counts = [count_tokens(txt) for _, txt in turns]
+    # Lazy token counts: only tokenize turns actually considered for packing
+    # instead of eagerly tokenizing every verbose unselected assistant essay.
+    tok_counts_cache: dict[int, int] = {}
+
+    def _turn_tokens(idx: int) -> int:
+        val = tok_counts_cache.get(idx)
+        if val is None:
+            val = count_tokens(turns[idx][1])
+            tok_counts_cache[idx] = val
+        return val
+
     user_indices = [i for i, (role, _) in enumerate(turns) if role == "user"]
     asst_indices = [i for i, (role, _) in enumerate(turns) if role == "assistant"]
 
@@ -361,7 +373,7 @@ def _extract_dialogue_l1_window(
         if limit <= 12:
             return False
         raw = turns[idx][1]
-        t_toks = tok_counts[idx]
+        t_toks = _turn_tokens(idx)
         if t_toks <= limit:
             selected[idx] = raw
             used += t_toks + (sep_cost if len(selected) > 1 else 0)
@@ -398,7 +410,7 @@ def _extract_dialogue_l1_window(
         # (avg ~340 tokens across an entire conversation), else rank-select user
         # turns by query relevance.
         all_user_toks = (
-            sum(tok_counts[i] for i in user_indices) + max(0, len(user_indices) - 1) * sep_cost
+            sum(_turn_tokens(i) for i in user_indices) + max(0, len(user_indices) - 1) * sep_cost
         )
         if user_indices and all_user_toks <= avail:
             for ui in user_indices:
@@ -535,7 +547,7 @@ def _extract_sentence_l1_window(
 
     # Document-internal IDF + BM25-like TF saturation across segments.
     q_unique = set(q_terms)
-    seg_tokens_list = [[tok.lower() for tok in _TOKEN_RE.findall(seg)] for seg in segments]
+    seg_tokens_list = [_TOKEN_RE.findall(seg.lower()) for seg in segments]
     n_segs = len(segments)
     df: dict[str, int] = {}
     for toks in seg_tokens_list:

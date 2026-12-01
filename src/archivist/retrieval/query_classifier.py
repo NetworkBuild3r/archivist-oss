@@ -171,7 +171,7 @@ async def classify_query(
         if len(by) == 1:
             return next(iter(by.keys()))
 
-        max_type = max(by, key=by.get)
+        max_type = max(by, key=lambda k: by[k])
         max_count = by[max_type]
         if max_count / total >= 0.90:
             return max_type
@@ -251,6 +251,23 @@ async def classify_query_full(
         if not by:
             ht, hs = classify_query_heuristic(query)
             return (ht, hs) if ht in VALID_TYPES else ("", "")
+
+        # INIT-034/SPEC-001: mirror classify_query() single-type and >=90% skew
+        # short-circuits so homogeneous namespaces never burn an LLM round-trip
+        # on the read path.
+        if len(by) == 1:
+            only_type = next(iter(by.keys()))
+            _, hs = classify_query_heuristic(query)
+            valid_subs = VALID_SUBCATEGORIES.get(only_type, ())
+            return (only_type, hs if hs in valid_subs else "")
+
+        max_type = max(by, key=lambda k: by[k])
+        max_count = by[max_type]
+        if max_count / total >= 0.90:
+            _, hs = classify_query_heuristic(query)
+            valid_subs = VALID_SUBCATEGORIES.get(max_type, ())
+            return (max_type, hs if hs in valid_subs else "")
+
         ns = inventory.namespace
     else:
         by = {}
