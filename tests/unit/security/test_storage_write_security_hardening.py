@@ -57,8 +57,16 @@ class TestSpec001WritePipelineHardening:
             # AND another agent's memory ID.
             return json.dumps(
                 [
-                    {"existing_id": "arbitrary-injected-uuid", "decision": "delete", "reasoning": "pwn"},
-                    {"existing_id": "victim-agent-b-uuid", "decision": "delete", "reasoning": "pwn"},
+                    {
+                        "existing_id": "arbitrary-injected-uuid",
+                        "decision": "delete",
+                        "reasoning": "pwn",
+                    },
+                    {
+                        "existing_id": "victim-agent-b-uuid",
+                        "decision": "delete",
+                        "reasoning": "pwn",
+                    },
                 ]
             )
 
@@ -127,7 +135,9 @@ class TestSpec001WritePipelineHardening:
         mem_root = tmp_path / "mem_root"
         mem_root.mkdir()
         outside = tmp_path / "secret.md"
-        outside.write_text("# Secret\n\nTOP SECRET OUTSIDE MEMORY_ROOT CONTENT LONG ENOUGH TO INDEX.")
+        outside.write_text(
+            "# Secret\n\nTOP SECRET OUTSIDE MEMORY_ROOT CONTENT LONG ENOUGH TO INDEX."
+        )
 
         monkeypatch.setattr(indexer, "MEMORY_ROOT", str(mem_root))
         embed_mock = AsyncMock(return_value=[[0.1] * 8])
@@ -283,7 +293,9 @@ class TestSpec002GraphInventoryWakeupIsolation:
 
         with (
             patch.object(gr, "get_entity_facts_bulk", new=AsyncMock(return_value=fake_facts)),
-            patch.object(gr, "get_entity_relationships_bulk", new=AsyncMock(return_value=fake_rels)),
+            patch.object(
+                gr, "get_entity_relationships_bulk", new=AsyncMock(return_value=fake_rels)
+            ),
         ):
             items = await gr.graph_context_for_entities([1], depth=1, namespace="tenant_a")
 
@@ -441,9 +453,7 @@ class TestSpec003BackupShardMemoryProduct:
                 bm.restore_snapshot("snap-evil", target="qdrant")
         restore_mock.assert_not_called()
 
-    def test_spec003_restore_snapshot_blocks_malicious_collection_name(
-        self, tmp_path, monkeypatch
-    ):
+    def test_spec003_restore_snapshot_blocks_malicious_collection_name(self, tmp_path, monkeypatch):
         """SECFIND-020: restore_snapshot must reject collection names containing path traversal."""
         from archivist.storage import backup_manager as bm
 

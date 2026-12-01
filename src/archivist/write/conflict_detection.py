@@ -13,7 +13,7 @@ import json
 import logging
 from dataclasses import dataclass
 
-from qdrant_client.models import FieldCondition, Filter, MatchValue
+from qdrant_client.models import Condition, FieldCondition, Filter, MatchValue
 
 from archivist.core.config import (
     CURATOR_LLM_API_KEY,
@@ -102,7 +102,7 @@ async def _query_similar(
     client = qdrant_client()
     _coll = collection_for(namespace)
 
-    must_filters = [
+    must_filters: list[Condition] = [
         FieldCondition(key="namespace", match=MatchValue(value=namespace)),
     ]
     # Re-read at call time so monkeypatches / env reloads are honored.

@@ -135,9 +135,7 @@ def local_store(tmp_path: Path):
 
 
 class TestSecfind012ContextAndSearchUnscopedLeaks:
-    async def test_get_context_format_for_prompt_never_leaks_unfiltered_ctx(
-        self, bob_multi_ns_ctx
-    ):
+    async def test_get_context_format_for_prompt_never_leaks_unfiltered_ctx(self, bob_multi_ns_ctx):
         """format_for_prompt=True MUST render filtered context, never unfiltered ctx."""
         fake_ctx = RelevantContext(
             answer="Alice's secret root key is AKIA_ALICE_SECRET",
@@ -620,7 +618,9 @@ class TestSecfind016SearchSurfaceHardening:
     async def test_recall_checks_entity_namespace_when_omitted(self, bob_single_ns_ctx):
         fake_ent = {"id": "e1", "name": "ProjectHelios", "namespace": "alice-ns"}
         with patch.object(tools_search, "search_entities", new=AsyncMock(return_value=[fake_ent])):
-            res = json.loads((await tools_search._handle_recall({"entity": "ProjectHelios"}))[0].text)
+            res = json.loads(
+                (await tools_search._handle_recall({"entity": "ProjectHelios"}))[0].text
+            )
         assert res["error"] == "access_denied"
 
 

@@ -116,15 +116,15 @@ async def lookup_needle_tokens(query: str, namespace: str = "", agent_id: str = 
                     where += " AND nr.agent_id = ?"
                     params.append(agent_id)
                 # INIT-038/SPEC-004 (SECFIND-028): exclude rows whose memory_chunk
-                # has been excluded or suppressed, and cap result rows per token.
+                # has been suppressed, and cap result rows per token. (FTS-only
+                # is_excluded rows remain gated by the downstream payload/cascade filter.)
                 sql_filtered = (
                     "SELECT nr.* FROM needle_registry nr "
                     f"{where} "
                     "AND NOT EXISTS ("
                     "  SELECT 1 FROM memory_chunks mc "
                     "  WHERE mc.qdrant_id = nr.memory_id "
-                    "    AND (COALESCE(mc.is_excluded, 0) != 0 "
-                    "         OR COALESCE(mc.is_suppressed, 0) != 0)"
+                    "    AND COALESCE(mc.is_suppressed, 0) != 0"
                     ") LIMIT 100"
                 )
                 try:

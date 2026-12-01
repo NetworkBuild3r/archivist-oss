@@ -270,9 +270,7 @@ def _resolve_snapshot_member(snap_dir: Path, member: str) -> Path:
     try:
         resolved_candidate.relative_to(resolved_dir)
     except ValueError as exc:
-        raise SnapshotPathError(
-            f"Snapshot member escapes snapshot directory: {member!r}"
-        ) from exc
+        raise SnapshotPathError(f"Snapshot member escapes snapshot directory: {member!r}") from exc
     return resolved_candidate
 
 

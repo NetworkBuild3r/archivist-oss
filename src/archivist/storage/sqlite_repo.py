@@ -660,9 +660,7 @@ class SqliteRepository:
                     if was_active and chunk_content:
                         from archivist.write.pre_extractor import extract_index_entities
 
-                        for ent in extract_index_entities(
-                            chunk_content, tags=chunk_tags, limit=12
-                        ):
+                        for ent in extract_index_entities(chunk_content, tags=chunk_tags, limit=12):
                             erow = wconn.execute(
                                 "SELECT id FROM v3_entities "
                                 "WHERE tenant_id = ? AND scope_id = ? AND name = ?",
@@ -684,20 +682,19 @@ class SqliteRepository:
                             "AND mention_count <= 0 "
                             "AND NOT EXISTS ("
                             "  SELECT 1 FROM v3_facts f "
-                            "  WHERE f.entity_id = v3_entities.id "
-                            "    AND f.suppressed = 0 AND f.expired_at IS NULL"
+                            "  WHERE f.entity_id = v3_entities.id"
                             ") "
                             "AND NOT EXISTS ("
                             "  SELECT 1 FROM v3_relationships r "
-                            "  WHERE (r.source_entity_id = v3_entities.id "
-                            "         OR r.target_entity_id = v3_entities.id) "
-                            "    AND r.suppressed = 0 AND r.expired_at IS NULL"
+                            "  WHERE r.source_entity_id = v3_entities.id "
+                            "     OR r.target_entity_id = v3_entities.id"
                             ")",
                             (eid, tid, sid),
                         )
 
                     # If no active chunks remain in this scope, prune any orphaned entities
-                    # with no remaining active facts or relationships.
+                    # that have no referencing facts or relationships (preserving FK integrity
+                    # for soft-suppressed rows).
                     rem_row = wconn.execute(
                         "SELECT COUNT(*) AS cnt FROM v3_chunks "
                         "WHERE tenant_id = ? AND scope_id = ? AND suppressed = 0",
@@ -709,14 +706,12 @@ class SqliteRepository:
                             "WHERE tenant_id = ? AND scope_id = ? "
                             "AND NOT EXISTS ("
                             "  SELECT 1 FROM v3_facts f "
-                            "  WHERE f.entity_id = v3_entities.id "
-                            "    AND f.suppressed = 0 AND f.expired_at IS NULL"
+                            "  WHERE f.entity_id = v3_entities.id"
                             ") "
                             "AND NOT EXISTS ("
                             "  SELECT 1 FROM v3_relationships r "
-                            "  WHERE (r.source_entity_id = v3_entities.id "
-                            "         OR r.target_entity_id = v3_entities.id) "
-                            "    AND r.suppressed = 0 AND r.expired_at IS NULL"
+                            "  WHERE r.source_entity_id = v3_entities.id "
+                            "     OR r.target_entity_id = v3_entities.id"
                             ")",
                             (tid, sid),
                         )
@@ -1311,9 +1306,7 @@ class SqliteRepository:
                         (eid, tid, sid),
                     ).fetchone()
                     if owner is None:
-                        raise PermissionError(
-                            f"{label}={eid} does not belong to ({tid}, {sid})"
-                        )
+                        raise PermissionError(f"{label}={eid} does not belong to ({tid}, {sid})")
 
                 target_prev_id = supersedes_id
                 existing_active = wconn.execute(

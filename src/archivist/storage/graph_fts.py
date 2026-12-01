@@ -298,9 +298,7 @@ async def delete_fts_chunks_by_file(file_path: str, *, namespace: str = ""):
         async with pool.write() as conn:
             if not is_postgres:
                 rows = await (
-                    await conn.execute(
-                        f"SELECT rowid FROM memory_chunks WHERE {where}", params
-                    )
+                    await conn.execute(f"SELECT rowid FROM memory_chunks WHERE {where}", params)
                 ).fetchall()
                 await _delete_fts_rows_async(conn, rows)
             await conn.execute(f"DELETE FROM memory_chunks WHERE {where}", params)

@@ -73,7 +73,9 @@ def _resolve_and_validate_webhook_url(
 
     host_header = hostname
     if parsed.port is not None:
-        host_header = f"[{hostname}]:{parsed.port}" if ":" in hostname else f"{hostname}:{parsed.port}"
+        host_header = (
+            f"[{hostname}]:{parsed.port}" if ":" in hostname else f"{hostname}:{parsed.port}"
+        )
 
     eff_allow_private = (
         os.environ.get("ARCHIVIST_WEBHOOK_ALLOW_PRIVATE", "").strip().lower()

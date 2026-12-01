@@ -523,9 +523,19 @@ class PostgresRepository:
             if existing is None:
                 return False
 
-            chunk_content = str(existing.get("content") or "") if isinstance(existing, dict) else str(existing["content"] or "")
-            was_active = not bool(existing.get("suppressed") if isinstance(existing, dict) else existing["suppressed"])
-            raw_tags_str = str(existing.get("tags_json") or "[]") if isinstance(existing, dict) else str(existing["tags_json"] or "[]")
+            chunk_content = (
+                str(existing.get("content") or "")
+                if isinstance(existing, dict)
+                else str(existing["content"] or "")
+            )
+            was_active = not bool(
+                existing.get("suppressed") if isinstance(existing, dict) else existing["suppressed"]
+            )
+            raw_tags_str = (
+                str(existing.get("tags_json") or "[]")
+                if isinstance(existing, dict)
+                else str(existing["tags_json"] or "[]")
+            )
             try:
                 raw_tags = json.loads(raw_tags_str)
                 chunk_tags = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else []
@@ -633,14 +643,12 @@ class PostgresRepository:
                     "AND mention_count <= 0 "
                     "AND NOT EXISTS ("
                     "  SELECT 1 FROM v3_facts f "
-                    "  WHERE f.entity_id = v3_entities.id "
-                    "    AND f.suppressed = 0 AND f.expired_at IS NULL"
+                    "  WHERE f.entity_id = v3_entities.id"
                     ") "
                     "AND NOT EXISTS ("
                     "  SELECT 1 FROM v3_relationships r "
-                    "  WHERE (r.source_entity_id = v3_entities.id "
-                    "         OR r.target_entity_id = v3_entities.id) "
-                    "    AND r.suppressed = 0 AND r.expired_at IS NULL"
+                    "  WHERE r.source_entity_id = v3_entities.id "
+                    "     OR r.target_entity_id = v3_entities.id"
                     ")",
                     eid,
                     tid,
@@ -659,14 +667,12 @@ class PostgresRepository:
                     "WHERE tenant_id = $1 AND scope_id = $2 "
                     "AND NOT EXISTS ("
                     "  SELECT 1 FROM v3_facts f "
-                    "  WHERE f.entity_id = v3_entities.id "
-                    "    AND f.suppressed = 0 AND f.expired_at IS NULL"
+                    "  WHERE f.entity_id = v3_entities.id"
                     ") "
                     "AND NOT EXISTS ("
                     "  SELECT 1 FROM v3_relationships r "
-                    "  WHERE (r.source_entity_id = v3_entities.id "
-                    "         OR r.target_entity_id = v3_entities.id) "
-                    "    AND r.suppressed = 0 AND r.expired_at IS NULL"
+                    "  WHERE r.source_entity_id = v3_entities.id "
+                    "     OR r.target_entity_id = v3_entities.id"
                     ")",
                     tid,
                     sid,
@@ -993,9 +999,7 @@ class PostgresRepository:
                 sid,
             )
             if owner is None:
-                raise PermissionError(
-                    f"entity_id={entity_id} does not belong to ({tid}, {sid})"
-                )
+                raise PermissionError(f"entity_id={entity_id} does not belong to ({tid}, {sid})")
 
             if supersedes_id is not None:
                 prev = await conn.fetchrow(
@@ -1101,9 +1105,7 @@ class PostgresRepository:
                     sid,
                 )
                 if owner is None:
-                    raise PermissionError(
-                        f"{label}={eid} does not belong to ({tid}, {sid})"
-                    )
+                    raise PermissionError(f"{label}={eid} does not belong to ({tid}, {sid})")
 
             target_prev_id = supersedes_id
             existing_active = await conn.fetchrow(

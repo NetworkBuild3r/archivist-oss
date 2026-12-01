@@ -85,9 +85,7 @@ def _screen_structured_dict(result: dict, *, count: int) -> dict:
     for key in ("goal", "progress", "decisions", "next_steps", "critical_context"):
         val = result.get(key)
         if isinstance(val, list):
-            cleaned[key] = [
-                _screen_summary_text(str(item), fallback="[redacted]") for item in val
-            ]
+            cleaned[key] = [_screen_summary_text(str(item), fallback="[redacted]") for item in val]
         elif isinstance(val, str):
             cleaned[key] = _screen_summary_text(
                 val,
@@ -148,9 +146,7 @@ async def compact_structured(
 
 async def compact_flat(texts: list[tuple[str, str]], multi_agent: bool = False) -> str:
     """Produce a flat single-paragraph summary of memory texts."""
-    combined = "\n\n---\n\n".join(
-        f"[{mid}]\n{_wrap_untrusted(t[:400])}" for mid, t in texts
-    )
+    combined = "\n\n---\n\n".join(f"[{mid}]\n{_wrap_untrusted(t[:400])}" for mid, t in texts)
     system = FLAT_COMPACT_MULTI_AGENT if multi_agent else FLAT_COMPACT_SYSTEM
     fallback = f"Compressed {len(texts)} memories."
     try:

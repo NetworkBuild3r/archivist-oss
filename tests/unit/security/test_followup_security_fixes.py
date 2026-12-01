@@ -88,7 +88,9 @@ class TestFirewallPrecisionAndNormalization:
     def test_benign_engineering_notes_not_quarantined(self, note: str):
         fw = MemoryFirewall()
         res = fw.scan(note)
-        assert res.quarantined is False, f"Benign note quarantined: {note!r} -> {res.quarantine_reasons}"
+        assert res.quarantined is False, (
+            f"Benign note quarantined: {note!r} -> {res.quarantine_reasons}"
+        )
         assert res.trust_tier == TrustTier.T1_AGENT
 
     async def test_benign_note_searchable_on_repository_backend(self, tmp_path: Path, monkeypatch):
@@ -111,7 +113,10 @@ class TestFirewallPrecisionAndNormalization:
             )
             search_res = json.loads(search_raw[0].text)
             assert search_res["count"] >= 1
-            assert any("linter" in r.get("text", "") or "linter" in r.get("summary", "") for r in search_res["results"])
+            assert any(
+                "linter" in r.get("text", "") or "linter" in r.get("summary", "")
+                for r in search_res["results"]
+            )
         finally:
             v3_coding.set_storage_repository(None)
             await repo.close()
@@ -163,7 +168,9 @@ class TestEnrollmentRateLimit:
             middleware=[Middleware(app_main.ArchivistAuthMiddleware)],
         )
         try:
-            owner, _, _ = await svc.bootstrap_owner(principal_id="owner-rollout", allow_external=True)
+            owner, _, _ = await svc.bootstrap_owner(
+                principal_id="owner-rollout", allow_external=True
+            )
             owner_ctx = _make_zt_ctx(owner.id, role="owner")
 
             # Issue 25 real 1-time enrollment tokens (simulating office NAT rollout)
@@ -195,7 +202,9 @@ class TestEnrollmentRateLimit:
                 # 2. Valid enrollments from the SAME IP must still succeed!
                 for tok in valid_tokens:
                     r_ok = await client.post("/auth/enroll", json={"enrollment_token": tok})
-                    assert r_ok.status_code == 201, f"Valid enrollment blocked: {r_ok.status_code} {r_ok.text}"
+                    assert r_ok.status_code == 201, (
+                        f"Valid enrollment blocked: {r_ok.status_code} {r_ok.text}"
+                    )
         finally:
             auth_routes.reset_auth_rate_limiter()
             set_auth_service(None)
@@ -335,9 +344,13 @@ class TestRepositoryEntityCleanupOnForget:
             )["memory_id"]
 
             def _entity_names() -> set[str]:
-                rows = repo._rconn().execute(
-                    "SELECT name FROM v3_entities WHERE tenant_id = 'local' AND scope_id = 'project:cleanup'"
-                ).fetchall()
+                rows = (
+                    repo._rconn()
+                    .execute(
+                        "SELECT name FROM v3_entities WHERE tenant_id = 'local' AND scope_id = 'project:cleanup'"
+                    )
+                    .fetchall()
+                )
                 return {str(r["name"]) for r in rows}
 
             names_before = _entity_names()
@@ -352,7 +365,9 @@ class TestRepositoryEntityCleanupOnForget:
 
             # Forget m2: SharedGateway must now disappear too
             await v3_coding._handle_memory_forget({"memory_id": m2, "mode": "suppress"})
-            inv_after = await repo.list_scope_inventory(tenant_id="local", scope_id="project:cleanup")
+            inv_after = await repo.list_scope_inventory(
+                tenant_id="local", scope_id="project:cleanup"
+            )
             names_after = _entity_names()
             assert "SharedGateway" not in names_after
             assert inv_after.entity_count == 0
@@ -398,7 +413,9 @@ class TestLowEntropyPasswordRedaction:
     def test_password_placeholders_not_falsely_redacted(self, placeholder: str):
         fw = MemoryFirewall()
         res = fw.scan(placeholder)
-        assert res.redacted_count == 0, f"Placeholder falsely redacted: {placeholder!r} -> {res.findings}"
+        assert res.redacted_count == 0, (
+            f"Placeholder falsely redacted: {placeholder!r} -> {res.findings}"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -411,10 +428,16 @@ class TestHealthAndStatsResourceIsolation:
         self, tmp_path: Path, monkeypatch
     ):
         monkeypatch.setattr("archivist.core.rbac.is_permissive_mode", lambda: False)
-        store = LocalMemoryStore(db_path=tmp_path / "secret_dir_name" / "mem.db", offline_deterministic=True)
+        store = LocalMemoryStore(
+            db_path=tmp_path / "secret_dir_name" / "mem.db", offline_deterministic=True
+        )
         v3_coding.set_local_store(store)
         try:
-            store.save_memory("Alice has a very long confidential architectural document " * 10, scope="user:alice", kind="fact")
+            store.save_memory(
+                "Alice has a very long confidential architectural document " * 10,
+                scope="user:alice",
+                kind="fact",
+            )
             store.save_memory("Bob short note.", scope="user:bob", kind="fact")
 
             bob_ctx = _make_zt_ctx("bob", grants=(("user:bob", ("read", "write")),))
@@ -455,10 +478,16 @@ class TestMemoryForgetOracleAndValidationErrors:
             tok = set_request_context(bob_ctx)
             try:
                 res_foreign = json.loads(
-                    (await v3_coding._handle_memory_forget({"memory_id": alice_mem.memory_id}))[0].text
+                    (await v3_coding._handle_memory_forget({"memory_id": alice_mem.memory_id}))[
+                        0
+                    ].text
                 )
                 res_missing = json.loads(
-                    (await v3_coding._handle_memory_forget({"memory_id": "mem_does_not_exist_999"}))[0].text
+                    (
+                        await v3_coding._handle_memory_forget(
+                            {"memory_id": "mem_does_not_exist_999"}
+                        )
+                    )[0].text
                 )
                 assert res_foreign == res_missing
                 assert res_missing["error"] == "access_denied"

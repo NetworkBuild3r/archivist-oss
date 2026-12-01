@@ -612,9 +612,7 @@ async def fork_from_snapshot(
     try:
         _require_rbac(caller_agent_id, "read", source.source_namespace)
     except MemoryProductAuthzError as exc:
-        raise MemoryProductNotFoundError(
-            f"source version '{source_version_id}' not found"
-        ) from exc
+        raise MemoryProductNotFoundError(f"source version '{source_version_id}' not found") from exc
     _require_rbac(caller_agent_id, "write", target_namespace)
 
     if not source.archive_id:

@@ -13,7 +13,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from qdrant_client.models import FieldCondition, Filter, MatchValue, PointStruct
+from qdrant_client.models import Condition, FieldCondition, Filter, MatchValue, PointStruct
 
 import archivist.core.metrics as _metrics
 from archivist.core.config import (
@@ -703,7 +703,9 @@ async def delete_file_points(filepath: str, *, namespace: str = "") -> None:
     client = qdrant_client()
     from archivist.core.config import OUTBOX_ENABLED
 
-    must_conditions = [FieldCondition(key="file_path", match=MatchValue(value=rel))]
+    must_conditions: list[Condition] = [
+        FieldCondition(key="file_path", match=MatchValue(value=rel))
+    ]
     if namespace:
         must_conditions.append(FieldCondition(key="namespace", match=MatchValue(value=namespace)))
 
