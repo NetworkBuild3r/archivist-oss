@@ -32,6 +32,16 @@ _L1_SYSTEM = (
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
 _TOKEN_RE = re.compile(r"[\w./:-]{2,}")
 _HEADING_PREFIX_RE = re.compile(r"^#{1,6}\s+")
+_DIALOGUE_TURN_RE = re.compile(
+    r"(?im)^[ \t]*(?:\*\*(user|assistant|human|ai|system)(?::\*\*|\*\*[ \t]*:)|(user|assistant|human|ai)[ \t]*:)"
+)
+_ASSISTANT_TARGET_QUERY_RE = re.compile(
+    r"\b(?:(?:you|assistant)\s+(?:recommend|recommended|suggest|suggested|mention|mentioned|"
+    r"gave|give|told|provide|provided|list|listed|said|share|shared|propose|proposed|"
+    r"explain|explained|advice|advised)|"
+    r"recommendation|recommendations|suggestion|suggestions|itinerary|recipe|tips|advice)\b",
+    re.IGNORECASE,
+)
 
 _STOPWORDS = frozenset(
     {
@@ -201,6 +211,254 @@ def _strip_leading_heading(text: str) -> str:
     return (text or "").strip()
 
 
+def _parse_dialogue_turns(text: str) -> tuple[str, list[tuple[str, str]]]:
+    """Parse a multi-turn conversation into ``(lead_heading, [(role, turn_text), ...])``.
+
+    Returns ``("", [])`` unless *text* contains at least 2 turns spanning both
+    user-side (``user``/``human``) and assistant-side (``assistant``/``ai``)
+    speakers so standard markdown/prose documents are unaffected.
+    """
+    matches = list(_DIALOGUE_TURN_RE.finditer(text))
+    if len(matches) < 2:
+        return "", []
+
+    turns: list[tuple[str, str]] = []
+    has_user = False
+    has_asst = False
+    for i, m in enumerate(matches):
+        role_raw = (m.group(1) or m.group(2) or "").lower()
+        role = (
+            "user"
+            if role_raw in ("user", "human")
+            else ("assistant" if role_raw in ("assistant", "ai") else role_raw)
+        )
+        start = m.start()
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        chunk = text[start:end].strip()
+        if not chunk:
+            continue
+        if role == "user":
+            has_user = True
+        elif role == "assistant":
+            has_asst = True
+        turns.append((role, chunk))
+
+    if not (has_user and has_asst) or len(turns) < 2:
+        return "", []
+
+    preamble = text[: matches[0].start()].strip()
+    lead_heading = ""
+    if preamble:
+        for ln in preamble.splitlines():
+            stripped = ln.strip()
+            if stripped:
+                if _HEADING_PREFIX_RE.match(stripped):
+                    lead_heading = stripped
+                break
+    return lead_heading, turns
+
+
+def _extract_dialogue_l1_window(
+    lead_heading: str,
+    turns: list[tuple[str, str]],
+    query: str,
+    max_tokens: int,
+    anchor_hint: str = "",
+) -> str:
+    """Turn-aware deterministic L1 distillation for multi-turn dialogues (INIT-033/SPEC-001).
+
+    In conversational memories, compact ``user`` turns typically represent ~11%
+    of tokens while verbose ``assistant`` essays consume ~89%. Preserving the
+    session heading + all compact user turns (or highest-scoring turns under
+    tight budgets) + query-targeted assistant turns retains ~98%+ of user facts
+    while keeping assistant recommendations intact.
+    """
+    heading_text = ""
+    heading_reserve = 0
+    if lead_heading and max_tokens >= 32:
+        h_cap = min(max(16, max_tokens // 3), 40)
+        h_cand = lead_heading
+        h_toks = count_tokens(h_cand)
+        if h_toks > h_cap:
+            h_cand = _truncate_to_tokens(h_cand, h_cap)
+            h_toks = count_tokens(h_cand)
+        if h_cand and h_toks + 2 < max_tokens:
+            heading_text = h_cand
+            heading_reserve = h_toks + 2
+
+    avail = max_tokens - heading_reserve
+    if avail <= 0:
+        return _truncate_to_tokens(heading_text or turns[0][1], max_tokens)
+
+    q_terms = _extract_query_terms(query)
+    q_unique = set(q_terms)
+    query_lower = (query or "").strip().lower()
+    anchor_body = _strip_leading_heading(anchor_hint) if anchor_hint else ""
+    anchor_terms = set(_extract_query_terms(anchor_body)) if anchor_body else set()
+    anchor_lower = anchor_body.lower()
+
+    n_turns = len(turns)
+    turn_tokens_list = [[tok.lower() for tok in _TOKEN_RE.findall(txt)] for _, txt in turns]
+    df: dict[str, int] = {}
+    for toks in turn_tokens_list:
+        for t in set(toks) & q_unique:
+            df[t] = df.get(t, 0) + 1
+
+    scores: list[float] = []
+    for (_, txt), toks in zip(turns, turn_tokens_list):
+        if not toks:
+            scores.append(0.0)
+            continue
+        tf_counts: dict[str, int] = {}
+        for tok in toks:
+            if tok in q_unique:
+                tf_counts[tok] = tf_counts.get(tok, 0) + 1
+        sc = 0.0
+        for term, tf in tf_counts.items():
+            idf = math.log(1.0 + (n_turns / (1.0 + df.get(term, 0))))
+            sc += idf * (tf / (tf + 1.2))
+        txt_lower = txt.lower()
+        if len(query_lower) >= 4 and query_lower in txt_lower:
+            sc += 2.0
+        if anchor_lower:
+            if len(anchor_lower) >= 20 and anchor_lower[:120] in txt_lower:
+                sc += 3.0 if sc > 0.0 else 1.5
+            elif anchor_terms:
+                t_set = set(toks)
+                overlap = len(t_set & anchor_terms)
+                if overlap >= 2:
+                    factor = 2.0 if sc > 0.0 else 1.0
+                    sc += factor * (overlap / max(len(anchor_terms), 1))
+        scores.append(sc)
+
+    tok_counts = [count_tokens(txt) for _, txt in turns]
+    user_indices = [i for i, (role, _) in enumerate(turns) if role == "user"]
+    asst_indices = [i for i, (role, _) in enumerate(turns) if role == "assistant"]
+
+    best_user_sc = max((scores[i] for i in user_indices), default=0.0)
+    best_asst_sc = max((scores[i] for i in asst_indices), default=0.0)
+    query_asks_assistant = bool(_ASSISTANT_TARGET_QUERY_RE.search(query or ""))
+    # Only prioritize assistant turns ahead of user turns when the query
+    # explicitly asks for assistant output OR when an assistant turn matches
+    # query terms that appear in zero user turns (preventing verbose 600-token
+    # assistant essays from outscoring concise 30-token user turns via TF).
+    asst_targeted = bool(asst_indices) and (
+        query_asks_assistant or (best_asst_sc > 0.0 and best_user_sc == 0.0)
+    )
+
+    selected: dict[int, str] = {}
+    used = 0
+    sep_cost = 2
+
+    def _try_add_turn(idx: int, cap: int | None = None, *, allow_window: bool = False) -> bool:
+        nonlocal used
+        if idx in selected:
+            return False
+        rem = avail - used - (sep_cost if selected else 0)
+        if rem <= 12:
+            return False
+        limit = min(rem, cap) if cap is not None else rem
+        if limit <= 12:
+            return False
+        raw = turns[idx][1]
+        t_toks = tok_counts[idx]
+        if t_toks <= limit:
+            selected[idx] = raw
+            used += t_toks + (sep_cost if len(selected) > 1 else 0)
+            return True
+        if allow_window:
+            windowed = _extract_sentence_l1_window(
+                raw, query, max_tokens=limit, anchor_hint=anchor_hint
+            )
+            w_toks = count_tokens(windowed)
+            if windowed and w_toks <= limit:
+                selected[idx] = windowed
+                used += w_toks + (sep_cost if len(selected) > 1 else 0)
+                return True
+        return False
+
+    if asst_targeted:
+        ranked_asst = sorted(asst_indices, key=lambda i: (scores[i], -i), reverse=True)
+        top_asst = ranked_asst[0]
+        # Include the prompting user turn right before the top assistant turn first
+        # when compact so the downstream reader sees both question and answer.
+        if top_asst > 0 and turns[top_asst - 1][0] == "user":
+            _try_add_turn(top_asst - 1, cap=max(60, int(avail * 0.25)), allow_window=True)
+        asst_cap = max(80, int(avail * 0.65))
+        _try_add_turn(top_asst, cap=asst_cap, allow_window=True)
+        # Fill remaining user turns by relevance, then secondary assistant turns.
+        for ui in sorted(user_indices, key=lambda i: (scores[i], -i), reverse=True):
+            _try_add_turn(ui, allow_window=False)
+        for ai in ranked_asst[1:]:
+            if scores[ai] <= 0.0:
+                break
+            _try_add_turn(ai, allow_window=True)
+    else:
+        # User-fact mode: keep ALL user turns verbatim when they fit together
+        # (avg ~340 tokens across an entire conversation), else rank-select user
+        # turns by query relevance.
+        all_user_toks = (
+            sum(tok_counts[i] for i in user_indices) + max(0, len(user_indices) - 1) * sep_cost
+        )
+        if user_indices and all_user_toks <= avail:
+            for ui in user_indices:
+                _try_add_turn(ui, allow_window=False)
+        else:
+            ranked_users = sorted(user_indices, key=lambda i: (scores[i], -i), reverse=True)
+            for rank_pos, ui in enumerate(ranked_users):
+                # Allow sentence-windowing on the single top user turn if it alone
+                # exceeds the entire budget.
+                _try_add_turn(ui, allow_window=(rank_pos == 0))
+
+        # Spend leftover budget on the most relevant assistant turn(s), windowed
+        # cleanly around query/anchor terms.
+        rem = avail - used
+        if rem >= 45 and asst_indices:
+            ranked_asst = sorted(asst_indices, key=lambda i: (scores[i], -i), reverse=True)
+            # If no assistant turn matched directly, fall back to the reply right
+            # after the highest-scoring user turn for Q&A continuity.
+            if scores[ranked_asst[0]] <= 0.0 and user_indices:
+                top_u = max(user_indices, key=lambda i: (scores[i], -i))
+                if top_u + 1 < n_turns and turns[top_u + 1][0] == "assistant":
+                    ranked_asst = [top_u + 1] + [i for i in ranked_asst if i != top_u + 1]
+
+            positive_asst = [i for i in ranked_asst if scores[i] > 0.0]
+            candidates = positive_asst[:2] if positive_asst else ranked_asst[:1]
+            for pos, ai in enumerate(candidates):
+                rem_now = avail - used
+                if rem_now < 40:
+                    break
+                cap = (
+                    rem_now
+                    if len(candidates) == 1 or pos == len(candidates) - 1
+                    else max(80, int(rem_now * 0.60))
+                )
+                _try_add_turn(ai, cap=cap, allow_window=True)
+
+    if not selected:
+        # Degenerate ultra-tight budget fallback.
+        best_idx = max(range(n_turns), key=lambda i: (scores[i], -i))
+        body = _extract_sentence_l1_window(
+            turns[best_idx][1], query, max_tokens=avail, anchor_hint=anchor_hint
+        )
+        combined = f"{heading_text}\n\n{body}" if heading_text else body
+        return _truncate_to_tokens(combined, max_tokens)
+
+    # Reassemble in original chronological turn order.
+    ordered = sorted(selected.items(), key=lambda kv: kv[0])
+    parts: list[str] = []
+    prev_idx = -1
+    for idx, txt in ordered:
+        if prev_idx >= 0:
+            parts.append("\n\n" if idx == prev_idx + 1 else "\n...\n")
+        parts.append(txt)
+        prev_idx = idx
+    body = "".join(parts)
+    if heading_text:
+        return _truncate_to_tokens(f"{heading_text}\n\n{body}", max_tokens)
+    return _truncate_to_tokens(body, max_tokens)
+
+
 def extract_l1_query_window(
     text: str,
     query: str,
@@ -208,6 +466,10 @@ def extract_l1_query_window(
     anchor_hint: str = "",
 ) -> str:
     """Extract a deterministic BM25/term-centered L1 snippet around query terms.
+
+    For multi-turn dialogues (``user``/``assistant`` turns), uses turn-aware
+    distillation (INIT-033/SPEC-001) so compact user facts are not crowded out
+    by verbose assistant essays while preserving assistant-targeted answers.
 
     When *anchor_hint* (e.g. a semantically matched child passage snippet from
     INIT-031/SPEC-002) is supplied, segments overlapping *anchor_hint* receive a
@@ -218,6 +480,29 @@ def extract_l1_query_window(
     leading sentences up to *max_tokens*. Performs zero network or LLM calls.
     """
     cleaned = (text or "").strip()
+    if not cleaned or max_tokens <= 0:
+        return ""
+    if count_tokens(cleaned) <= max_tokens:
+        return cleaned
+
+    lead_heading, turns = _parse_dialogue_turns(cleaned)
+    if turns:
+        return _extract_dialogue_l1_window(
+            lead_heading, turns, query, max_tokens=max_tokens, anchor_hint=anchor_hint
+        )
+
+    return _extract_sentence_l1_window(
+        cleaned, query, max_tokens=max_tokens, anchor_hint=anchor_hint
+    )
+
+
+def _extract_sentence_l1_window(
+    cleaned: str,
+    query: str,
+    max_tokens: int = 300,
+    anchor_hint: str = "",
+) -> str:
+    """Sentence-level BM25/anchor-centered L1 window extractor for non-dialogue text."""
     if not cleaned or max_tokens <= 0:
         return ""
     if count_tokens(cleaned) <= max_tokens:
@@ -292,7 +577,7 @@ def extract_l1_query_window(
     best_idx = max(range(n_segs), key=lambda i: scores[i])
     if scores[best_idx] <= 0.0:
         # No query terms or anchor hint matched — return leading sentences.
-        return extract_l1_query_window(cleaned, "", max_tokens=max_tokens)
+        return _extract_sentence_l1_window(cleaned, "", max_tokens=max_tokens)
 
     # INIT-030/SPEC-001 + INIT-032/SPEC-001: always preserve a leading markdown
     # heading (e.g. session date/title) when the query-centered window starts

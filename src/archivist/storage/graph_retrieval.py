@@ -464,6 +464,59 @@ def apply_recency_tiebreaker(
     return results
 
 
+def apply_temporal_proximity_boost(
+    results: list[dict],
+    *,
+    target_date: str | None = None,
+    window_days: int = 14,
+    max_bonus: float = 0.16,
+) -> list[dict]:
+    """Apply a bounded, non-destructive proximity boost around a parsed target date.
+
+    INIT-033/SPEC-002/003: when a query targets a specific relative date
+    (e.g. ``"10 days ago"``, ``"four weeks ago"``, ``"last Saturday"``), dated
+    memories whose ``content_date`` lands near *target_date* receive a smooth
+    linear boost peaking at exact day match and decaying to ``0`` outside
+    ``±window_days``. Never hard-filters any undated or out-of-window hits.
+    """
+    if not results or not target_date or window_days <= 0 or max_bonus <= 0:
+        return results
+
+    try:
+        target_d = datetime.strptime(str(target_date)[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return results
+
+    top_score = max((float(r.get("score") or 0.0) for r in results), default=0.0)
+    if top_score <= 0.0:
+        return results
+
+    # Scale max_bonus relative to top_score so boost behaves consistently across
+    # both cosine [0, 1] and RRF [0.01, 0.05] score scales.
+    scaled_max = top_score * max_bonus
+    boosted = False
+    for r in results:
+        cdate = str(r.get("content_date") or r.get("date") or "").strip()
+        if len(cdate) < 10:
+            continue
+        try:
+            d = datetime.strptime(cdate[:10], "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        dist = abs((d - target_d).days)
+        if dist <= window_days:
+            closeness = 1.0 - (dist / (window_days + 1))
+            bonus = round(scaled_max * closeness, 6)
+            if bonus > 0:
+                r["score"] = float(r.get("score") or 0.0) + bonus
+                r["temporal_proximity_bonus"] = bonus
+                boosted = True
+
+    if boosted:
+        results.sort(key=lambda x: x.get("score", 0), reverse=True)
+    return results
+
+
 _MAX_GRAPH_SYNTHETIC_HITS = 20
 
 

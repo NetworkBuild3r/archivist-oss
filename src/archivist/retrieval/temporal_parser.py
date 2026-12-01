@@ -68,6 +68,42 @@ _LAST_N_RE = re.compile(
     r"\b(?:last|past)\s+(\d{1,3})\s+(day|days|week|weeks|month|months|year|years)\b",
     re.IGNORECASE,
 )
+_WORD_NUM_MAP: dict[str, int] = {
+    "a": 1,
+    "an": 1,
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+    "eleven": 11,
+    "twelve": 12,
+    "couple": 2,
+    "few": 3,
+}
+_AGO_N_RE = re.compile(
+    r"\b(\d{1,3}|a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+"
+    r"(day|days|week|weeks|month|months)\s+ago\b",
+    re.IGNORECASE,
+)
+_WEEKDAY_MAP: dict[str, int] = {
+    "monday": 0,
+    "tuesday": 1,
+    "wednesday": 2,
+    "thursday": 3,
+    "friday": 4,
+    "saturday": 5,
+    "sunday": 6,
+}
+_LAST_WEEKDAY_RE = re.compile(
+    r"\blast\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b",
+    re.IGNORECASE,
+)
 _HISTORICAL_HINT_RE = re.compile(
     r"\b(?:previously|formerly|used\s+to|historically|earlier|originally|was\s+originally|back\s+in)\b",
     re.IGNORECASE,
@@ -180,6 +216,7 @@ class ParsedTemporalQuery:
     temporal_intent: str = "neutral"  # "historical" | "recency" | "neutral"
     needles: tuple[str, ...] = ()
     seed_terms: tuple[str, ...] = ()
+    target_date: str | None = None  # YYYY-MM-DD for relative target-point queries (INIT-033)
 
 
 def _parse_reference_dt(reference_time: datetime | str | None) -> datetime:
@@ -194,7 +231,11 @@ def _parse_reference_dt(reference_time: datetime | str | None) -> datetime:
         dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
         return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
     except ValueError:
-        return datetime.now(UTC)
+        pass
+    norm = normalize_date_str(raw)
+    if norm:
+        return datetime.strptime(norm, "%Y-%m-%d").replace(tzinfo=UTC)
+    return datetime.now(UTC)
 
 
 _FILE_PATH_NEEDLE_RE = re.compile(r"(?:^|[\s'\"(])(/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)")
@@ -231,6 +272,39 @@ def _extract_seed_terms(query: str) -> tuple[str, ...]:
     return tuple(terms[:12])
 
 
+def _parse_ago_target_date(lower: str, ref_dt: datetime) -> tuple[str | None, int]:
+    """Extract a target YYYY-MM-DD date from ``N days/weeks/months ago`` or ``last <weekday>``."""
+    m_ago = _AGO_N_RE.search(lower)
+    if m_ago:
+        raw_n = m_ago.group(1).lower()
+        count = int(raw_n) if raw_n.isdigit() else _WORD_NUM_MAP.get(raw_n, 0)
+        unit = m_ago.group(2).lower()
+        if count > 0:
+            if unit.startswith("day"):
+                days = count
+                pad = 3
+            elif unit.startswith("week"):
+                days = count * 7
+                pad = 5
+            else:
+                days = count * 30
+                pad = 10
+            target = (ref_dt - timedelta(days=days)).date().isoformat()
+            return target, pad
+
+    m_wd = _LAST_WEEKDAY_RE.search(lower)
+    if m_wd:
+        wd = _WEEKDAY_MAP[m_wd.group(1).lower()]
+        ref_d = ref_dt.date()
+        delta = (ref_d.weekday() - wd) % 7
+        if delta == 0:
+            delta = 7
+        target = (ref_d - timedelta(days=delta)).isoformat()
+        return target, 3
+
+    return None, 0
+
+
 def parse_temporal_query(
     query: str,
     *,
@@ -244,12 +318,15 @@ def parse_temporal_query(
         explicit_as_of: Caller-supplied ISO timestamp/date. Always wins over
             heuristically inferred timestamps.
         reference_time: Anchor clock for relative phrases (``yesterday``,
-            ``last week``, ``last N days``). Defaults to current UTC time.
+            ``last week``, ``last N days``, ``N days/weeks/months ago``).
+            Defaults to current UTC time.
     """
     q = query or ""
     ref_dt = _parse_reference_dt(reference_time)
     needles = _extract_needles(q)
     seed_terms = _extract_seed_terms(q)
+    lower = q.lower()
+    target_date, target_pad = _parse_ago_target_date(lower, ref_dt)
 
     as_of: str | None = explicit_as_of.strip() if explicit_as_of else None
     window_start: str | None = None
@@ -258,6 +335,12 @@ def parse_temporal_query(
 
     if as_of:
         intent = "historical"
+        if target_date:
+            t_dt = datetime.strptime(target_date, "%Y-%m-%d").replace(tzinfo=UTC)
+            window_start = (
+                t_dt - timedelta(days=target_pad)
+            ).date().isoformat() + "T00:00:00+00:00"
+            window_end = (t_dt + timedelta(days=target_pad)).date().isoformat() + "T23:59:59+00:00"
         return ParsedTemporalQuery(
             raw_query=q,
             as_of=as_of,
@@ -266,9 +349,8 @@ def parse_temporal_query(
             temporal_intent=intent,
             needles=needles,
             seed_terms=seed_terms,
+            target_date=target_date,
         )
-
-    lower = q.lower()
 
     # 1. Explicit date range: "between YYYY-MM-DD and YYYY-MM-DD"
     m_between = _BETWEEN_RE.search(q)
@@ -353,6 +435,11 @@ def parse_temporal_query(
         raw_ts = m_iso.group(0)
         as_of = raw_ts if "T" in raw_ts else f"{raw_ts}T23:59:59+00:00"
         intent = "historical"
+    elif target_date:
+        t_dt = datetime.strptime(target_date, "%Y-%m-%d").replace(tzinfo=UTC)
+        window_start = (t_dt - timedelta(days=target_pad)).date().isoformat() + "T00:00:00+00:00"
+        window_end = (t_dt + timedelta(days=target_pad)).date().isoformat() + "T23:59:59+00:00"
+        intent = "historical"
 
     if intent == "neutral":
         if _HISTORICAL_HINT_RE.search(q):
@@ -368,6 +455,7 @@ def parse_temporal_query(
         temporal_intent=intent,
         needles=needles,
         seed_terms=seed_terms,
+        target_date=target_date,
     )
 
 
@@ -419,3 +507,104 @@ def extract_content_date_from_text(text: str) -> str:
             return ""
         return candidate
     return ""
+
+
+def format_temporal_delta(content_date: str, reference_time: str) -> str:
+    """Compute a deterministic calendar offset between *content_date* and *reference_time*.
+
+    INIT-033/SPEC-002: eliminates downstream LLM calendar-subtraction errors on
+    ``how many days/weeks/months ago`` queries. Returns ``""`` when either date
+    cannot be normalized to a valid ``YYYY-MM-DD`` calendar date.
+    """
+    c_iso = normalize_date_str(content_date)
+    r_iso = normalize_date_str(reference_time)
+    if not c_iso or not r_iso:
+        return ""
+    c_d = datetime.strptime(c_iso, "%Y-%m-%d").date()
+    r_d = datetime.strptime(r_iso, "%Y-%m-%d").date()
+    delta = (r_d - c_d).days
+    if delta == 0:
+        return f"same day as {r_iso}"
+    if delta < 0:
+        ahead = -delta
+        unit = "day" if ahead == 1 else "days"
+        return f"{ahead} {unit} after {r_iso}"
+    if delta == 1:
+        return f"1 day before {r_iso}"
+    if delta < 7:
+        return f"{delta} days before {r_iso}"
+    weeks = delta / 7.0
+    week_str = (
+        f"{int(weeks)} {'week' if int(weeks) == 1 else 'weeks'}"
+        if delta % 7 == 0
+        else f"~{weeks:.1f} weeks"
+    )
+    if delta >= 28:
+        months = delta / 30.4375
+        return f"{delta} days ({week_str}, ~{months:.1f} months) before {r_iso}"
+    return f"{delta} days ({week_str}) before {r_iso}"
+
+
+_CODE_FENCE_SPLIT_RE = re.compile(r"(```[\s\S]*?```)")
+_REL_DATE_CUE_RE = re.compile(
+    r"(?:"
+    r"\b(?P<dby>the\s+day\s+before\s+yesterday)\b"
+    r"|\b(?P<yest>yesterday)\b"
+    r"|\b(?P<lnight>last\s+night)\b"
+    r"|\b(?P<today>today|this\s+morning|this\s+afternoon|this\s+evening|tonight)\b"
+    r"|\b(?P<tom>tomorrow)\b"
+    r"|\b(?P<ago_n>\d{1,2}|a|an|one|two|three|four|five|six|seven|eight|nine|ten)\s+"
+    r"(?P<ago_u>day|days|week|weeks)\s+ago\b"
+    r"|\blast\s+(?P<lwd>monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b"
+    r")(?!\s*\[\d{4}-\d{2}-\d{2}\])",
+    re.IGNORECASE,
+)
+
+
+def annotate_relative_dates(text: str, content_date: str) -> str:
+    """Non-destructively annotate unambiguous relative-day cues with ``[YYYY-MM-DD]``.
+
+    INIT-033/SPEC-002: resolves phrases such as ``today``, ``this morning``,
+    ``yesterday``, ``last night``, ``tomorrow``, ``two days ago``,
+    ``3 weeks ago``, and ``last Friday`` against *content_date*. Skips fenced
+    code blocks and is idempotent on already annotated text.
+    """
+    if not text:
+        return text
+    c_iso = normalize_date_str(content_date)
+    if not c_iso:
+        return text
+    anchor = datetime.strptime(c_iso, "%Y-%m-%d").date()
+
+    def _replace(m: re.Match[str]) -> str:
+        raw = m.group(0)
+        if m.group("dby"):
+            resolved = anchor - timedelta(days=2)
+        elif m.group("yest") or m.group("lnight"):
+            resolved = anchor - timedelta(days=1)
+        elif m.group("today"):
+            resolved = anchor
+        elif m.group("tom"):
+            resolved = anchor + timedelta(days=1)
+        elif m.group("ago_n") and m.group("ago_u"):
+            tok = m.group("ago_n").lower()
+            n = int(tok) if tok.isdigit() else _WORD_NUM_MAP.get(tok, 0)
+            if n <= 0:
+                return raw
+            days = n * 7 if m.group("ago_u").lower().startswith("week") else n
+            resolved = anchor - timedelta(days=days)
+        elif m.group("lwd"):
+            wd = _WEEKDAY_MAP[m.group("lwd").lower()]
+            delta = (anchor.weekday() - wd) % 7
+            if delta == 0:
+                delta = 7
+            resolved = anchor - timedelta(days=delta)
+        else:
+            return raw
+        return f"{raw} [{resolved.isoformat()}]"
+
+    parts = _CODE_FENCE_SPLIT_RE.split(text)
+    for idx in range(0, len(parts), 2):
+        if parts[idx]:
+            parts[idx] = _REL_DATE_CUE_RE.sub(_replace, parts[idx])
+    return "".join(parts)
