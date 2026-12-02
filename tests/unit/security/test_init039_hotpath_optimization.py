@@ -34,6 +34,8 @@ from archivist.storage.local_store import LocalMemoryStore
 from archivist.storage.sqlite_repo import SqliteRepository
 from archivist.write.pre_extractor import extract_index_entities
 
+pytestmark = pytest.mark.unit
+
 
 def _ctx(
     principal: str,
