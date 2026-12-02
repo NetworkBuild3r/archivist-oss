@@ -172,12 +172,22 @@ class TestSpec001FirewallAndStartup:
             await repo.close()
 
     def test_v3_coding_does_not_eagerly_import_local_store(self) -> None:
+        import os
+
+        src_dir = str(Path(__file__).resolve().parents[3] / "src")
+        env = os.environ.copy()
+        prev_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{prev_pp}" if prev_pp else src_dir
         code = (
             "import sys; import archivist.app.handlers.v3_coding; "
             "print('local_store' in str(list(sys.modules)), 'local_onnx' in str(list(sys.modules)))"
         )
         proc = subprocess.run(
-            [sys.executable, "-c", code], capture_output=True, text=True, check=True
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            check=True,
+            env=env,
         )
         assert proc.stdout.strip() == "False False", f"Eager import leaked: {proc.stdout}"
 
