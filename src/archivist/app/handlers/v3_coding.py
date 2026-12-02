@@ -18,7 +18,7 @@ import asyncio
 import json
 import logging
 import os
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from mcp.types import TextContent, Tool
 
@@ -27,7 +27,9 @@ from archivist.app.handlers.scope_resolver import (
     resolve_read_scopes_async,
     resolve_write_scope_async,
 )
-from archivist.storage.local_store import LocalMemoryStore
+
+if TYPE_CHECKING:
+    from archivist.storage.local_store import LocalMemoryStore
 
 MAX_CONTEXT_TOKENS = 32_000
 MIN_CONTEXT_TOKENS = 64
@@ -40,6 +42,43 @@ _LOCAL_STORE: LocalMemoryStore | None = None
 _STORAGE_REPO: Any | None = None
 _UNIFIED_PIPELINE: Any | None = None
 _SESSION_CONSOLIDATOR: Any | None = None
+_SHARED_EMBEDDER: Any | None = None
+
+
+def _get_shared_embedder(vector_dim: int = 384) -> Any | None:
+    """Return a shared lazy embedder independent of LocalMemoryStore (INIT-039/SPEC-002).
+
+    Ensures repository-backed writes and searches always receive hybrid semantic
+    embeddings instead of silently running with ``embedding=None`` when
+    ``_LOCAL_STORE`` has not been initialized.
+    """
+    global _SHARED_EMBEDDER
+    if _LOCAL_STORE is not None:
+        if getattr(_LOCAL_STORE.onnx, "vector_dim", vector_dim) == vector_dim:
+            return _LOCAL_STORE.onnx
+    if _SHARED_EMBEDDER is not None and getattr(_SHARED_EMBEDDER, "vector_dim", 0) == vector_dim:
+        return _SHARED_EMBEDDER
+    from archivist.features.local_onnx import LocalOnnxConfig, LocalOnnxRuntime
+
+    offline = os.environ.get("ARCHIVIST_LOCAL_EMBED_OFFLINE", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    embed_url = os.environ.get("ARCHIVIST_EMBED_URL", "").strip()
+    embed_api_key = os.environ.get("ARCHIVIST_EMBED_API_KEY", "").strip()
+    embed_model = os.environ.get("ARCHIVIST_LOCAL_EMBED_MODEL", "").strip()
+    cfg = LocalOnnxConfig(
+        vector_dim=int(vector_dim),
+        embed_url=embed_url,
+        embed_api_key=embed_api_key,
+        offline_deterministic=offline,
+    )
+    if embed_model:
+        cfg.embed_model = embed_model
+    runtime = LocalOnnxRuntime(cfg)
+    _SHARED_EMBEDDER = runtime
+    return runtime
 
 
 def set_local_store(store: LocalMemoryStore | None) -> None:
@@ -101,12 +140,14 @@ async def get_unified_pipeline() -> Any | None:
     if _UNIFIED_PIPELINE is None:
         from archivist.retrieval.pipeline import UnifiedRetrievalPipeline
 
-        embed_fn = None
-        rerank_fn = None
-        if _LOCAL_STORE is not None:
-            embed_fn = _LOCAL_STORE.onnx.embed_one
-            if _LOCAL_STORE.onnx.config.rerank_enabled:
-                rerank_fn = _LOCAL_STORE.onnx.rerank
+        repo_dim = int(getattr(repo, "vector_dim", 384) or 384)
+        embedder = _get_shared_embedder(vector_dim=repo_dim)
+        embed_fn = embedder.embed_one if embedder is not None else None
+        rerank_fn = (
+            embedder.rerank
+            if embedder is not None and getattr(embedder.config, "rerank_enabled", False)
+            else None
+        )
         _UNIFIED_PIPELINE = UnifiedRetrievalPipeline(
             repo,
             embed_fn=embed_fn,
@@ -142,6 +183,8 @@ def get_local_store() -> LocalMemoryStore:
     """Return active :class:`LocalMemoryStore`, initializing lazily on first call."""
     global _LOCAL_STORE
     if _LOCAL_STORE is None:
+        from archivist.storage.local_store import LocalMemoryStore
+
         db_override = os.environ.get("ARCHIVIST_LOCAL_DB", "").strip() or None
         backend = os.environ.get("ARCHIVIST_LOCAL_VECTOR_BACKEND", "sqlite-vec").strip()
         offline = os.environ.get("ARCHIVIST_LOCAL_EMBED_OFFLINE", "").strip().lower() in (
@@ -197,6 +240,10 @@ CODING_TOOLS: list[Tool] = [
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "Optional tags.",
+                },
+                "supersedes_id": {
+                    "type": "string",
+                    "description": "Optional memory ID this replaces.",
                 },
             },
             "required": ["content"],
@@ -555,6 +602,57 @@ async def _handle_memory_context(arguments: dict[str, Any]) -> list[TextContent]
     return _json_text(result)
 
 
+_SAFE_STATIC_KINDS: frozenset[str] = frozenset(
+    {"fact", "decision", "preference", "tip", "note", "procedure", "event"}
+)
+
+
+def _screen_kind_and_tags(
+    fw: Any,
+    kind: str,
+    tags: list[str],
+    base_tier: Any,
+) -> tuple[str, list[str], int, list[str], bool]:
+    """Screen kind and tags with 0–1 firewall scans on the clean fast path (INIT-039/SPEC-001)."""
+    redacted_count = 0
+    q_reasons: list[str] = []
+    quarantined = False
+
+    norm_kind = (kind or "fact").strip() or "fact"
+    if norm_kind.lower() in _SAFE_STATIC_KINDS:
+        safe_kind = norm_kind
+    else:
+        kind_res = fw.scan(norm_kind, trust_tier=base_tier)
+        safe_kind = kind_res.text.strip() or "fact"
+        redacted_count += kind_res.redacted_count
+        if kind_res.quarantined:
+            quarantined = True
+            q_reasons.extend(kind_res.quarantine_reasons)
+
+    stripped_tags = [str(t).strip() for t in tags if str(t).strip()]
+    if not stripped_tags:
+        return safe_kind, [], redacted_count, q_reasons, quarantined
+
+    # Fast path: single batched scan across all tags; fall back to per-tag scan only on match.
+    batch_res = fw.scan("\n".join(stripped_tags), trust_tier=base_tier)
+    if batch_res.redacted_count == 0 and not batch_res.quarantined:
+        return safe_kind, stripped_tags, redacted_count, q_reasons, quarantined
+
+    safe_tags: list[str] = []
+    for raw_t in stripped_tags:
+        t_res = fw.scan(raw_t, trust_tier=base_tier)
+        redacted_count += t_res.redacted_count
+        if t_res.quarantined:
+            quarantined = True
+            for r in t_res.quarantine_reasons:
+                if r not in q_reasons:
+                    q_reasons.append(r)
+        cleaned_t = t_res.text.strip()
+        if cleaned_t:
+            safe_tags.append(cleaned_t)
+    return safe_kind, safe_tags, redacted_count, q_reasons, quarantined
+
+
 async def _handle_memory_save(arguments: dict[str, Any]) -> list[TextContent]:
     content = str(arguments.get("content") or "").strip()
     if not content:
@@ -574,7 +672,7 @@ async def _handle_memory_save(arguments: dict[str, Any]) -> list[TextContent]:
     if repo is not None:
         import uuid
 
-        from archivist.security.firewall import MemoryFirewall
+        from archivist.security.firewall import default_firewall
         from archivist.security.trust_tiers import TrustTier
         from archivist.storage.repository import now_utc_iso
         from archivist.write.tiering import (
@@ -582,79 +680,78 @@ async def _handle_memory_save(arguments: dict[str, Any]) -> list[TextContent]:
             extract_l1_query_window,
         )
 
-        fw = MemoryFirewall()
+        fw = default_firewall()
         base_tier = ctx.trust_tier if ctx is not None else TrustTier.T1_AGENT
         fw_res = fw.scan(content, trust_tier=base_tier)
-        kind_res = fw.scan(kind, trust_tier=base_tier)
         eff_tier = fw_res.trust_tier
         q_reasons = list(fw_res.quarantine_reasons)
-        redacted_count = fw_res.redacted_count + kind_res.redacted_count
-        if kind_res.quarantined:
+        safe_kind, safe_tags, meta_redacted, meta_q_reasons, meta_quarantined = (
+            _screen_kind_and_tags(fw, kind, tags, base_tier)
+        )
+        redacted_count = fw_res.redacted_count + meta_redacted
+        if meta_quarantined:
             eff_tier = TrustTier.T3_QUARANTINED
-            for r in kind_res.quarantine_reasons:
+            for r in meta_q_reasons:
                 if r not in q_reasons:
                     q_reasons.append(r)
-        safe_tags: list[str] = []
-        for raw_t in tags:
-            t_res = fw.scan(raw_t, trust_tier=base_tier)
-            redacted_count += t_res.redacted_count
-            if t_res.quarantined:
-                eff_tier = TrustTier.T3_QUARANTINED
-                for r in t_res.quarantine_reasons:
-                    if r not in q_reasons:
-                        q_reasons.append(r)
-            cleaned_t = t_res.text.strip()
-            if cleaned_t:
-                safe_tags.append(cleaned_t)
 
         sanitized = fw_res.text
-        safe_kind = kind_res.text.strip() or "fact"
         embedding: list[float] | None = None
-        if _LOCAL_STORE is not None:
+        repo_dim = int(getattr(repo, "vector_dim", 384) or 384)
+        embedder = _get_shared_embedder(vector_dim=repo_dim)
+        if embedder is not None:
             try:
-                embedding = await asyncio.to_thread(_LOCAL_STORE.onnx.embed_one, sanitized)
+                embedding = await asyncio.to_thread(embedder.embed_one, sanitized)
             except Exception as exc:
                 logger.debug("v3_coding: embedding fallback to FTS/needles only: %s", exc)
 
-        tenant_id = _resolve_tenant_id()
-        mid = f"mem_{uuid.uuid4().hex[:12]}"
-        now_iso = now_utc_iso()
-        saved_chunk = await repo.upsert_chunk(
-            chunk_id=mid,
-            tenant_id=tenant_id,
-            scope_id=scope,
-            content=sanitized,
-            l0=extract_l0_deterministic(sanitized, max_tokens=100),
-            l1=extract_l1_query_window(sanitized, "", max_tokens=300),
-            kind=safe_kind,
-            tags=tuple(safe_tags),
-            trust_tier=eff_tier,
-            actor_id=ctx.principal_id if ctx is not None else "local",
-            source_client=ctx.source_client if ctx is not None else "mcp",
-            valid_from=now_iso,
-            quarantine_reasons=tuple(q_reasons),
-            embedding=embedding,
-        )
-
-        # INIT-036/SPEC-005: populate deterministic zero-LLM entities for clean writes
-        # even when AsyncSessionConsolidator is disabled (default).
+        # INIT-039/SPEC-002: extract deterministic entities once (already_screened=True)
+        # and persist chunk + FTS + needles + entities in ONE atomic transaction.
+        entity_tuples: list[tuple[str, str]] = []
         if eff_tier != TrustTier.T3_QUARANTINED:
             from archivist.write.pre_extractor import extract_index_entities
 
-            for ent in extract_index_entities(sanitized, tags=safe_tags, limit=12):
-                try:
-                    await repo.upsert_entity(
-                        ent["name"],
-                        tenant_id=tenant_id,
-                        scope_id=scope,
-                        entity_type=ent["type"],
-                    )
-                except Exception as exc:
-                    logger.debug("v3_coding: deterministic entity upsert skipped: %s", exc)
+            entity_tuples = [
+                (ent["name"], ent["type"])
+                for ent in extract_index_entities(
+                    sanitized, tags=safe_tags, limit=12, already_screened=True
+                )
+            ]
+
+        supersedes_id = str(arguments.get("supersedes_id") or "").strip()
+        tenant_id = _resolve_tenant_id()
+        mid = f"mem_{uuid.uuid4().hex[:12]}"
+        now_iso = now_utc_iso()
+        try:
+            saved_chunk = await repo.upsert_chunk(
+                chunk_id=mid,
+                tenant_id=tenant_id,
+                scope_id=scope,
+                content=sanitized,
+                l0=extract_l0_deterministic(sanitized, max_tokens=100),
+                l1=extract_l1_query_window(sanitized, "", max_tokens=300),
+                kind=safe_kind,
+                tags=tuple(safe_tags),
+                trust_tier=eff_tier,
+                actor_id=ctx.principal_id if ctx is not None else "local",
+                source_client=ctx.source_client if ctx is not None else "mcp",
+                valid_from=now_iso,
+                supersedes_id=supersedes_id,
+                quarantine_reasons=tuple(q_reasons),
+                embedding=embedding,
+                entities=entity_tuples,
+                deduplicate=not bool(supersedes_id),
+            )
+        except PermissionError:
+            return _json_text(_enumeration_safe_denial())
 
         enrichment_status = "synced"
         consolidator = await get_session_consolidator()
-        if consolidator is not None and eff_tier != TrustTier.T3_QUARANTINED:
+        if (
+            consolidator is not None
+            and not saved_chunk.deduplicated
+            and eff_tier != TrustTier.T3_QUARANTINED
+        ):
             try:
                 await consolidator.enqueue(
                     tenant_id=tenant_id,
@@ -676,20 +773,25 @@ async def _handle_memory_save(arguments: dict[str, Any]) -> list[TextContent]:
                 "quarantined": saved_chunk.trust_tier == TrustTier.T3_QUARANTINED.value,
                 "redacted_count": redacted_count,
                 "enrichment_status": enrichment_status,
-                "deduplicated": False,
+                "deduplicated": bool(saved_chunk.deduplicated),
                 "quarantine_reasons": list(saved_chunk.quarantine_reasons),
             }
         )
 
+    local_supersedes_id = str(arguments.get("supersedes_id") or "").strip() or None
     store = await asyncio.to_thread(get_local_store)
-    saved = await asyncio.to_thread(
-        store.save_memory,
-        content,
-        scope=scope,
-        kind=kind,
-        tags=tags,
-        ctx=ctx,
-    )
+    try:
+        saved = await asyncio.to_thread(
+            store.save_memory,
+            content,
+            scope=scope,
+            kind=kind,
+            tags=tags,
+            ctx=ctx,
+            supersedes_id=local_supersedes_id,
+        )
+    except PermissionError:
+        return _json_text(_enumeration_safe_denial())
     return _json_text(
         {
             "memory_id": saved.memory_id,
@@ -744,6 +846,7 @@ async def _handle_memory_search(arguments: dict[str, Any]) -> list[TextContent]:
                 limit=limit,
                 kind=str(kind) if kind else None,
                 include_quarantined=False,
+                include_context=False,
             )
         )
         results = [

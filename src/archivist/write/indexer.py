@@ -292,10 +292,10 @@ async def index_file(filepath: str, hierarchical: bool = True) -> int:
     # INIT-038/SPEC-001 (SECFIND-022): screen file contents through MemoryFirewall
     # BEFORE chunking, embedding, FTS indexing, or graph entity creation so secrets
     # are redacted and prompt-injection files are quarantined.
-    from archivist.security.firewall import MemoryFirewall
+    from archivist.security.firewall import default_firewall
     from archivist.security.trust_tiers import TrustTier
 
-    fw_res = MemoryFirewall().scan(text, trust_tier=TrustTier.T2_EXTERNAL)
+    fw_res = default_firewall().scan(text, trust_tier=TrustTier.T2_EXTERNAL)
     text = fw_res.text
     _file_trust_tier = fw_res.trust_tier.value
     _file_quarantined = bool(fw_res.quarantined)

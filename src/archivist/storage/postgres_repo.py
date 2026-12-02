@@ -268,6 +268,12 @@ class PostgresRepository:
     def __init__(self, *, pool: asyncpg_module.Pool[Any] | None = None) -> None:
         self._pool: asyncpg_module.Pool[Any] | None = pool
         self._owns_pool: bool = pool is None
+        self._write_epoch: int = 0
+
+    @property
+    def write_epoch(self) -> int:
+        """Monotonic write generation incremented on every mutation (INIT-039/SPEC-002)."""
+        return self._write_epoch
 
     async def initialize(
         self,
@@ -327,6 +333,8 @@ class PostgresRepository:
         supersedes_id: str = "",
         quarantine_reasons: Sequence[str] = (),
         needles: Sequence[tuple[str, str]] | None = None,
+        entities: Sequence[tuple[str, str]] | None = None,
+        deduplicate: bool = False,
     ) -> ChunkRecord:
         tid, sid = validate_tenant_scope(tenant_id, scope_id)
         if not (content or "").strip():
@@ -366,6 +374,20 @@ class PostgresRepository:
                         f"Chunk id {cid!r} is suppressed and cannot be overwritten"
                     )
                 assert_monotonic_supersession(trust_tier, TrustTier(str(existing["trust_tier"])))
+            elif deduplicate and not supersedes_id:
+                dup = await conn.fetchrow(
+                    "SELECT * FROM v3_chunks "
+                    "WHERE tenant_id = $1 AND scope_id = $2 AND content_hash = $3 "
+                    "AND suppressed = 0 AND superseded_at IS NULL "
+                    "LIMIT 1",
+                    tid,
+                    sid,
+                    content_hash,
+                )
+                if dup is not None:
+                    from dataclasses import replace as _dc_replace
+
+                    return _dc_replace(_chunk_from_record(dup), deduplicated=True)
 
             if supersedes_id:
                 prev = await conn.fetchrow(
@@ -488,6 +510,28 @@ class PostgresRepository:
             elif existing is not None:
                 await conn.execute("DELETE FROM v3_chunk_vectors WHERE chunk_id = $1", cid)
 
+            # INIT-039/SPEC-002: fold deterministic entity upserts into the same atomic tx.
+            if entities and trust_tier != TrustTier.T3_QUARANTINED:
+                ent_rows = [
+                    (tid, sid, ename.strip(), (etype or "concept").strip(), now_iso, now_iso)
+                    for ename, etype in entities
+                    if (ename or "").strip()
+                ]
+                if ent_rows:
+                    await conn.executemany(
+                        """
+                        INSERT INTO v3_entities (
+                            tenant_id, scope_id, name, entity_type, mention_count,
+                            metadata_json, first_seen, last_seen
+                        ) VALUES ($1, $2, $3, $4, 1, '{}', $5, $6)
+                        ON CONFLICT (tenant_id, scope_id, name) DO UPDATE SET
+                            mention_count = v3_entities.mention_count + 1,
+                            last_seen = EXCLUDED.last_seen
+                        """,
+                        ent_rows,
+                    )
+
+        self._write_epoch += 1
         if row is None:
             raise RuntimeError(f"Inserted v3_chunks row {cid!r} not found")
         return _chunk_from_record(row)
@@ -677,6 +721,7 @@ class PostgresRepository:
                     tid,
                     sid,
                 )
+        self._write_epoch += 1
         return True
 
     # ------------------------------------------------------------------
@@ -957,6 +1002,7 @@ class PostgresRepository:
                 now_iso,
                 now_iso,
             )
+        self._write_epoch += 1
         if row is None:
             raise RuntimeError(f"Upserted entity {clean_name!r} not found")
         return _entity_from_record(row)
@@ -1058,6 +1104,7 @@ class PostgresRepository:
                 tid,
                 sid,
             )
+        self._write_epoch += 1
         if row is None:
             raise RuntimeError(f"Inserted fact {fid} not found")
         return _fact_from_record(row)
@@ -1234,6 +1281,7 @@ class PostgresRepository:
                 tid,
                 sid,
             )
+        self._write_epoch += 1
         if row is None:
             raise RuntimeError(f"Inserted relationship {rid} not found")
         return _rel_from_record(row)
@@ -1954,6 +2002,7 @@ class PostgresRepository:
                 tid,
                 sid,
             )
+        self._write_epoch += 1
 
     async def apply_consolidation_batch(
         self, plan: ConsolidationBatchWritePlan
@@ -2346,6 +2395,7 @@ class PostgresRepository:
                 if stats.completed_queue_rows != len(q_ids):
                     raise RuntimeError("consolidation_lease_lost_on_commit")
 
+        self._write_epoch += 1
         return stats
 
     async def invalidate_fact(
@@ -2379,6 +2429,7 @@ class PostgresRepository:
                 eff_invalid,
                 fact_id,
             )
+        self._write_epoch += 1
         return True
 
     async def invalidate_relationship(
@@ -2412,4 +2463,5 @@ class PostgresRepository:
                 eff_invalid,
                 relationship_id,
             )
+        self._write_epoch += 1
         return True

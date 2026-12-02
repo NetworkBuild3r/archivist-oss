@@ -112,12 +112,13 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memory_chunks_fts USING fts5(
 );
 
 CREATE TABLE IF NOT EXISTS entities (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    tenant_id   TEXT NOT NULL DEFAULT 'local',
-    scope_id    TEXT NOT NULL,
-    name        TEXT NOT NULL,
-    entity_type TEXT NOT NULL DEFAULT 'concept',
-    created_at  TEXT NOT NULL,
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    tenant_id     TEXT NOT NULL DEFAULT 'local',
+    scope_id      TEXT NOT NULL,
+    name          TEXT NOT NULL,
+    entity_type   TEXT NOT NULL DEFAULT 'concept',
+    mention_count INTEGER NOT NULL DEFAULT 1,
+    created_at    TEXT NOT NULL,
     UNIQUE(tenant_id, scope_id, name)
 );
 
@@ -272,6 +273,15 @@ class LocalMemoryStore:
 
             # Initialize core tables BEFORE metadata check (does NOT touch vector index yet).
             self._write_conn.executescript(_LOCAL_SCHEMA_SQL)
+            # Idempotent migration for pre-existing local DBs without mention_count (INIT-039/SPEC-002).
+            ent_cols = {
+                str(r["name"])
+                for r in self._write_conn.execute("PRAGMA table_info(entities)").fetchall()
+            }
+            if "mention_count" not in ent_cols:
+                self._write_conn.execute(
+                    "ALTER TABLE entities ADD COLUMN mention_count INTEGER NOT NULL DEFAULT 1"
+                )
             self._write_conn.commit()
 
             # Check legacy chunk_vectors_f32 dimension if archivist_meta is absent.
@@ -508,10 +518,14 @@ class LocalMemoryStore:
 
             if supersedes_id:
                 prev_row = wconn.execute(
-                    "SELECT trust_tier FROM memory_chunks WHERE id = ? AND scope_id = ?",
-                    (supersedes_id, scope),
+                    "SELECT scope_id, trust_tier FROM memory_chunks WHERE id = ?",
+                    (supersedes_id,),
                 ).fetchone()
                 if prev_row is not None:
+                    if str(prev_row["scope_id"]) != scope:
+                        raise PermissionError(
+                            f"Cannot supersede chunk '{supersedes_id}' belonging to a different scope"
+                        )
                     assert_monotonic_supersession(
                         effective_tier,
                         TrustTier(str(prev_row["trust_tier"])),
@@ -610,12 +624,20 @@ class LocalMemoryStore:
                     if effective_tier != TrustTier.T3_QUARANTINED:
                         from archivist.write.pre_extractor import extract_index_entities
 
-                        for ent in extract_index_entities(sanitized, tags=tag_list, limit=12):
-                            wconn.execute(
-                                "INSERT OR IGNORE INTO entities "
-                                "(tenant_id, scope_id, name, entity_type, created_at) "
-                                "VALUES ('local', ?, ?, ?, ?)",
-                                (scope, ent["name"], ent["type"], now_iso),
+                        ent_rows = [
+                            (scope, ent["name"], ent["type"], now_iso)
+                            for ent in extract_index_entities(
+                                sanitized, tags=tag_list, limit=12, already_screened=True
+                            )
+                        ]
+                        if ent_rows:
+                            wconn.executemany(
+                                "INSERT INTO entities "
+                                "(tenant_id, scope_id, name, entity_type, mention_count, created_at) "
+                                "VALUES ('local', ?, ?, ?, 1, ?) "
+                                "ON CONFLICT (tenant_id, scope_id, name) DO UPDATE SET "
+                                "mention_count = entities.mention_count + 1",
+                                ent_rows,
                             )
                     self.vector_index.upsert(wconn, mid, vec, scope_id=scope)
                     if pre_commit_hook is not None:
@@ -652,7 +674,7 @@ class LocalMemoryStore:
         with self._write_lock:
             wconn = self._require_write_conn()
             existing = wconn.execute(
-                "SELECT id, scope_id, content, tags_json FROM memory_chunks WHERE id = ?",
+                "SELECT id, scope_id, content, tags_json, suppressed FROM memory_chunks WHERE id = ?",
                 (memory_id,),
             ).fetchone()
             if existing is None:
@@ -661,6 +683,7 @@ class LocalMemoryStore:
             existing_scope = str(existing["scope_id"])
             existing_content = str(existing["content"] or "")
             existing_tags = json.loads(existing["tags_json"] or "[]")
+            was_active = not bool(existing["suppressed"])
             now_iso = datetime.now(UTC).isoformat()
             try:
                 with wconn:
@@ -685,33 +708,43 @@ class LocalMemoryStore:
                             "WHERE id = ?",
                             (reason or "user_suppressed", now_iso, memory_id),
                         )
-                    # Prune orphaned entities from the forgotten chunk so suppressed/deleted
-                    # tokens never linger as zombies in archivist://index/* (INIT-036/SPEC-005).
-                    from archivist.write.pre_extractor import extract_index_entities
+                    # O(1) refcounted entity cleanup (INIT-039/SPEC-002): replaces O(N) full-table
+                    # instr(lower(content), ?) scans per entity.
+                    if was_active and existing_content:
+                        from archivist.write.pre_extractor import extract_index_entities
 
-                    forgotten_ents = extract_index_entities(
-                        existing_content,
-                        tags=[str(t) for t in existing_tags]
-                        if isinstance(existing_tags, list)
-                        else None,
-                        limit=12,
-                    )
-                    for ent in forgotten_ents:
-                        low_name = ent["name"].lower()
-                        still_ref = wconn.execute(
-                            "SELECT 1 FROM memory_chunks "
-                            "WHERE scope_id = ? AND suppressed = 0 AND expired_at IS NULL "
-                            "AND trust_tier != ? "
-                            "AND (instr(lower(content), ?) > 0 OR instr(lower(tags_json), ?) > 0) "
-                            "LIMIT 1",
-                            (existing_scope, TrustTier.T3_QUARANTINED.value, low_name, low_name),
-                        ).fetchone()
-                        if still_ref is None:
+                        forgotten_ents = extract_index_entities(
+                            existing_content,
+                            tags=[str(t) for t in existing_tags]
+                            if isinstance(existing_tags, list)
+                            else None,
+                            limit=12,
+                        )
+                        for ent in forgotten_ents:
+                            ename = ent["name"]
+                            wconn.execute(
+                                "UPDATE entities SET mention_count = MAX(mention_count - 1, 0) "
+                                "WHERE tenant_id = 'local' AND scope_id = ? AND name = ?",
+                                (existing_scope, ename),
+                            )
                             wconn.execute(
                                 "DELETE FROM entities "
-                                "WHERE tenant_id = 'local' AND scope_id = ? AND lower(name) = ?",
-                                (existing_scope, low_name),
+                                "WHERE tenant_id = 'local' AND scope_id = ? AND name = ? "
+                                "AND mention_count <= 0",
+                                (existing_scope, ename),
                             )
+                    # If 0 active non-quarantined chunks remain in this scope, clear any orphaned entities.
+                    rem = wconn.execute(
+                        "SELECT 1 FROM memory_chunks "
+                        "WHERE scope_id = ? AND suppressed = 0 AND expired_at IS NULL "
+                        "AND trust_tier != ? LIMIT 1",
+                        (existing_scope, TrustTier.T3_QUARANTINED.value),
+                    ).fetchone()
+                    if rem is None:
+                        wconn.execute(
+                            "DELETE FROM entities WHERE tenant_id = 'local' AND scope_id = ?",
+                            (existing_scope,),
+                        )
                 self.vector_index.on_commit()
             except Exception:
                 self.vector_index.on_rollback()

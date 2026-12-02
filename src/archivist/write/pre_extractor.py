@@ -344,11 +344,16 @@ def extract_index_entities(
     *,
     tags: list[str] | tuple[str, ...] | None = None,
     limit: int = 12,
+    already_screened: bool = False,
 ) -> list[dict[str, str]]:
-    """Extract sanitized, deterministic entities/topics for zero-LLM indexing (INIT-036/SPEC-005)."""
+    """Extract sanitized, deterministic entities/topics for zero-LLM indexing (INIT-036/SPEC-005).
+
+    Set ``already_screened=True`` only when the caller has already verified
+    ``not default_firewall().scan(text).quarantined`` on *text* (INIT-039/SPEC-001).
+    """
     from archivist.security.firewall import default_firewall, sanitize_index_label
 
-    if text and default_firewall().scan(text).quarantined:
+    if not already_screened and text and default_firewall().scan(text).quarantined:
         return []
 
     candidates: list[tuple[str, str]] = []
@@ -363,7 +368,7 @@ def extract_index_entities(
     seen: set[str] = set()
     cleaned: list[dict[str, str]] = []
     for raw_name, etype in candidates:
-        safe = sanitize_index_label(raw_name, max_len=60)
+        safe = sanitize_index_label(raw_name, max_len=60, skip_firewall=already_screened)
         if not safe:
             continue
         key = safe.lower()
