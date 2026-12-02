@@ -186,6 +186,7 @@ class ChunkRecord:
     content_hash: str = ""
     token_count: int = 0
     updated_at: str = ""
+    deduplicated: bool = False
 
     def to_retrieval_dict(self, *, score: float = 0.0, source_channel: str = "") -> dict[str, Any]:
         """Convert to canonical retrieval/packer dictionary shape."""
@@ -362,8 +363,10 @@ class StorageRepository(Protocol):
         supersedes_id: str = "",
         quarantine_reasons: Sequence[str] = (),
         needles: Sequence[tuple[str, str]] | None = None,
+        entities: Sequence[tuple[str, str]] | None = None,
+        deduplicate: bool = False,
     ) -> ChunkRecord:
-        """Persist chunk, FTS entry, vector, and needle tokens atomically."""
+        """Persist chunk, FTS entry, vector, needle tokens, and optional entities atomically."""
         ...
 
     async def delete_or_suppress_chunk(

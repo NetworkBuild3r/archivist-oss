@@ -617,6 +617,40 @@ def _is_exempt_token(token: str) -> bool:
     return any(pat.match(stripped) is not None for pat in _EXEMPT_PATTERNS)
 
 
+_SHARED_RULES: tuple[_CompiledRule, ...] | None = None
+_SHARED_SECRET_SET: Any | None = None
+_SHARED_INJECTION_SET: Any | None = None
+
+
+def _get_compiled_firewall_sets() -> tuple[tuple[_CompiledRule, ...], Any, Any]:
+    """Compile RE2 secret/injection rules and SearchSets once per process (INIT-039/SPEC-001)."""
+    global _SHARED_RULES, _SHARED_SECRET_SET, _SHARED_INJECTION_SET
+    if _SHARED_RULES is None or _SHARED_SECRET_SET is None or _SHARED_INJECTION_SET is None:
+        rules = tuple(
+            _CompiledRule(
+                name=name,
+                category=category,
+                regex=re2.compile(pattern),
+                validator=validator,
+            )
+            for name, category, pattern, validator in _RAW_SECRET_RULES
+        )
+        secret_set = re2.Set.SearchSet()
+        for _, _, pattern, _ in _RAW_SECRET_RULES:
+            secret_set.Add(pattern)
+        secret_set.Compile()
+
+        injection_set = re2.Set.SearchSet()
+        for _, compiled_re in _INJECTION_RULES:
+            injection_set.Add(compiled_re.pattern)
+        injection_set.Compile()
+
+        _SHARED_RULES = rules
+        _SHARED_SECRET_SET = secret_set
+        _SHARED_INJECTION_SET = injection_set
+    return _SHARED_RULES, _SHARED_SECRET_SET, _SHARED_INJECTION_SET
+
+
 class MemoryFirewall:
     """Linear-time ``google-re2`` Memory Firewall for Archivist write & read paths."""
 
@@ -628,25 +662,7 @@ class MemoryFirewall:
     ) -> None:
         self.policy = policy if isinstance(policy, FirewallPolicy) else FirewallPolicy(str(policy))
         self.max_input_bytes = max(1024, int(max_input_bytes))
-        self._rules: tuple[_CompiledRule, ...] = tuple(
-            _CompiledRule(
-                name=name,
-                category=category,
-                regex=re2.compile(pattern),
-                validator=validator,
-            )
-            for name, category, pattern, validator in _RAW_SECRET_RULES
-        )
-        # Single RE2 multi-pattern pre-screen set so clean writes take 1 linear pass (<0.3ms).
-        self._secret_set = re2.Set.SearchSet()
-        for _, _, pattern, _ in _RAW_SECRET_RULES:
-            self._secret_set.Add(pattern)
-        self._secret_set.Compile()
-
-        self._injection_set = re2.Set.SearchSet()
-        for _, compiled_re in _INJECTION_RULES:
-            self._injection_set.Add(compiled_re.pattern)
-        self._injection_set.Compile()
+        self._rules, self._secret_set, self._injection_set = _get_compiled_firewall_sets()
 
     def _cap_input(self, text: str) -> tuple[str, bool]:
         raw = text.encode("utf-8")
@@ -924,7 +940,9 @@ _CONTROL_WS_RE = re2.compile(r"[\x00-\x1f\x7f\r\n\t]+")
 _MULTI_SPACE_RE = re2.compile(r" {2,}")
 
 
-def sanitize_index_label(value: str, *, max_len: int = 80) -> str | None:
+def sanitize_index_label(
+    value: str, *, max_len: int = 80, skip_firewall: bool = False
+) -> str | None:
     """Sanitize a short index label (entity name, tag, or L0 summary) (INIT-036/SPEC-003).
 
     - Strips invisible Unicode steganography characters and collapses control whitespace.
@@ -932,14 +950,19 @@ def sanitize_index_label(value: str, *, max_len: int = 80) -> str | None:
       is detected so adversarial directives never appear verbatim in any index surface.
     - Redacts any secret/PII match, escapes embedded ``<archivist_memory`` tags, and
       bounds length to *max_len*.
+    - Set ``skip_firewall=True`` only for substrings of text that just exited
+      :class:`MemoryFirewall` clean (INIT-039/SPEC-001).
     """
     raw = str(value or "")
     if not raw.strip():
         return None
-    fw_res = default_firewall().scan(raw, trust_tier=TrustTier.T1_AGENT)
-    if fw_res.quarantined:
-        return None
-    cleaned = _escape_memory_body(fw_res.text)
+    if skip_firewall:
+        cleaned = _escape_memory_body(raw)
+    else:
+        fw_res = default_firewall().scan(raw, trust_tier=TrustTier.T1_AGENT)
+        if fw_res.quarantined:
+            return None
+        cleaned = _escape_memory_body(fw_res.text)
     cleaned = str(_CONTROL_WS_RE.sub(" ", cleaned))
     cleaned = str(_MULTI_SPACE_RE.sub(" ", cleaned)).strip().strip("\"'`")
     if not cleaned:

@@ -77,6 +77,14 @@ def _composite_vector_scope(tenant_id: str, scope_id: str) -> str:
 
 
 def _chunk_from_row(row: sqlite3.Row) -> ChunkRecord:
+    raw_tags = row["tags_json"]
+    tags: tuple[str, ...] = (
+        () if (not raw_tags or raw_tags == "[]") else tuple(json.loads(raw_tags))
+    )
+    raw_qr = row["quarantine_reasons_json"]
+    quarantine_reasons: tuple[str, ...] = (
+        () if (not raw_qr or raw_qr == "[]") else tuple(json.loads(raw_qr))
+    )
     return ChunkRecord(
         id=str(row["id"]),
         tenant_id=str(row["tenant_id"]),
@@ -85,7 +93,7 @@ def _chunk_from_row(row: sqlite3.Row) -> ChunkRecord:
         l0=str(row["l0"] or ""),
         l1=str(row["l1"] or ""),
         kind=str(row["kind"] or "fact"),
-        tags=tuple(json.loads(row["tags_json"] or "[]")),
+        tags=tags,
         trust_tier=str(row["trust_tier"] or TrustTier.T1_AGENT.value),
         actor_id=str(row["actor_id"] or "local"),
         source_client=str(row["source_client"] or "unknown"),
@@ -97,7 +105,7 @@ def _chunk_from_row(row: sqlite3.Row) -> ChunkRecord:
         supersedes_id=str(row["supersedes_id"] or ""),
         suppressed=bool(row["suppressed"]),
         suppress_reason=str(row["suppress_reason"] or ""),
-        quarantine_reasons=tuple(json.loads(row["quarantine_reasons_json"] or "[]")),
+        quarantine_reasons=quarantine_reasons,
         content_hash=str(row["content_hash"] or ""),
         token_count=int(row["token_count"] or 0),
         updated_at=str(row["updated_at"] or ""),
@@ -272,6 +280,8 @@ class SqliteRepository:
         self._read_lock = threading.RLock()
         self._write_conn: sqlite3.Connection | None = None
         self._read_conn: sqlite3.Connection | None = None
+        self._write_epoch: int = 0
+        self._graph_scopes: set[tuple[str, str]] = set()
         sidecar = (
             self.db_path.with_suffix(".repo.usearch") if self._vector_backend == "usearch" else None
         )
@@ -281,6 +291,17 @@ class SqliteRepository:
             index_path=sidecar,
             quantization=self._quantization,
         )
+
+    @property
+    def write_epoch(self) -> int:
+        """Monotonic write generation incremented on every mutation (INIT-039/SPEC-002)."""
+        return self._write_epoch
+
+    def has_graph_data_for_scopes(self, tenant_id: str, scopes: Sequence[str]) -> bool:
+        """O(1) check whether any requested scope has facts or relationships (INIT-039/SPEC-003)."""
+        if not self._graph_scopes:
+            return False
+        return any((tenant_id, s) in self._graph_scopes for s in scopes)
 
     def initialize_sync(self) -> list[str]:
         """Open SQLite WAL connections, apply forward migrations, and init vector index."""
@@ -309,6 +330,13 @@ class SqliteRepository:
         rconn.execute("PRAGMA query_only=ON")
         rconn.execute("PRAGMA busy_timeout=5000")
         self._read_conn = rconn
+        # Seed O(1) graph-presence tracker from persisted facts/relationships (INIT-039/SPEC-003).
+        graph_rows = rconn.execute(
+            "SELECT DISTINCT tenant_id, scope_id FROM v3_facts "
+            "UNION "
+            "SELECT DISTINCT tenant_id, scope_id FROM v3_relationships"
+        ).fetchall()
+        self._graph_scopes = {(str(r["tenant_id"]), str(r["scope_id"])) for r in graph_rows}
         return applied
 
     async def initialize(self) -> list[str]:
@@ -370,6 +398,8 @@ class SqliteRepository:
         supersedes_id: str,
         quarantine_reasons: Sequence[str],
         needles: Sequence[tuple[str, str]] | None,
+        entities: Sequence[tuple[str, str]] | None = None,
+        deduplicate: bool = False,
     ) -> ChunkRecord:
         tid, sid = validate_tenant_scope(tenant_id, scope_id)
         if not (content or "").strip():
@@ -406,6 +436,18 @@ class SqliteRepository:
                         f"Chunk id {cid!r} is suppressed and cannot be overwritten"
                     )
                 assert_monotonic_supersession(trust_tier, TrustTier(str(existing["trust_tier"])))
+            elif deduplicate and not supersedes_id:
+                dup = wconn.execute(
+                    "SELECT * FROM v3_chunks "
+                    "WHERE tenant_id = ? AND scope_id = ? AND content_hash = ? "
+                    "AND suppressed = 0 AND superseded_at IS NULL "
+                    "LIMIT 1",
+                    (tid, sid, content_hash),
+                ).fetchone()
+                if dup is not None:
+                    from dataclasses import replace as _dc_replace
+
+                    return _dc_replace(_chunk_from_row(dup), deduplicated=True)
 
             if supersedes_id:
                 prev = wconn.execute(
@@ -507,8 +549,37 @@ class SqliteRepository:
                     elif existing is not None:
                         self.vector_index.delete(wconn, cid)
 
+                    # INIT-039/SPEC-002: fold deterministic entity upserts into the same atomic tx.
+                    if entities and trust_tier != TrustTier.T3_QUARANTINED:
+                        ent_rows = [
+                            (
+                                tid,
+                                sid,
+                                ename.strip(),
+                                (etype or "concept").strip(),
+                                now_iso,
+                                now_iso,
+                            )
+                            for ename, etype in entities
+                            if (ename or "").strip()
+                        ]
+                        if ent_rows:
+                            wconn.executemany(
+                                """
+                                INSERT INTO v3_entities (
+                                    tenant_id, scope_id, name, entity_type, mention_count,
+                                    metadata_json, first_seen, last_seen
+                                ) VALUES (?, ?, ?, ?, 1, '{}', ?, ?)
+                                ON CONFLICT (tenant_id, scope_id, name) DO UPDATE SET
+                                    mention_count = v3_entities.mention_count + 1,
+                                    last_seen = excluded.last_seen
+                                """,
+                                ent_rows,
+                            )
+
                     row = wconn.execute("SELECT * FROM v3_chunks WHERE id = ?", (cid,)).fetchone()
                 self.vector_index.on_commit()
+                self._write_epoch += 1
             except Exception:
                 self.vector_index.on_rollback()
                 raise
@@ -538,6 +609,8 @@ class SqliteRepository:
         supersedes_id: str = "",
         quarantine_reasons: Sequence[str] = (),
         needles: Sequence[tuple[str, str]] | None = None,
+        entities: Sequence[tuple[str, str]] | None = None,
+        deduplicate: bool = False,
     ) -> ChunkRecord:
         return await asyncio.to_thread(
             self._upsert_chunk_sync,
@@ -559,6 +632,8 @@ class SqliteRepository:
             supersedes_id=supersedes_id,
             quarantine_reasons=quarantine_reasons,
             needles=needles,
+            entities=entities,
+            deduplicate=deduplicate,
         )
 
     # ------------------------------------------------------------------
@@ -716,6 +791,7 @@ class SqliteRepository:
                             (tid, sid),
                         )
                 self.vector_index.on_commit()
+                self._write_epoch += 1
             except Exception:
                 self.vector_index.on_rollback()
                 raise
@@ -1108,6 +1184,7 @@ class SqliteRepository:
                     "SELECT * FROM v3_entities WHERE tenant_id = ? AND scope_id = ? AND name = ?",
                     (tid, sid, clean_name),
                 ).fetchone()
+            self._write_epoch += 1
         if row is None:
             raise RuntimeError(f"Upserted entity {clean_name!r} not found")
         return _entity_from_row(row)
@@ -1225,6 +1302,8 @@ class SqliteRepository:
                     "WHERE f.id = ? AND f.tenant_id = ? AND f.scope_id = ?",
                     (fid, tid, sid),
                 ).fetchone()
+            self._graph_scopes.add((tid, sid))
+            self._write_epoch += 1
         if row is None:
             raise RuntimeError(f"Inserted fact {fid} not found")
         return _fact_from_row(row)
@@ -1420,6 +1499,8 @@ class SqliteRepository:
                     "WHERE r.id = ? AND r.tenant_id = ? AND r.scope_id = ?",
                     (rid, tid, sid),
                 ).fetchone()
+            self._graph_scopes.add((tid, sid))
+            self._write_epoch += 1
         if row is None:
             raise RuntimeError(f"Inserted relationship {rid} not found")
         return _rel_from_row(row)
@@ -1627,6 +1708,132 @@ class SqliteRepository:
             as_of=as_of,
             valid_at=valid_at,
             include_quarantined=include_quarantined,
+        )
+
+    def _recall_hybrid_sync(
+        self,
+        *,
+        query: str,
+        query_vector: Sequence[float] | None,
+        needles: Sequence[str],
+        tenant_id: str,
+        scopes: Sequence[str],
+        recall_limit: int,
+        as_of: str | None,
+        valid_at: str | None,
+        include_quarantined: bool,
+        kind: str | None,
+        enable_graph: bool,
+        seed_terms: Sequence[str],
+        graph_max_hops: int,
+        graph_limit: int,
+        run_graph_inline: bool,
+    ) -> tuple[list[ChunkHit], list[ChunkHit], list[ChunkHit], GraphNeighborhood]:
+        """Execute vector + FTS + needle + conditional graph inside ONE lock (INIT-039/SPEC-003)."""
+        with self._read_lock:
+            vec_hits = (
+                self._search_vector_sync(
+                    query_vector,
+                    tenant_id=tenant_id,
+                    scopes=scopes,
+                    limit=recall_limit,
+                    as_of=as_of,
+                    valid_at=valid_at,
+                    include_quarantined=include_quarantined,
+                    kind=kind,
+                )
+                if query_vector
+                else []
+            )
+            fts_hits = self._search_fts_sync(
+                query,
+                tenant_id=tenant_id,
+                scopes=scopes,
+                limit=recall_limit,
+                as_of=as_of,
+                valid_at=valid_at,
+                include_quarantined=include_quarantined,
+                kind=kind,
+            )
+            needle_hits = (
+                self._search_needles_sync(
+                    needles,
+                    tenant_id=tenant_id,
+                    scopes=scopes,
+                    limit=recall_limit,
+                    as_of=as_of,
+                    valid_at=valid_at,
+                    include_quarantined=include_quarantined,
+                    kind=kind,
+                )
+                if needles
+                else []
+            )
+            neighborhood = GraphNeighborhood(entities=[], facts=[], relationships=[])
+            if (
+                run_graph_inline
+                and enable_graph
+                and self.has_graph_data_for_scopes(tenant_id, scopes)
+            ):
+                seed_chunk_ids: list[str] = []
+                seen_seed: set[str] = set()
+                for hit_list in (needle_hits, vec_hits, fts_hits):
+                    for hit in hit_list[:8]:
+                        if hit.chunk.id not in seen_seed:
+                            seen_seed.add(hit.chunk.id)
+                            seed_chunk_ids.append(hit.chunk.id)
+                if seed_chunk_ids or seed_terms:
+                    neighborhood = self._query_graph_neighborhood_sync(
+                        tenant_id=tenant_id,
+                        scopes=scopes,
+                        seed_entity_ids=(),
+                        seed_terms=seed_terms,
+                        seed_chunk_ids=seed_chunk_ids,
+                        max_hops=graph_max_hops,
+                        limit=graph_limit,
+                        as_of=as_of,
+                        valid_at=valid_at,
+                        include_quarantined=include_quarantined,
+                    )
+        return vec_hits, fts_hits, needle_hits, neighborhood
+
+    async def recall_hybrid(
+        self,
+        *,
+        query: str,
+        query_vector: Sequence[float] | None,
+        needles: Sequence[str],
+        tenant_id: str,
+        scopes: Sequence[str],
+        recall_limit: int,
+        as_of: str | None = None,
+        valid_at: str | None = None,
+        include_quarantined: bool = False,
+        kind: str | None = None,
+        enable_graph: bool = True,
+        seed_terms: Sequence[str] = (),
+        graph_max_hops: int = 2,
+        graph_limit: int = 24,
+        run_graph_inline: bool = True,
+    ) -> tuple[list[ChunkHit], list[ChunkHit], list[ChunkHit], GraphNeighborhood]:
+        """Single-thread-hop, single-lock fused hybrid recall for SQLite (INIT-039/SPEC-003)."""
+        return await asyncio.to_thread(
+            self._recall_hybrid_sync,
+            query=query,
+            query_vector=query_vector,
+            needles=needles,
+            tenant_id=tenant_id,
+            scopes=scopes,
+            recall_limit=recall_limit,
+            as_of=as_of,
+            valid_at=valid_at,
+            include_quarantined=include_quarantined,
+            kind=kind,
+            enable_graph=enable_graph,
+            seed_terms=seed_terms,
+            graph_max_hops=graph_max_hops,
+            graph_limit=graph_limit,
+            run_graph_inline=run_graph_inline,
         )
 
     # ------------------------------------------------------------------
@@ -2235,6 +2442,7 @@ class SqliteRepository:
                     (l0, l1, now_iso, chunk_id, tid, sid),
                 )
                 self._refresh_fts_row_sync(wconn, chunk_id, tid, sid)
+            self._write_epoch += 1
 
     async def update_chunk_summaries(
         self,
@@ -2626,6 +2834,10 @@ class SqliteRepository:
                     if stats.completed_queue_rows != len(q_ids):
                         raise RuntimeError("consolidation_lease_lost_on_commit")
 
+            if stats.facts_upserted > 0 or stats.relationships_upserted > 0:
+                self._graph_scopes.add((tid, sid))
+            self._write_epoch += 1
+
         return stats
 
     async def apply_consolidation_batch(
@@ -2661,6 +2873,7 @@ class SqliteRepository:
                     "WHERE id = ?",
                     (now_iso, eff_invalid, fact_id),
                 )
+            self._write_epoch += 1
         return True
 
     async def invalidate_fact(
@@ -2709,6 +2922,7 @@ class SqliteRepository:
                     "invalid_at = COALESCE(NULLIF(invalid_at, ''), ?) WHERE id = ?",
                     (now_iso, eff_invalid, relationship_id),
                 )
+            self._write_epoch += 1
         return True
 
     async def invalidate_relationship(

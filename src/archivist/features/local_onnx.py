@@ -381,6 +381,9 @@ class LocalOnnxRuntime:
         # Always verify expected SHA-256 even if fastembed is missing/fails later.
         self._verify_embed_artifact(require_present=False)
 
+        if self._fell_back_to_hash:
+            return [_deterministic_hash_embed(t, self.config.vector_dim) for t in texts]
+
         if importlib.util.find_spec("fastembed") is None:
             self._fell_back_to_hash = True
             return [_deterministic_hash_embed(t, self.config.vector_dim) for t in texts]

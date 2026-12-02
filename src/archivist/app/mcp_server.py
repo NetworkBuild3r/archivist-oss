@@ -39,7 +39,7 @@ from archivist.app.handlers.v3_resources import (
     get_prompt_by_name,
     get_resource_templates,
     get_static_resources,
-    read_resource_uri,
+    read_resource_uri_async,
 )
 
 logger = logging.getLogger("archivist.mcp")
@@ -154,7 +154,7 @@ def create_mcp_server(name: str = "archivist") -> Server:
         t0 = time.monotonic()
         ctx = get_request_context()
         try:
-            return await asyncio.to_thread(read_resource_uri, uri)
+            return await read_resource_uri_async(uri)
         finally:
             dur = round((time.monotonic() - t0) * 1000.0, 1)
             logger.info(

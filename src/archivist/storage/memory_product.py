@@ -979,10 +979,10 @@ async def import_scope(
     # INIT-038/SPEC-003 (SECFIND-025): screen every imported chunk through
     # MemoryFirewall before opening a write transaction — reject quarantined
     # prompt-injection payloads and redact secrets before persistence.
-    from archivist.security.firewall import MemoryFirewall
+    from archivist.security.firewall import default_firewall
     from archivist.security.trust_tiers import TrustTier
 
-    fw = MemoryFirewall()
+    fw = default_firewall()
     screened_chunks: list[dict[str, Any]] = []
     for chunk in chunks:
         raw_text = str(chunk.get("text") or "")

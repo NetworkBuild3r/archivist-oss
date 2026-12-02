@@ -25,6 +25,7 @@ import inspect
 import logging
 import math
 import time
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -32,7 +33,11 @@ from typing import Any
 
 from archivist.retrieval.context_packer import PackedContext, pack_context
 from archivist.retrieval.temporal_parser import ParsedTemporalQuery, parse_temporal_query
-from archivist.security.firewall import FirewallPolicy, MemoryFirewall, frame_memories
+from archivist.security.firewall import (
+    MemoryFirewall,
+    default_firewall,
+    frame_memories,
+)
 from archivist.security.trust_tiers import TrustTier
 from archivist.storage.repository import (
     ChunkHit,
@@ -66,6 +71,7 @@ class RetrievalRequest:
     graph_max_hops: int = 2
     tier_policy: str = "adaptive"
     abstention_threshold: float = 0.008
+    include_context: bool = True
 
 
 @dataclass
@@ -173,19 +179,81 @@ class UnifiedRetrievalPipeline:
         rerank_max_tokens: int = 256,
         needle_boost: float = 0.03,
         graph_weight: float = 0.014,
+        cache_max_entries: int = 256,
+        cache_ttl_s: float = 30.0,
     ) -> None:
         self.repository = repository
         self.embed_fn = embed_fn
         self.rerank_fn = rerank_fn
-        self.firewall = firewall or MemoryFirewall(policy=FirewallPolicy.REDACT)
+        self.firewall = firewall or default_firewall()
         self.rrf_k = float(rrf_k)
         self.rerank_top_k = max(2, int(rerank_top_k))
         self.rerank_max_tokens = max(64, int(rerank_max_tokens))
         self.needle_boost = float(needle_boost)
         self.graph_weight = float(graph_weight)
+        self._cache_max_entries = max(0, int(cache_max_entries))
+        self._cache_ttl_s = max(0.0, float(cache_ttl_s))
+        self._result_cache: OrderedDict[tuple[Any, ...], tuple[float, RetrievalResponse]] = (
+            OrderedDict()
+        )
+        self._embed_cache: OrderedDict[str, list[float]] = OrderedDict()
+
+    def clear_cache(self) -> None:
+        """Clear in-process retrieval and query-embedding caches."""
+        self._result_cache.clear()
+        self._embed_cache.clear()
+
+    def _build_cache_key(self, request: RetrievalRequest) -> tuple[Any, ...] | None:
+        """Build a security-strict cache key bound to repository write_epoch (INIT-039/SPEC-003).
+
+        Returns ``None`` (disabling cache) if the repository does not expose a
+        monotonic ``write_epoch`` or caching is configured off (fail-closed).
+        """
+        if self._cache_max_entries <= 0 or self._cache_ttl_s <= 0.0:
+            return None
+        repo_epoch = getattr(self.repository, "write_epoch", None)
+        if not isinstance(repo_epoch, int):
+            return None
+        return (
+            repo_epoch,
+            request.tenant_id,
+            tuple(sorted(str(s) for s in request.scopes)),
+            request.query,
+            int(request.max_tokens),
+            int(request.limit),
+            request.as_of or "",
+            request.valid_at or "",
+            str(request.reference_time or ""),
+            request.kind or "",
+            bool(request.include_quarantined),
+            bool(request.enable_graph),
+            int(request.graph_max_hops),
+            request.tier_policy,
+            bool(request.include_context),
+            float(request.abstention_threshold),
+        )
+
+    async def _embed_query_cached(self, query: str) -> Sequence[float]:
+        """Compute or reuse cached query embedding (bounded 128-entry LRU)."""
+        if self.embed_fn is None:
+            return ()
+        cached = self._embed_cache.get(query)
+        if cached is not None:
+            self._embed_cache.move_to_end(query)
+            return cached
+        q_vec = await _invoke_maybe_async(self.embed_fn, query)
+        if not q_vec:
+            return ()
+        vec_list = list(q_vec)
+        self._embed_cache[query] = vec_list
+        if len(self._embed_cache) > 128:
+            self._embed_cache.popitem(last=False)
+        return vec_list
 
     def _sanitize_rendered_text(self, text: str, trust_tier: str) -> str:
         """Defense-in-depth firewall redaction on rendered graph/chunk strings."""
+        if not text:
+            return text
         try:
             tier = TrustTier(trust_tier)
         except ValueError:
@@ -193,10 +261,68 @@ class UnifiedRetrievalPipeline:
         fw = self.firewall.scan(text, trust_tier=tier)
         return fw.text
 
+    def _batch_graph_fields_clean(self, neighborhood: GraphNeighborhood) -> bool:
+        """Single-pass firewall pre-screen over all graph fields (INIT-039/SPEC-001).
+
+        Avoids 5*facts + 4*rels separate firewall scans on the common clean path;
+        falls back to per-field redaction if anything matches.
+        """
+        parts: list[str] = []
+        for fact in neighborhood.facts:
+            for val in (
+                fact.fact_text,
+                fact.entity_name,
+                fact.subject,
+                fact.predicate,
+                fact.object,
+            ):
+                if val:
+                    parts.append(val)
+        for rel in neighborhood.relationships:
+            for val in (rel.source_name, rel.target_name, rel.relation_type, rel.evidence):
+                if val:
+                    parts.append(val)
+        if not parts:
+            return True
+        combined = "\n".join(parts)
+        res = self.firewall.scan(combined, trust_tier=TrustTier.T2_EXTERNAL)
+        return res.redacted_count == 0 and not res.quarantined
+
     async def retrieve(self, request: RetrievalRequest) -> RetrievalResponse:
         """Execute the full 4-stage retrieval pipeline with zero read-time LLM calls."""
         t_start = time.perf_counter()
         timings: dict[str, float] = {}
+
+        # Security-strict, write-epoch-bound LRU cache lookup (INIT-039/SPEC-003).
+        cache_key = self._build_cache_key(request)
+        if cache_key is not None:
+            entry = self._result_cache.get(cache_key)
+            if entry is not None:
+                cached_at, cached_resp = entry
+                if (time.monotonic() - cached_at) <= self._cache_ttl_s:
+                    self._result_cache.move_to_end(cache_key)
+                    hit_ms = round((time.perf_counter() - t_start) * 1000.0, 3)
+                    return RetrievalResponse(
+                        query=cached_resp.query,
+                        tenant_id=cached_resp.tenant_id,
+                        scopes=list(cached_resp.scopes),
+                        context=cached_resp.context,
+                        sources=[dict(s) for s in cached_resp.sources],
+                        graph_facts=[dict(f) for f in cached_resp.graph_facts],
+                        graph_relationships=[dict(r) for r in cached_resp.graph_relationships],
+                        temporal=cached_resp.temporal,
+                        total_tokens=cached_resp.total_tokens,
+                        budget_tokens=cached_resp.budget_tokens,
+                        token_savings_pct=cached_resp.token_savings_pct,
+                        dropped_count=cached_resp.dropped_count,
+                        top_score=cached_resp.top_score,
+                        abstain_recommended=cached_resp.abstain_recommended,
+                        abstention_reason=cached_resp.abstention_reason,
+                        latency_ms=hit_ms,
+                        stage_timings_ms={"cache_hit_ms": hit_ms},
+                        llm_calls=0,
+                    )
+                self._result_cache.pop(cache_key, None)
 
         # ── Stage 1: Deterministic temporal & needle parse (<2ms, 0 LLM calls) ──
         t1 = time.perf_counter()
@@ -212,58 +338,86 @@ class UnifiedRetrievalPipeline:
         has_window = win_start is not None or win_end is not None
         timings["stage1_parse_ms"] = round((time.perf_counter() - t1) * 1000.0, 3)
 
-        # ── Stage 2: Concurrent multi-channel recall + hit-seeded 2-hop graph ──
+        # ── Stage 2: Fused or concurrent multi-channel recall + conditional graph ──
         t2 = time.perf_counter()
         recall_limit = max(request.limit * (6 if has_window else 3), 48 if has_window else 24)
+        graph_limit = max(request.limit * 2, 20)
+        neighborhood = GraphNeighborhood(entities=[], facts=[], relationships=[])
+        graph_already_fetched = False
 
-        async def _vec_recall() -> list[ChunkHit]:
-            if self.embed_fn is None:
-                return []
-            q_vec = await _invoke_maybe_async(self.embed_fn, request.query)
-            if not q_vec:
-                return []
-            return await self.repository.search_vector(
-                q_vec,
+        recall_hybrid_fn = getattr(self.repository, "recall_hybrid", None)
+        if callable(recall_hybrid_fn):
+            q_vec = (
+                await self._embed_query_cached(request.query) if self.embed_fn is not None else ()
+            )
+            vec_hits, fts_hits, needle_hits, neighborhood = await recall_hybrid_fn(
+                query=request.query,
+                query_vector=q_vec or None,
+                needles=parsed.needles,
                 tenant_id=request.tenant_id,
                 scopes=request.scopes,
-                limit=recall_limit,
+                recall_limit=recall_limit,
                 as_of=eff_as_of,
                 valid_at=eff_valid_at,
                 include_quarantined=request.include_quarantined,
                 kind=request.kind,
+                enable_graph=request.enable_graph,
+                seed_terms=parsed.seed_terms,
+                graph_max_hops=request.graph_max_hops,
+                graph_limit=graph_limit,
+                run_graph_inline=not has_window,
             )
+            graph_already_fetched = not has_window
+        else:
 
-        async def _fts_recall() -> list[ChunkHit]:
-            return await self.repository.search_fts(
-                request.query,
-                tenant_id=request.tenant_id,
-                scopes=request.scopes,
-                limit=recall_limit,
-                as_of=eff_as_of,
-                valid_at=eff_valid_at,
-                include_quarantined=request.include_quarantined,
-                kind=request.kind,
+            async def _vec_recall() -> list[ChunkHit]:
+                if self.embed_fn is None:
+                    return []
+                q_vec = await self._embed_query_cached(request.query)
+                if not q_vec:
+                    return []
+                return await self.repository.search_vector(
+                    q_vec,
+                    tenant_id=request.tenant_id,
+                    scopes=request.scopes,
+                    limit=recall_limit,
+                    as_of=eff_as_of,
+                    valid_at=eff_valid_at,
+                    include_quarantined=request.include_quarantined,
+                    kind=request.kind,
+                )
+
+            async def _fts_recall() -> list[ChunkHit]:
+                return await self.repository.search_fts(
+                    request.query,
+                    tenant_id=request.tenant_id,
+                    scopes=request.scopes,
+                    limit=recall_limit,
+                    as_of=eff_as_of,
+                    valid_at=eff_valid_at,
+                    include_quarantined=request.include_quarantined,
+                    kind=request.kind,
+                )
+
+            async def _needle_recall() -> list[ChunkHit]:
+                if not parsed.needles:
+                    return []
+                return await self.repository.search_needles(
+                    parsed.needles,
+                    tenant_id=request.tenant_id,
+                    scopes=request.scopes,
+                    limit=recall_limit,
+                    as_of=eff_as_of,
+                    valid_at=eff_valid_at,
+                    include_quarantined=request.include_quarantined,
+                    kind=request.kind,
+                )
+
+            vec_hits, fts_hits, needle_hits = await asyncio.gather(
+                _vec_recall(),
+                _fts_recall(),
+                _needle_recall(),
             )
-
-        async def _needle_recall() -> list[ChunkHit]:
-            if not parsed.needles:
-                return []
-            return await self.repository.search_needles(
-                parsed.needles,
-                tenant_id=request.tenant_id,
-                scopes=request.scopes,
-                limit=recall_limit,
-                as_of=eff_as_of,
-                valid_at=eff_valid_at,
-                include_quarantined=request.include_quarantined,
-                kind=request.kind,
-            )
-
-        vec_hits, fts_hits, needle_hits = await asyncio.gather(
-            _vec_recall(),
-            _fts_recall(),
-            _needle_recall(),
-        )
 
         # Enforce parsed temporal window [window_start, window_end] on recalled chunks.
         use_interval_overlap = parsed.temporal_intent == "historical"
@@ -302,28 +456,35 @@ class UnifiedRetrievalPipeline:
                 )
             ]
 
-        # Hit-seeded 2-hop bi-temporal graph expansion from top recalled chunks + terms.
-        seed_chunk_ids: list[str] = []
-        seen_seed: set[str] = set()
-        for hit_list in (needle_hits, vec_hits, fts_hits):
-            for hit in hit_list[:8]:
-                if hit.chunk.id not in seen_seed:
-                    seen_seed.add(hit.chunk.id)
-                    seed_chunk_ids.append(hit.chunk.id)
-
-        neighborhood = GraphNeighborhood(entities=[], facts=[], relationships=[])
-        if request.enable_graph and (seed_chunk_ids or parsed.seed_terms):
-            neighborhood = await self.repository.query_graph_neighborhood(
-                tenant_id=request.tenant_id,
-                scopes=request.scopes,
-                seed_terms=parsed.seed_terms,
-                seed_chunk_ids=seed_chunk_ids,
-                max_hops=request.graph_max_hops,
-                limit=max(request.limit * 2, 20),
-                as_of=eff_as_of,
-                valid_at=eff_valid_at,
-                include_quarantined=request.include_quarantined,
+        # Hit-seeded 2-hop bi-temporal graph expansion (skip if already fetched inline
+        # or if repo confirms O(1) that requested scopes have no graph data).
+        if not graph_already_fetched and request.enable_graph:
+            has_graph_fn = getattr(self.repository, "has_graph_data_for_scopes", None)
+            should_query_graph = (
+                bool(has_graph_fn(request.tenant_id, request.scopes))
+                if callable(has_graph_fn)
+                else True
             )
+            if should_query_graph:
+                seed_chunk_ids: list[str] = []
+                seen_seed: set[str] = set()
+                for hit_list in (needle_hits, vec_hits, fts_hits):
+                    for hit in hit_list[:8]:
+                        if hit.chunk.id not in seen_seed:
+                            seen_seed.add(hit.chunk.id)
+                            seed_chunk_ids.append(hit.chunk.id)
+                if seed_chunk_ids or parsed.seed_terms:
+                    neighborhood = await self.repository.query_graph_neighborhood(
+                        tenant_id=request.tenant_id,
+                        scopes=request.scopes,
+                        seed_terms=parsed.seed_terms,
+                        seed_chunk_ids=seed_chunk_ids,
+                        max_hops=request.graph_max_hops,
+                        limit=graph_limit,
+                        as_of=eff_as_of,
+                        valid_at=eff_valid_at,
+                        include_quarantined=request.include_quarantined,
+                    )
         timings["stage2_recall_ms"] = round((time.perf_counter() - t2) * 1000.0, 3)
 
         # ── Stage 3: RRF (k=60) fusion + bounded L1 cross-encoder rerank ──
@@ -369,6 +530,11 @@ class UnifiedRetrievalPipeline:
         graph_facts_out: list[dict[str, Any]] = []
         graph_rels_out: list[dict[str, Any]] = []
         synthetic_candidates: list[dict[str, Any]] = []
+        graph_all_clean = (
+            self._batch_graph_fields_clean(neighborhood)
+            if (neighborhood.facts or neighborhood.relationships)
+            else True
+        )
 
         for fact in neighborhood.facts:
             if has_window and not _in_temporal_window(
@@ -379,16 +545,26 @@ class UnifiedRetrievalPipeline:
                 interval_overlap=use_interval_overlap,
             ):
                 continue
-            safe_fact_text = self._sanitize_rendered_text(fact.fact_text, fact.trust_tier)
-            safe_entity_name = self._sanitize_rendered_text(fact.entity_name, fact.trust_tier)
+            if graph_all_clean:
+                safe_fact_text = fact.fact_text
+                safe_entity_name = fact.entity_name
+                safe_subject = fact.subject
+                safe_predicate = fact.predicate
+                safe_object = fact.object
+            else:
+                safe_fact_text = self._sanitize_rendered_text(fact.fact_text, fact.trust_tier)
+                safe_entity_name = self._sanitize_rendered_text(fact.entity_name, fact.trust_tier)
+                safe_subject = self._sanitize_rendered_text(fact.subject, fact.trust_tier)
+                safe_predicate = self._sanitize_rendered_text(fact.predicate, fact.trust_tier)
+                safe_object = self._sanitize_rendered_text(fact.object, fact.trust_tier)
             fact_dict = {
                 "id": fact.id,
                 "entity_id": fact.entity_id,
                 "entity_name": safe_entity_name,
                 "fact_text": safe_fact_text,
-                "subject": self._sanitize_rendered_text(fact.subject, fact.trust_tier),
-                "predicate": self._sanitize_rendered_text(fact.predicate, fact.trust_tier),
-                "object": self._sanitize_rendered_text(fact.object, fact.trust_tier),
+                "subject": safe_subject,
+                "predicate": safe_predicate,
+                "object": safe_object,
                 "source_chunk_id": fact.source_chunk_id,
                 "trust_tier": fact.trust_tier,
                 "confidence": fact.confidence,
@@ -430,10 +606,16 @@ class UnifiedRetrievalPipeline:
                 interval_overlap=use_interval_overlap,
             ):
                 continue
-            safe_src = self._sanitize_rendered_text(rel.source_name, rel.trust_tier)
-            safe_tgt = self._sanitize_rendered_text(rel.target_name, rel.trust_tier)
-            safe_rtype = self._sanitize_rendered_text(rel.relation_type, rel.trust_tier)
-            safe_ev = self._sanitize_rendered_text(rel.evidence, rel.trust_tier)
+            if graph_all_clean:
+                safe_src = rel.source_name
+                safe_tgt = rel.target_name
+                safe_rtype = rel.relation_type
+                safe_ev = rel.evidence
+            else:
+                safe_src = self._sanitize_rendered_text(rel.source_name, rel.trust_tier)
+                safe_tgt = self._sanitize_rendered_text(rel.target_name, rel.trust_tier)
+                safe_rtype = self._sanitize_rendered_text(rel.relation_type, rel.trust_tier)
+                safe_ev = self._sanitize_rendered_text(rel.evidence, rel.trust_tier)
             rel_text = f"{safe_src} --[{safe_rtype}]--> {safe_tgt}"
             if safe_ev:
                 rel_text = f"{rel_text}: {safe_ev}"
@@ -476,13 +658,43 @@ class UnifiedRetrievalPipeline:
                 }
             )
 
-        # Build ranked candidate list.
+        # Build ranked candidate list with exact-phrase precision, kind priority,
+        # and undated recency tie-breaker (INIT-039/SPEC-004).
+        _KIND_PRIORITY: dict[str, float] = {
+            "decision": 0.004,
+            "preference": 0.003,
+            "tip": 0.002,
+        }
+        norm_phrase = " ".join(request.query.lower().split())
+        apply_phrase_boost = " " in norm_phrase and len(norm_phrase) >= 6
+
         ranked: list[dict[str, Any]] = []
-        for cid, score in sorted(rrf_scores.items(), key=lambda kv: kv[1], reverse=True):
+        for cid, base_score in sorted(rrf_scores.items(), key=lambda kv: kv[1], reverse=True):
             item = chunks_by_id[cid]
-            item["score"] = round(score, 6)
+            adj_score = base_score + _KIND_PRIORITY.get(str(item.get("kind", "")).lower(), 0.0)
+            if apply_phrase_boost and norm_phrase in str(item.get("text", "")).lower():
+                adj_score += 0.015
+            item["score"] = round(adj_score, 6)
             item["channels"] = sorted(channel_hits.get(cid, set()))
             ranked.append(item)
+
+        # Gentle recency tie-breaker for undated queries (strictly <= 0.002 so it breaks
+        # ties in favor of fresher facts without overriding stronger semantic/FTS matches).
+        if not has_window and not eff_as_of and not eff_valid_at and len(ranked) > 1:
+            by_recency = sorted(
+                range(len(ranked)),
+                key=lambda idx: str(
+                    ranked[idx].get("valid_from")
+                    or ranked[idx].get("ingested_at")
+                    or ranked[idx].get("created_at")
+                    or ""
+                ),
+                reverse=True,
+            )
+            n_ranked = len(ranked)
+            for rec_rank, idx in enumerate(by_recency):
+                bonus = 0.002 * (1.0 - (rec_rank / n_ranked))
+                ranked[idx]["score"] = round(float(ranked[idx]["score"]) + bonus, 6)
 
         # Append bounded graph synthetic candidates so graph-only facts/edges
         # participate even if no chunk matched directly.
@@ -536,14 +748,28 @@ class UnifiedRetrievalPipeline:
                 f"low_confidence_top_score({top_score:.4f}<{request.abstention_threshold:.4f})"
             )
 
-        packed: PackedContext = pack_context(
-            selected,
-            max_tokens=request.max_tokens,
-            tier_policy=request.tier_policy,
-            query=request.query,
-            reference_time=str(request.reference_time or request.as_of or ""),
-        )
-        framed_context = frame_memories(packed.sources) if packed.sources else ""
+        if request.include_context:
+            packed: PackedContext = pack_context(
+                selected,
+                max_tokens=request.max_tokens,
+                tier_policy=request.tier_policy,
+                query=request.query,
+                reference_time=str(request.reference_time or request.as_of or ""),
+            )
+            framed_context = frame_memories(packed.sources) if packed.sources else ""
+            source_rows = packed.sources
+            total_tokens = packed.total_tokens
+            budget_tokens = packed.budget_tokens
+            token_savings_pct = packed.token_savings_pct
+            dropped_count = packed.dropped_count
+        else:
+            # INIT-039/SPEC-003: skip wasted packing & framing on search-only queries.
+            framed_context = ""
+            source_rows = selected
+            total_tokens = 0
+            budget_tokens = request.max_tokens
+            token_savings_pct = 0.0
+            dropped_count = 0
         timings["stage4_pack_frame_ms"] = round((time.perf_counter() - t4) * 1000.0, 3)
 
         total_ms = round((time.perf_counter() - t_start) * 1000.0, 3)
@@ -563,10 +789,10 @@ class UnifiedRetrievalPipeline:
                 "summary": s.get("l0") or str(s.get("tier_text", s.get("text", "")))[:160],
                 "reranked": reranked,
             }
-            for s in packed.sources
+            for s in source_rows
         ]
 
-        return RetrievalResponse(
+        response = RetrievalResponse(
             query=request.query,
             tenant_id=request.tenant_id,
             scopes=list(request.scopes),
@@ -575,10 +801,10 @@ class UnifiedRetrievalPipeline:
             graph_facts=graph_facts_out,
             graph_relationships=graph_rels_out,
             temporal=parsed,
-            total_tokens=packed.total_tokens,
-            budget_tokens=packed.budget_tokens,
-            token_savings_pct=packed.token_savings_pct,
-            dropped_count=packed.dropped_count,
+            total_tokens=total_tokens,
+            budget_tokens=budget_tokens,
+            token_savings_pct=token_savings_pct,
+            dropped_count=dropped_count,
             top_score=round(top_score, 6),
             abstain_recommended=abstain,
             abstention_reason=abstention_reason,
@@ -586,3 +812,8 @@ class UnifiedRetrievalPipeline:
             stage_timings_ms=timings,
             llm_calls=0,
         )
+        if cache_key is not None:
+            self._result_cache[cache_key] = (time.monotonic(), response)
+            if len(self._result_cache) > self._cache_max_entries:
+                self._result_cache.popitem(last=False)
+        return response

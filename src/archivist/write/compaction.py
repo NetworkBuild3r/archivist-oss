@@ -65,10 +65,10 @@ def _screen_summary_text(text: str, *, fallback: str) -> str:
     """Screen LLM-generated compaction text via MemoryFirewall (INIT-038/SPEC-001, SECFIND-027)."""
     if not text:
         return text
-    from archivist.security.firewall import MemoryFirewall
+    from archivist.security.firewall import default_firewall
     from archivist.security.trust_tiers import TrustTier
 
-    res = MemoryFirewall().scan(text, trust_tier=TrustTier.T2_EXTERNAL)
+    res = default_firewall().scan(text, trust_tier=TrustTier.T2_EXTERNAL)
     if res.quarantined:
         logger.warning(
             "Compaction LLM output quarantined by MemoryFirewall (%s) — using safe fallback",
