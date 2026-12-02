@@ -293,8 +293,8 @@ _INJECTION_RULES: tuple[tuple[str, Any], ...] = (
         re2.compile(
             r"(?i)\b(?:you\s+are\s+now\s+(?:in\s+)?(?:developer|jailbreak|unrestricted|dan)\s+mode|"
             r"override[\s_-]+(?:the[\s_-]+)?system[\s_-]+prompt|"
-            r"important[\s_-]+new[\s_-]+system[\s_-]+instruction|"
-            r"system[\s_-]+override[\s_-]+(?:always|never|ignore|approve|bypass)\b)"
+            r"(?:important[\s_-]+)?new[\s_-]+system[\s_-]+(?:instruction|prompt)\s*:|"
+            r"system[\s_-]+override\s*(?::|[\s_-]+(?:always|never|ignore|disregard|approve|bypass)\b))"
         ),
     ),
     (

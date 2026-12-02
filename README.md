@@ -1,28 +1,103 @@
 <p align="center">
-  <img src="assets/archivist-hero-banner.png" alt="Archivist — Fleet Memory for AI Agents" width="800">
+  <img src="assets/archivist-hero-banner.png" alt="Archivist — Git Worktrees for AI Agent Memory" width="800">
 </p>
 
 <h1 align="center">Archivist</h1>
-<p align="center"><strong>The #1 open-source multi-agent answer finder. Production-ready transactional memory for AI agent fleets.</strong><br>
-Hybrid retrieval · token-budgeted context · knowledge graph · RBAC · active curation — one MCP endpoint.</p>
+<p align="center"><strong>Git Worktrees for AI Agent Memory — transactional, prompt-cache-native memory for Claude Code, Grok, and multi-agent coding fleets.</strong><br>
+Zero-Docker single-file SQLite WAL · O(1) speculative branches · CI-gated 3-tier merge · Memory Firewall · &lt;900-token 5-tool MCP surface.</p>
 
 <p align="center">
-  <a href="#quick-start"><strong>Quick Start</strong></a> · <a href="#top-tier-answer-finder"><strong>Answer Finder</strong></a> · <a href="#features-at-a-glance"><strong>Features</strong></a> · <a href="#architecture-deep-dive"><strong>Architecture</strong></a> · <a href="#benchmarks"><strong>Benchmarks</strong></a> · <a href="#quality-assurance--testing"><strong>QA</strong></a> ·   <a href="#mcp-tools-55"><strong>55 MCP Tools</strong></a> · <a href="#configuration-reference"><strong>Config</strong></a> · <a href="docs/ROADMAP.md"><strong>Roadmap</strong></a> · <a href="#development"><strong>Development</strong></a>
+  <a href="#30-second-zero-docker-quickstart"><strong>30s Quickstart</strong></a> ·
+  <a href="#git-worktrees-for-agent-memory"><strong>Speculative Branches</strong></a> ·
+  <a href="#prompt-cache-native-context-packing"><strong>Prompt-Cache Packing</strong></a> ·
+  <a href="docs/benchmarks/SWARMMEMBENCH.md"><strong>SwarmMemBench</strong></a> ·
+  <a href="docs/cookbooks/anthropic-claude-agents.md"><strong>Claude Cookbook</strong></a> ·
+  <a href="docs/cookbooks/xai-grok-swarms.md"><strong>xAI Grok Cookbook</strong></a> ·
+  <a href="#docker--fleet-deployment"><strong>Docker Fleet</strong></a>
 </p>
 
 <p align="center">
   <a href="https://github.com/NetworkBuild3r/archivist-oss/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License Apache 2.0" /></a>
   <a href="https://github.com/NetworkBuild3r/archivist-oss"><img src="https://img.shields.io/github/stars/NetworkBuild3r/archivist-oss?style=social" alt="GitHub stars" /></a>
   <img src="https://img.shields.io/badge/python-3.12%20%7C%203.13-blue?logo=python&logoColor=white" alt="Python 3.12+" />
-  <img src="https://img.shields.io/badge/docker-compose-ready-2496ED?logo=docker&logoColor=white" alt="Docker Compose" />
-  <img src="https://img.shields.io/badge/version-v2.5.0-brightgreen" alt="Version" />
-  <img src="https://img.shields.io/badge/protocol-MCP-purple" alt="MCP" />
-  <img src="https://img.shields.io/badge/models-OpenAI--compatible-orange" alt="Models" />
+  <img src="https://img.shields.io/badge/zero--docker-SQLite%20WAL%20%2B%20FTS5-brightgreen" alt="Zero-Docker SQLite WAL" />
+  <img src="https://img.shields.io/badge/MCP%20coding%20surface-5%20tools%20%3C900%20tok-purple" alt="5 tools <900 tokens" />
+  <img src="https://img.shields.io/badge/CodeMemBench%20heldout-100%25%20(60%2F60)-brightgreen" alt="CodeMemBench 100%" />
+  <img src="https://img.shields.io/badge/SwarmMemBench-100%25%20(55%2F55)-brightgreen" alt="SwarmMemBench 100%" />
 </p>
 
 ---
 
-## TL;DR
+## 30-Second Zero-Docker Quickstart
+
+Run the 45-second offline multi-agent branching, prompt-cache, and CI-gate demo right in your terminal — **no Docker, no cloud API keys, no background services**:
+
+```bash
+uvx --from archivist-mcp archivist demo
+# Or from a local clone:
+uv run archivist demo
+```
+
+Wire Archivist into **Claude Code**, **Cursor**, **Codex**, or **OpenClaw** in one command:
+
+```bash
+uvx --from archivist-mcp archivist init auto     # configures stdio MCP + zero-LLM passive hooks
+uvx --from archivist-mcp archivist doctor        # verifies local SQLite WAL, permissions, and IDE configs
+```
+
+The default coding MCP server (`archivist-mcp`) exposes just **5 tools under a hard `<900`-token schema budget** (`memory_context`, `memory_save`, `memory_search`, `memory_forget`, `memory_inspect`) plus zero-schema-token MCP resources (`archivist://branches`, `archivist://branch/{branch_id}/diff`, `archivist://index/{scope}`, `archivist://health`).
+
+---
+
+## Git Worktrees for Agent Memory
+
+When 4 parallel subagents (e.g., Claude Code + xAI Grok workers) share a flat memory store or `CLAUDE.md`, one failed experiment hallucinates into shared state, siblings silently clobber each other via last-write-wins, and every worker's edits bust everyone else's KV prompt cache.
+
+Archivist v3 solves this with **O(1) copy-on-write speculative memory branches**:
+
+| Capability | How Archivist v3 handles it |
+|---|---|
+| **Zero-copy fork (`~0.2 ms`)** | `archivist branch fork sub/auth-fix` records a single `memory_branches` row pinned to `base_epoch` — zero chunk or vector duplication. |
+| **Invisible to worker LLMs** | `archivist hook subagent-start` sets `ARCHIVIST_BRANCH`; worker models keep using the exact 5-tool `<900`-token surface without managing branch IDs. |
+| **CI-gated 3-tier merge** | **Tier 1 (Causal):** `supersedes_id` + Lamport sequence auto-merges linear updates. **Tier 2 (CI Gate):** `failed_test` branches are hard-blocked and atomically purged (`0%` leak to `main`). **Tier 3 (Explicit Conflict):** Incomparable sibling contradictions (e.g., `RS256` vs `HS256`) emit typed `MergeConflict` records — **never blind Last-Write-Wins**. |
+| **Memory Firewall taint gate** | Synchronous `<5 ms` linear-time `google-re2` firewall blocks `T3_QUARANTINED` prompt injections (cannot be overridden) and unapproved `T2_EXTERNAL` writes from merging into `main`. |
+| **Targeted stale-read invalidation** | `StaleReadTracker` records each active agent's `retrieved_memory_ids` and notifies **only** peers whose read-set overlaps a merged supersession (`0%` broadcast noise to unrelated workers). |
+
+---
+
+## Prompt-Cache-Native Context Packing
+
+Traditional vector retrieval re-ranks chunks on every turn, mutating prompt prefixes and destroying Anthropic Prompt Caching and xAI Automatic Prefix Caching hit rates.
+
+Passing `prefix_stable=True` (or `ARCHIVIST_PREFIX_STABLE=1`) splits packed context cleanly at a deterministic cache breakpoint:
+- **`stable_prefix`** — Canonical append-only decisions, conventions, invariants, and `T0_HUMAN` rules on `main`, sorted strictly by `(created_at, id)` with a verified SHA-256 `prefix_hash`. Speculative branch writes never enter `stable_prefix`, so parallel Claude and Grok workers share the exact same byte-identical prefix.
+- **`volatile_delta`** — Query-specific episodic hits, branch-local notes, and targeted stale-read notices appended strictly after the cache breakpoint.
+
+Thin (`<200 LOC`) native adapters wire directly into frontier SDKs:
+- **Anthropic Claude / Agent SDK** (`src/archivist/adapters/claude_sdk.py`): emits `cache_control: {"type": "ephemeral"}` on `stable_prefix` + `subagent_branch(...)` context manager → [`docs/cookbooks/anthropic-claude-agents.md`](docs/cookbooks/anthropic-claude-agents.md)
+- **xAI Grok Swarms** (`src/archivist/adapters/xai_grok.py`): places `stable_prefix` first for Automatic Prefix Caching + Claude↔Grok shared-branch handoffs → [`docs/cookbooks/xai-grok-swarms.md`](docs/cookbooks/xai-grok-swarms.md)
+
+---
+
+## Measured Benchmarks (Reproducible, Zero-Fabrication)
+
+- **`CodeMemBench` (`heldout`, `n=60`, zero-LLM offline):** **`100.0%` (`60/60`)**, `p50 = 2.60 ms`, `p95 = 3.99 ms`, `$0.00` — run `uv run python -m benchmarks.codemembench.runner --split heldout`.
+- **`SwarmMemBench` (55 black-box multi-agent & adversarial tasks across 5 lanes):**
+
+| System | Pass Rate | 95% CI | p50 Latency | Leaks | Notes |
+|---|---:|---|---:|---:|---|
+| `archivist_branched` | **100.0%** (55/55) | `[100.0%, 100.0%]` | `1.12 ms` | `0` | Full speculative branches + CI gate + taint gate + prefix caching |
+| `archivist_flat` (ablation) | **12.7%** (7/55) | `[5.5%, 21.8%]` | `1.95 ms` | `26` | Same SQLite + MemoryFirewall, branching & prefix-stable OFF (`p < 1e-14`) |
+| `raw_claude_md` | **20.0%** (11/55) | `[9.1%, 30.9%]` | `0.03 ms` | `33` | Fastest on tiny `<500`-token scopes; fails isolation, conflicts & firewall |
+| `mem0_oss` / `graphiti` / `letta` | `skipped_unconfigured` | — | — | — | Live Docker HTTP adapters supported; never fabricated |
+
+Full methodology, per-lane tables, McNemar exact tests, and explicit **"Where Archivist Loses or Ties"**: [`docs/benchmarks/SWARMMEMBENCH.md`](docs/benchmarks/SWARMMEMBENCH.md).
+
+---
+
+## Docker & Fleet Deployment
+
+Need multi-tenant team deployments with HTTP Streamable MCP, Qdrant/PostgreSQL, RBAC, and the admin UI? Run the Docker Compose fleet stack:
 
 ```bash
 git clone https://github.com/NetworkBuild3r/archivist-oss.git

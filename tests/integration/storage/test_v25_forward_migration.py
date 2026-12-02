@@ -144,6 +144,7 @@ def test_v25_forward_migration_zero_data_loss_and_idempotent(tmp_path):
         assert [r["version"] for r in mig_rows] == [
             "001_v3_bitemporal",
             "002_zero_trust_auth",
+            "003_speculative_branches",
         ]
     finally:
         conn.close()

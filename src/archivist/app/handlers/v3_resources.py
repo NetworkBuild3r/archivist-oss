@@ -80,6 +80,12 @@ def get_static_resources() -> list[Resource]:
             description="Namespaces accessible to the authenticated principal (static + dynamic grants).",
             mimeType="application/json",
         ),
+        Resource(
+            uri=AnyUrl("archivist://branches"),
+            name="Archivist Speculative Memory Branches",
+            description="Active and recent speculative memory branches visible to the caller.",
+            mimeType="application/json",
+        ),
     ]
 
 
@@ -103,6 +109,12 @@ def get_resource_templates() -> list[ResourceTemplate]:
             name="Bundled Reference Documentation",
             description="Read bundled documentation by topic (skill, reference, overview, or section).",
             mimeType="text/markdown",
+        ),
+        ResourceTemplate(
+            uriTemplate="archivist://branch/{branch_id}/diff",
+            name="Memory Branch 3-Way Diff",
+            description="Compute 3-way diff, firewall taint check, and conflicts for a memory branch.",
+            mimeType="application/json",
         ),
     ]
 
@@ -471,6 +483,41 @@ def read_resource_uri(uri: str | AnyUrl) -> str:
             indent=2,
             ensure_ascii=False,
         )
+
+    # 1c. archivist://branches (INIT-040/SPEC-004 — zero-schema-token branch inventory)
+    if remainder == "branches":
+        err, allowed_scopes = _authorize_resource_read(None)
+        if err is not None:
+            return json.dumps(err, indent=2, ensure_ascii=False)
+        store = get_local_store()
+        branches = [
+            b.to_dict()
+            for b in store.list_branches()
+            if _scope_matches_allowed(b.scope, allowed_scopes)
+        ]
+        return json.dumps(
+            {"count": len(branches), "branches": branches},
+            indent=2,
+            ensure_ascii=False,
+        )
+
+    # 1d. archivist://branch/{branch_id}/diff (INIT-040/SPEC-004)
+    if remainder.startswith("branch/") and remainder.endswith("/diff"):
+        from archivist.lifecycle.branching import diff_branch
+
+        raw_bid = unquote(remainder[len("branch/") : -len("/diff")]).strip()
+        store = get_local_store()
+        try:
+            br = store.get_branch(raw_bid)
+        except ValueError as exc:
+            return json.dumps({"error": "invalid_branch_id", "detail": str(exc)}, indent=2)
+        if br is None:
+            return json.dumps({"error": "branch_not_found", "branch_id": raw_bid}, indent=2)
+        err, _allowed = _authorize_resource_read(br.scope)
+        if err is not None:
+            return json.dumps(err, indent=2, ensure_ascii=False)
+        diff = diff_branch(store, raw_bid)
+        return json.dumps(diff.to_dict(), indent=2, ensure_ascii=False)
 
     # 2. archivist://stats/savings
     if remainder == "stats/savings":

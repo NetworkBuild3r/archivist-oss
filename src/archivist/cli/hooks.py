@@ -185,3 +185,111 @@ def run_passive_capture_hook(
         "elapsed_ms": elapsed_ms,
         "llm_calls": 0,
     }
+
+
+def run_subagent_start_hook(
+    store: LocalMemoryStore,
+    *,
+    branch_id: str | None = None,
+    scope: str | None = None,
+    parent_branch: str = "main",
+    owner_agent_id: str = "subagent",
+    max_tokens: int = 400,
+    prefix_stable: bool = True,
+) -> dict[str, Any]:
+    """Invisible ``SubagentStart`` hook: O(1) fork + cache-stable context bootstrap."""
+    import uuid
+
+    t0 = time.perf_counter()
+    resolved_scope = resolve_write_scope(scope)
+    eff_branch = (branch_id or "").strip() or f"sub/{owner_agent_id}-{uuid.uuid4().hex[:8]}"
+    branch = store.fork_branch(
+        eff_branch,
+        scope=resolved_scope,
+        parent_branch=parent_branch,
+        owner_agent_id=owner_agent_id,
+    )
+    scopes = [resolved_scope]
+    if resolved_scope != GLOBAL_SCOPE:
+        scopes.append(GLOBAL_SCOPE)
+    ctx = store.build_context(
+        "project architecture decisions conventions invariants gotchas",
+        scopes=scopes,
+        max_tokens=max_tokens,
+        limit=8,
+        branch_id=branch.branch_id,
+        prefix_stable=prefix_stable,
+    )
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return {
+        "hook": "SubagentStart",
+        "branch_id": branch.branch_id,
+        "parent_branch": branch.parent_branch,
+        "base_epoch": branch.base_epoch,
+        "scope": resolved_scope,
+        "env": {"ARCHIVIST_BRANCH": branch.branch_id},
+        "summary": ctx["context"],
+        "prefix_hash": ctx.get("prefix_hash", ""),
+        "cache_epoch": ctx.get("cache_epoch", 0),
+        "total_tokens": ctx["total_tokens"],
+        "elapsed_ms": elapsed_ms,
+        "llm_calls": 0,
+    }
+
+
+def run_subagent_stop_hook(
+    store: LocalMemoryStore,
+    *,
+    branch_id: str,
+    tests_passed: bool | None = None,
+    payload_text: str = "",
+    require_verified: bool = False,
+    allow_untrusted: bool = False,
+    auto_discard_on_fail: bool = True,
+    ctx: RequestContext | None = None,
+) -> dict[str, Any]:
+    """Invisible ``SubagentStop`` hook: capture branch lessons + CI-gated merge/discard."""
+    from archivist.lifecycle.branching import merge_branch
+
+    t0 = time.perf_counter()
+    branch = store.get_branch(branch_id)
+    if branch is None:
+        raise KeyError(f"Unknown branch: {branch_id!r}")
+
+    saved_ids: list[str] = []
+    if payload_text and payload_text.strip():
+        for kind, text in extract_passive_candidates(payload_text):
+            saved = store.save_memory(
+                text,
+                scope=branch.scope,
+                kind=kind,
+                tags=["subagent-hook"],
+                ctx=ctx,
+                branch_id=branch.branch_id,
+                deduplicate=True,
+            )
+            if not saved.deduplicated:
+                saved_ids.append(saved.memory_id)
+
+    if tests_passed is True:
+        store.mark_branch_verification(branch.branch_id, "verified_by_test")
+    elif tests_passed is False:
+        store.mark_branch_verification(branch.branch_id, "failed_test")
+
+    merge_res = merge_branch(
+        store,
+        branch.branch_id,
+        require_verified=require_verified,
+        allow_untrusted=allow_untrusted,
+        auto_discard_on_fail=auto_discard_on_fail,
+    )
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return {
+        "hook": "SubagentStop",
+        "branch_id": branch.branch_id,
+        "scope": branch.scope,
+        "captured_ids": saved_ids,
+        "merge": merge_res.to_dict(),
+        "elapsed_ms": elapsed_ms,
+        "llm_calls": 0,
+    }

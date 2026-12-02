@@ -34,7 +34,7 @@ from archivist.features.local_onnx import (
     LocalOnnxConfig,
     LocalOnnxRuntime,
 )
-from archivist.retrieval.context_packer import PackedContext, pack_context
+from archivist.retrieval.context_packer import pack_context
 from archivist.security.firewall import (
     FirewallPolicy,
     FirewallResult,
@@ -72,6 +72,29 @@ def default_local_db_path() -> Path:
     return base / "archivist" / "memory.db"
 
 
+MAIN_BRANCH = "main"
+VALID_BRANCH_STATUSES: tuple[str, ...] = ("active", "merged", "discarded", "conflicted")
+VALID_VERIFICATION_STATUSES: tuple[str, ...] = ("unverified", "verified_by_test", "failed_test")
+_BRANCH_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+
+
+def validate_branch_id(branch_id: str, *, allow_main: bool = True) -> str:
+    """Validate and normalize a memory branch identifier."""
+    norm = (branch_id or "").strip()
+    if not norm:
+        raise ValueError("branch_id must be non-empty")
+    if norm == MAIN_BRANCH:
+        if not allow_main:
+            raise ValueError("branch_id cannot be 'main'")
+        return MAIN_BRANCH
+    if not _BRANCH_ID_RE.match(norm):
+        raise ValueError(
+            f"Invalid branch_id {branch_id!r}: must start with alphanumeric and contain only "
+            "[A-Za-z0-9._:/-] (max 128 chars)"
+        )
+    return norm
+
+
 _LOCAL_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS memory_chunks (
     id                      TEXT PRIMARY KEY,
@@ -93,7 +116,12 @@ CREATE TABLE IF NOT EXISTS memory_chunks (
     suppress_reason         TEXT NOT NULL DEFAULT '',
     quarantine_reasons_json TEXT NOT NULL DEFAULT '[]',
     content_hash            TEXT NOT NULL,
-    token_count             INTEGER NOT NULL DEFAULT 0
+    token_count             INTEGER NOT NULL DEFAULT 0,
+    branch_id               TEXT NOT NULL DEFAULT 'main',
+    lamport_seq             INTEGER NOT NULL DEFAULT 0,
+    branch_epoch            INTEGER NOT NULL DEFAULT 0,
+    tombstone_for_id        TEXT,
+    supersedes_id           TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_memory_chunks_scope_active
@@ -101,6 +129,30 @@ CREATE INDEX IF NOT EXISTS idx_memory_chunks_scope_active
 
 CREATE INDEX IF NOT EXISTS idx_memory_chunks_hash
     ON memory_chunks (scope_id, content_hash);
+
+CREATE TABLE IF NOT EXISTS memory_branches (
+    branch_id           TEXT PRIMARY KEY,
+    scope_id            TEXT NOT NULL DEFAULT 'user:global',
+    parent_branch       TEXT NOT NULL DEFAULT 'main',
+    base_epoch          INTEGER NOT NULL DEFAULT 0,
+    owner_agent_id      TEXT NOT NULL DEFAULT 'local',
+    status              TEXT NOT NULL DEFAULT 'active',
+    verification_status TEXT NOT NULL DEFAULT 'unverified',
+    metadata_json       TEXT NOT NULL DEFAULT '{}',
+    created_at          TEXT NOT NULL,
+    updated_at          TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_memory_branches_scope_status
+    ON memory_branches (scope_id, status);
+
+CREATE TABLE IF NOT EXISTS memory_branch_epochs (
+    scope_id   TEXT NOT NULL,
+    branch_id  TEXT NOT NULL DEFAULT 'main',
+    epoch      INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (scope_id, branch_id)
+);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS memory_chunks_fts USING fts5(
     chunk_id UNINDEXED,
@@ -171,6 +223,36 @@ CREATE INDEX IF NOT EXISTS idx_needle_scope_value
 
 
 @dataclass(frozen=True)
+class BranchRecord:
+    """Metadata for a zero-copy speculative memory branch (INIT-040/SPEC-001)."""
+
+    branch_id: str
+    scope: str
+    parent_branch: str
+    base_epoch: int
+    owner_agent_id: str
+    status: str
+    verification_status: str
+    metadata: dict[str, Any]
+    created_at: str
+    updated_at: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "branch_id": self.branch_id,
+            "scope": self.scope,
+            "parent_branch": self.parent_branch,
+            "base_epoch": self.base_epoch,
+            "owner_agent_id": self.owner_agent_id,
+            "status": self.status,
+            "verification_status": self.verification_status,
+            "metadata": dict(self.metadata),
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        }
+
+
+@dataclass(frozen=True)
 class SavedMemory:
     """Result of saving a memory into :class:`LocalMemoryStore`."""
 
@@ -183,6 +265,9 @@ class SavedMemory:
     enrichment_status: str
     deduplicated: bool = False
     quarantine_reasons: tuple[str, ...] = ()
+    branch_id: str = MAIN_BRANCH
+    lamport_seq: int = 0
+    branch_epoch: int = 0
 
 
 def _make_fts_query(query: str) -> str:
@@ -282,6 +367,26 @@ class LocalMemoryStore:
                 self._write_conn.execute(
                     "ALTER TABLE entities ADD COLUMN mention_count INTEGER NOT NULL DEFAULT 1"
                 )
+            # Idempotent migration for pre-existing local DBs without branch columns (INIT-040/SPEC-001).
+            mc_cols = {
+                str(r["name"])
+                for r in self._write_conn.execute("PRAGMA table_info(memory_chunks)").fetchall()
+            }
+            for col, typedef in (
+                ("branch_id", "TEXT NOT NULL DEFAULT 'main'"),
+                ("lamport_seq", "INTEGER NOT NULL DEFAULT 0"),
+                ("branch_epoch", "INTEGER NOT NULL DEFAULT 0"),
+                ("tombstone_for_id", "TEXT"),
+                ("supersedes_id", "TEXT"),
+            ):
+                if col not in mc_cols:
+                    self._write_conn.execute(
+                        f"ALTER TABLE memory_chunks ADD COLUMN {col} {typedef}"
+                    )
+            self._write_conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memory_chunks_branch_overlay "
+                "ON memory_chunks (scope_id, branch_id, branch_epoch)"
+            )
             self._write_conn.commit()
 
             # Check legacy chunk_vectors_f32 dimension if archivist_meta is absent.
@@ -413,6 +518,438 @@ class LocalMemoryStore:
         )
         return self.firewall.scan(content, trust_tier=base_tier)
 
+    # ------------------------------------------------------------------
+    # Zero-copy speculative memory branches (INIT-040/SPEC-001)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _branch_row_to_record(row: sqlite3.Row) -> BranchRecord:
+        return BranchRecord(
+            branch_id=str(row["branch_id"]),
+            scope=str(row["scope_id"]),
+            parent_branch=str(row["parent_branch"]),
+            base_epoch=int(row["base_epoch"] or 0),
+            owner_agent_id=str(row["owner_agent_id"] or "local"),
+            status=str(row["status"] or "active"),
+            verification_status=str(row["verification_status"] or "unverified"),
+            metadata=json.loads(row["metadata_json"] or "{}"),
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+        )
+
+    @staticmethod
+    def _current_branch_epoch(conn: sqlite3.Connection, scope: str, branch_id: str) -> int:
+        row = conn.execute(
+            "SELECT epoch FROM memory_branch_epochs WHERE scope_id = ? AND branch_id = ?",
+            (scope, branch_id),
+        ).fetchone()
+        return int(row["epoch"]) if row is not None else 0
+
+    @staticmethod
+    def _bump_branch_epoch(
+        conn: sqlite3.Connection, scope: str, branch_id: str, now_iso: str
+    ) -> int:
+        cur = LocalMemoryStore._current_branch_epoch(conn, scope, branch_id)
+        nxt = cur + 1
+        conn.execute(
+            "INSERT INTO memory_branch_epochs (scope_id, branch_id, epoch, updated_at) "
+            "VALUES (?, ?, ?, ?) "
+            "ON CONFLICT (scope_id, branch_id) DO UPDATE SET "
+            "epoch = excluded.epoch, updated_at = excluded.updated_at",
+            (scope, branch_id, nxt, now_iso),
+        )
+        return nxt
+
+    @staticmethod
+    def _next_lamport_seq(conn: sqlite3.Connection, scope: str, now_iso: str) -> int:
+        return LocalMemoryStore._bump_branch_epoch(conn, scope, "__lamport__", now_iso)
+
+    def _resolve_branch_visibility(
+        self, rconn: sqlite3.Connection, branch_id: str
+    ) -> tuple[dict[str, int], set[str], list[str]]:
+        """Resolve overlay visibility chain for *branch_id*.
+
+        Returns ``(max_epoch_by_branch, tombstoned_ids, chain_order)`` where
+        ``chain_order[0]`` is *branch_id* and ancestors follow up to ``main``.
+        A chunk ``c`` is visible iff ``c.branch_id in max_epoch_by_branch`` and
+        ``c.branch_epoch <= max_epoch_by_branch[c.branch_id]`` and
+        ``c.id not in tombstoned_ids``.
+        """
+        norm = validate_branch_id(branch_id, allow_main=True)
+        if norm == MAIN_BRANCH:
+            return ({MAIN_BRANCH: 1 << 62}, set(), [MAIN_BRANCH])
+
+        max_epoch_by_branch: dict[str, int] = {}
+        tombstoned_ids: set[str] = set()
+        chain_order: list[str] = []
+        visited: set[str] = set()
+
+        cur = norm
+        cur_cap = 1 << 62
+        while cur != MAIN_BRANCH:
+            if cur in visited:
+                raise ValueError(f"Cycle detected in branch ancestry at {cur!r}")
+            visited.add(cur)
+            row = rconn.execute(
+                "SELECT * FROM memory_branches WHERE branch_id = ?",
+                (cur,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown branch: {cur!r}")
+            status = str(row["status"] or "active")
+            if status == "discarded":
+                raise ValueError(f"Branch {cur!r} has been discarded")
+
+            max_epoch_by_branch[cur] = cur_cap
+            chain_order.append(cur)
+
+            t_rows = rconn.execute(
+                "SELECT tombstone_for_id, supersedes_id FROM memory_chunks "
+                "WHERE branch_id = ? AND branch_epoch <= ? "
+                "AND (tombstone_for_id IS NOT NULL OR supersedes_id IS NOT NULL)",
+                (cur, cur_cap),
+            ).fetchall()
+            for tr in t_rows:
+                if tr["tombstone_for_id"]:
+                    tombstoned_ids.add(str(tr["tombstone_for_id"]))
+                if tr["supersedes_id"]:
+                    tombstoned_ids.add(str(tr["supersedes_id"]))
+
+            cur_cap = int(row["base_epoch"] or 0)
+            cur = str(row["parent_branch"] or MAIN_BRANCH)
+
+        max_epoch_by_branch[MAIN_BRANCH] = cur_cap
+        chain_order.append(MAIN_BRANCH)
+        return (max_epoch_by_branch, tombstoned_ids, chain_order)
+
+    def fork_branch(
+        self,
+        branch_id: str,
+        *,
+        scope: str = "user:global",
+        parent_branch: str = MAIN_BRANCH,
+        owner_agent_id: str = "local",
+        metadata: dict[str, Any] | None = None,
+    ) -> BranchRecord:
+        """Create a zero-copy O(1) speculative branch pinned to parent's current epoch."""
+        from archivist.storage.repository import now_utc_iso, validate_tenant_scope
+
+        norm_branch = validate_branch_id(branch_id, allow_main=False)
+        norm_parent = validate_branch_id(parent_branch, allow_main=True)
+        _, norm_scope = validate_tenant_scope("local", scope)
+        now_iso = now_utc_iso()
+        meta_dict = dict(metadata) if metadata else {}
+
+        with self._write_lock:
+            wconn = self._require_write_conn()
+            existing = wconn.execute(
+                "SELECT branch_id FROM memory_branches WHERE branch_id = ?",
+                (norm_branch,),
+            ).fetchone()
+            if existing is not None:
+                raise ValueError(f"Branch {norm_branch!r} already exists")
+            if norm_parent != MAIN_BRANCH:
+                parent_row = wconn.execute(
+                    "SELECT scope_id, status FROM memory_branches WHERE branch_id = ?",
+                    (norm_parent,),
+                ).fetchone()
+                if parent_row is None:
+                    raise KeyError(f"Parent branch {norm_parent!r} does not exist")
+                if str(parent_row["status"]) not in ("active", "conflicted"):
+                    raise ValueError(
+                        f"Cannot fork from parent branch {norm_parent!r} with status "
+                        f"{parent_row['status']!r}"
+                    )
+                if str(parent_row["scope_id"]) != norm_scope:
+                    raise PermissionError(
+                        f"Parent branch {norm_parent!r} belongs to scope "
+                        f"{parent_row['scope_id']!r}, not {norm_scope!r}"
+                    )
+
+            base_epoch = self._current_branch_epoch(wconn, norm_scope, norm_parent)
+            with wconn:
+                wconn.execute(
+                    """
+                    INSERT INTO memory_branches (
+                        branch_id, scope_id, parent_branch, base_epoch, owner_agent_id,
+                        status, verification_status, metadata_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, 'active', 'unverified', ?, ?, ?)
+                    """,
+                    (
+                        norm_branch,
+                        norm_scope,
+                        norm_parent,
+                        base_epoch,
+                        str(owner_agent_id or "local"),
+                        json.dumps(meta_dict, sort_keys=True),
+                        now_iso,
+                        now_iso,
+                    ),
+                )
+            row = wconn.execute(
+                "SELECT * FROM memory_branches WHERE branch_id = ?",
+                (norm_branch,),
+            ).fetchone()
+            assert row is not None
+            return self._branch_row_to_record(row)
+
+    def get_branch(self, branch_id: str) -> BranchRecord | None:
+        """Fetch metadata for *branch_id*, or ``None`` if not found."""
+        norm = validate_branch_id(branch_id, allow_main=True)
+        with self._read_lock:
+            rconn = self._require_read_conn()
+            row = rconn.execute(
+                "SELECT * FROM memory_branches WHERE branch_id = ?",
+                (norm,),
+            ).fetchone()
+        return self._branch_row_to_record(row) if row is not None else None
+
+    def list_branches(
+        self,
+        *,
+        scope: str | None = None,
+        status: str | None = None,
+    ) -> list[BranchRecord]:
+        """List speculative branches optionally filtered by *scope* and *status*."""
+        where_parts: list[str] = []
+        params: list[Any] = []
+        if scope and scope != "*":
+            where_parts.append("scope_id = ?")
+            params.append(scope)
+        if status:
+            if status not in VALID_BRANCH_STATUSES:
+                raise ValueError(f"Invalid branch status: {status!r}")
+            where_parts.append("status = ?")
+            params.append(status)
+        where_sql = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
+        with self._read_lock:
+            rconn = self._require_read_conn()
+            rows = rconn.execute(
+                f"SELECT * FROM memory_branches {where_sql} ORDER BY created_at DESC",
+                params,
+            ).fetchall()
+        return [self._branch_row_to_record(r) for r in rows]
+
+    def mark_branch_verification(
+        self,
+        branch_id: str,
+        verification_status: str,
+        *,
+        metadata_update: dict[str, Any] | None = None,
+    ) -> BranchRecord:
+        """Record CI / test verification state on *branch_id*."""
+        from archivist.storage.repository import now_utc_iso
+
+        norm = validate_branch_id(branch_id, allow_main=False)
+        norm_ver = (verification_status or "").strip().lower()
+        if norm_ver not in VALID_VERIFICATION_STATUSES:
+            raise ValueError(
+                f"verification_status must be one of {VALID_VERIFICATION_STATUSES}, got {verification_status!r}"
+            )
+        now_iso = now_utc_iso()
+        with self._write_lock:
+            wconn = self._require_write_conn()
+            row = wconn.execute(
+                "SELECT * FROM memory_branches WHERE branch_id = ?",
+                (norm,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown branch: {norm!r}")
+            meta = json.loads(row["metadata_json"] or "{}")
+            if metadata_update:
+                meta.update(metadata_update)
+            with wconn:
+                wconn.execute(
+                    "UPDATE memory_branches "
+                    "SET verification_status = ?, metadata_json = ?, updated_at = ? "
+                    "WHERE branch_id = ?",
+                    (norm_ver, json.dumps(meta, sort_keys=True), now_iso, norm),
+                )
+            updated = wconn.execute(
+                "SELECT * FROM memory_branches WHERE branch_id = ?",
+                (norm,),
+            ).fetchone()
+            assert updated is not None
+            return self._branch_row_to_record(updated)
+
+    def tombstone_memory(
+        self,
+        memory_id: str,
+        *,
+        branch_id: str,
+        reason: str = "branch_tombstone",
+        ctx: RequestContext | None = None,
+    ) -> SavedMemory:
+        """Logically hide/delete *memory_id* on *branch_id* without mutating parent."""
+        from archivist.storage.repository import now_utc_iso
+
+        norm_branch = validate_branch_id(branch_id, allow_main=False)
+        now_iso = now_utc_iso()
+        actor_id = ctx.principal_id if ctx is not None else "local"
+        source_client = ctx.source_client if ctx is not None else "unknown"
+        tid = f"tomb_{uuid.uuid4().hex[:12]}"
+
+        with self._write_lock:
+            wconn = self._require_write_conn()
+            b_row = wconn.execute(
+                "SELECT scope_id, status FROM memory_branches WHERE branch_id = ?",
+                (norm_branch,),
+            ).fetchone()
+            if b_row is None:
+                raise KeyError(f"Unknown branch: {norm_branch!r}")
+            if str(b_row["status"]) not in ("active", "conflicted"):
+                raise ValueError(
+                    f"Cannot write tombstone to branch {norm_branch!r} with status {b_row['status']!r}"
+                )
+            scope = str(b_row["scope_id"])
+            target = wconn.execute(
+                "SELECT id, scope_id FROM memory_chunks WHERE id = ?",
+                (memory_id,),
+            ).fetchone()
+            if target is None:
+                raise KeyError(f"Unknown memory_id: {memory_id!r}")
+            if str(target["scope_id"]) != scope:
+                raise PermissionError(
+                    f"Cannot tombstone memory {memory_id!r} belonging to scope {target['scope_id']!r}"
+                )
+
+            with wconn:
+                lamport = self._next_lamport_seq(wconn, scope, now_iso)
+                b_epoch = self._bump_branch_epoch(wconn, scope, norm_branch, now_iso)
+                t_hash = hashlib.sha256(
+                    f"{scope}\x00{norm_branch}\x00tombstone\x00{memory_id}".encode()
+                ).hexdigest()
+                wconn.execute(
+                    """
+                    INSERT INTO memory_chunks (
+                        id, scope_id, content, l0, l1, kind, tags_json,
+                        trust_tier, actor_id, source_client, created_at, updated_at,
+                        valid_at, invalid_at, expired_at, suppressed, suppress_reason,
+                        quarantine_reasons_json, content_hash, token_count,
+                        branch_id, lamport_seq, branch_epoch, tombstone_for_id, supersedes_id
+                    ) VALUES (?, ?, ?, '', '', 'tombstone', '[]', ?, ?, ?, ?, ?, ?, NULL, NULL, 1, ?, '[]', ?, 0, ?, ?, ?, ?, NULL)
+                    """,
+                    (
+                        tid,
+                        scope,
+                        f"[tombstone:{memory_id}]",
+                        TrustTier.T1_AGENT.value,
+                        actor_id,
+                        source_client,
+                        now_iso,
+                        now_iso,
+                        now_iso,
+                        reason or "branch_tombstone",
+                        t_hash,
+                        norm_branch,
+                        lamport,
+                        b_epoch,
+                        memory_id,
+                    ),
+                )
+            return SavedMemory(
+                memory_id=tid,
+                scope=scope,
+                kind="tombstone",
+                trust_tier=TrustTier.T1_AGENT.value,
+                quarantined=False,
+                redacted_count=0,
+                enrichment_status="synced",
+                deduplicated=False,
+                branch_id=norm_branch,
+                lamport_seq=lamport,
+                branch_epoch=b_epoch,
+            )
+
+    def discard_branch(self, branch_id: str) -> dict[str, Any]:
+        """Atomically purge all branch-local chunks, FTS5 rows, needles, and vectors."""
+        from archivist.storage.repository import now_utc_iso
+
+        norm_branch = validate_branch_id(branch_id, allow_main=False)
+        now_iso = now_utc_iso()
+
+        with self._write_lock:
+            wconn = self._require_write_conn()
+            b_row = wconn.execute(
+                "SELECT * FROM memory_branches WHERE branch_id = ?",
+                (norm_branch,),
+            ).fetchone()
+            if b_row is None:
+                return {
+                    "branch_id": norm_branch,
+                    "found": False,
+                    "purged_chunks": 0,
+                    "status": "not_found",
+                }
+            scope = str(b_row["scope_id"])
+            chunk_rows = wconn.execute(
+                "SELECT id FROM memory_chunks WHERE branch_id = ?",
+                (norm_branch,),
+            ).fetchall()
+            chunk_ids = [str(r["id"]) for r in chunk_rows]
+            try:
+                with wconn:
+                    for cid in chunk_ids:
+                        wconn.execute(
+                            "DELETE FROM memory_chunks_fts WHERE chunk_id = ?",
+                            (cid,),
+                        )
+                        self.vector_index.delete(wconn, cid)
+                        wconn.execute(
+                            "DELETE FROM needle_registry WHERE chunk_id = ?",
+                            (cid,),
+                        )
+                    wconn.execute(
+                        "DELETE FROM memory_chunks WHERE branch_id = ?",
+                        (norm_branch,),
+                    )
+                    wconn.execute(
+                        "DELETE FROM memory_branch_epochs WHERE scope_id = ? AND branch_id = ?",
+                        (scope, norm_branch),
+                    )
+                    wconn.execute(
+                        "UPDATE memory_branches SET status = 'discarded', updated_at = ? "
+                        "WHERE branch_id = ?",
+                        (now_iso, norm_branch),
+                    )
+                self.vector_index.on_commit()
+            except Exception:
+                self.vector_index.on_rollback()
+                raise
+
+        return {
+            "branch_id": norm_branch,
+            "scope": scope,
+            "found": True,
+            "purged_chunks": len(chunk_ids),
+            "status": "discarded",
+        }
+
+    def list_branch_chunks(
+        self,
+        branch_id: str,
+        *,
+        include_tombstones: bool = True,
+        include_suppressed: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Return chunks written directly on *branch_id* ordered by ``(lamport_seq, created_at)``."""
+        norm = validate_branch_id(branch_id, allow_main=True)
+        where_parts = ["branch_id = ?"]
+        params: list[Any] = [norm]
+        if not include_suppressed and not include_tombstones:
+            where_parts.append("suppressed = 0")
+        elif not include_suppressed and include_tombstones:
+            where_parts.append("(suppressed = 0 OR tombstone_for_id IS NOT NULL)")
+        where_sql = " AND ".join(where_parts)
+        with self._read_lock:
+            rconn = self._require_read_conn()
+            rows = rconn.execute(
+                f"SELECT * FROM memory_chunks WHERE {where_sql} "
+                "ORDER BY lamport_seq ASC, created_at ASC",
+                params,
+            ).fetchall()
+        return [self._row_to_dict(r) for r in rows]
+
     def save_memory(
         self,
         content: str,
@@ -428,6 +965,7 @@ class LocalMemoryStore:
         valid_to: str | None = None,
         event_time: str | None = None,
         supersedes_id: str | None = None,
+        branch_id: str = MAIN_BRANCH,
         deduplicate: bool = True,
         pre_commit_hook: Any | None = None,
     ) -> SavedMemory:
@@ -442,6 +980,7 @@ class LocalMemoryStore:
         )
 
         _, scope = validate_tenant_scope("local", scope)
+        norm_branch = validate_branch_id(branch_id, allow_main=True)
 
         fw_result = self._screen_content(content, ctx=ctx, trust_tier=trust_tier)
         sanitized = fw_result.text
@@ -497,17 +1036,40 @@ class LocalMemoryStore:
         with self._write_lock:
             wconn = self._require_write_conn()
 
+            if norm_branch != MAIN_BRANCH:
+                b_row = wconn.execute(
+                    "SELECT scope_id, status FROM memory_branches WHERE branch_id = ?",
+                    (norm_branch,),
+                ).fetchone()
+                if b_row is None:
+                    raise KeyError(f"Unknown branch: {norm_branch!r}")
+                if str(b_row["status"]) not in ("active", "conflicted"):
+                    raise ValueError(
+                        f"Cannot save to branch {norm_branch!r} with status {b_row['status']!r}"
+                    )
+                if str(b_row["scope_id"]) != scope:
+                    raise PermissionError(
+                        f"Branch {norm_branch!r} belongs to scope {b_row['scope_id']!r}, "
+                        f"not {scope!r}"
+                    )
+
             # HIGH-5 / C-1: Enforce scope isolation, suppression protection, and
             # trust-tier monotonicity on explicit memory_id overwrites.
             if memory_id is not None:
                 existing_row = wconn.execute(
-                    "SELECT scope_id, trust_tier, suppressed FROM memory_chunks WHERE id = ?",
+                    "SELECT scope_id, trust_tier, suppressed, branch_id "
+                    "FROM memory_chunks WHERE id = ?",
                     (mid,),
                 ).fetchone()
                 if existing_row is not None:
                     if str(existing_row["scope_id"]) != scope:
                         raise PermissionError(
                             f"Cannot overwrite chunk '{mid}' belonging to a different scope"
+                        )
+                    if str(existing_row["branch_id"] or MAIN_BRANCH) != norm_branch:
+                        raise PermissionError(
+                            f"Cannot overwrite chunk '{mid}' belonging to branch "
+                            f"{existing_row['branch_id']!r} from branch {norm_branch!r}"
                         )
                     if int(existing_row["suppressed"] or 0) != 0:
                         raise PermissionError(f"Cannot overwrite suppressed chunk '{mid}'")
@@ -516,9 +1078,10 @@ class LocalMemoryStore:
                         TrustTier(str(existing_row["trust_tier"])),
                     )
 
+            prev_row = None
             if supersedes_id:
                 prev_row = wconn.execute(
-                    "SELECT scope_id, trust_tier FROM memory_chunks WHERE id = ?",
+                    "SELECT scope_id, trust_tier, branch_id FROM memory_chunks WHERE id = ?",
                     (supersedes_id,),
                 ).fetchone()
                 if prev_row is not None:
@@ -536,10 +1099,10 @@ class LocalMemoryStore:
 
             if deduplicate and memory_id is None and not supersedes_id:
                 dup = wconn.execute(
-                    "SELECT id, trust_tier FROM memory_chunks "
-                    "WHERE scope_id = ? AND content_hash = ? AND suppressed = 0 AND expired_at IS NULL "
-                    "LIMIT 1",
-                    (scope, content_hash),
+                    "SELECT id, trust_tier, lamport_seq, branch_epoch FROM memory_chunks "
+                    "WHERE scope_id = ? AND branch_id = ? AND content_hash = ? "
+                    "AND suppressed = 0 AND expired_at IS NULL LIMIT 1",
+                    (scope, norm_branch, content_hash),
                 ).fetchone()
                 if dup is not None:
                     return SavedMemory(
@@ -552,18 +1115,39 @@ class LocalMemoryStore:
                         enrichment_status="synced",
                         deduplicated=True,
                         quarantine_reasons=tuple(quarantine_reasons),
+                        branch_id=norm_branch,
+                        lamport_seq=int(dup["lamport_seq"] or 0),
+                        branch_epoch=int(dup["branch_epoch"] or 0),
                     )
 
+            # Branch writes superseding an inherited parent row never mutate parent rows;
+            # they record tombstone_for_id so overlay reads hide the parent row cleanly.
+            branch_tombstone_target: str | None = None
+            if supersedes_id and norm_branch != MAIN_BRANCH:
+                prev_branch = (
+                    str(prev_row["branch_id"] or MAIN_BRANCH)
+                    if prev_row is not None
+                    else MAIN_BRANCH
+                )
+                if prev_branch != norm_branch:
+                    branch_tombstone_target = supersedes_id
+
+            lamport_seq = 0
+            branch_epoch = 0
             try:
                 with wconn:
-                    if supersedes_id:
+                    lamport_seq = self._next_lamport_seq(wconn, scope, now_iso)
+                    branch_epoch = self._bump_branch_epoch(wconn, scope, norm_branch, now_iso)
+
+                    if supersedes_id and branch_tombstone_target is None:
                         wconn.execute(
                             "UPDATE memory_chunks "
                             "SET expired_at = COALESCE(expired_at, ?), "
                             "    invalid_at = COALESCE(NULLIF(invalid_at, ''), ?), "
                             "    updated_at = ? "
-                            "WHERE id = ? AND scope_id = ? AND expired_at IS NULL",
-                            (now_iso, eff_valid_from, now_iso, supersedes_id, scope),
+                            "WHERE id = ? AND scope_id = ? AND branch_id = ? "
+                            "AND expired_at IS NULL",
+                            (now_iso, eff_valid_from, now_iso, supersedes_id, scope, norm_branch),
                         )
                     wconn.execute(
                         """
@@ -571,8 +1155,9 @@ class LocalMemoryStore:
                             id, scope_id, content, l0, l1, kind, tags_json,
                             trust_tier, actor_id, source_client, created_at, updated_at,
                             valid_at, invalid_at, expired_at, suppressed, suppress_reason,
-                            quarantine_reasons_json, content_hash, token_count
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, '', ?, ?, ?)
+                            quarantine_reasons_json, content_hash, token_count,
+                            branch_id, lamport_seq, branch_epoch, tombstone_for_id, supersedes_id
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, '', ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT (id) DO UPDATE SET
                             content = excluded.content,
                             l0 = excluded.l0,
@@ -588,7 +1173,11 @@ class LocalMemoryStore:
                             expired_at = NULL,
                             quarantine_reasons_json = excluded.quarantine_reasons_json,
                             content_hash = excluded.content_hash,
-                            token_count = excluded.token_count
+                            token_count = excluded.token_count,
+                            lamport_seq = excluded.lamport_seq,
+                            branch_epoch = excluded.branch_epoch,
+                            tombstone_for_id = excluded.tombstone_for_id,
+                            supersedes_id = excluded.supersedes_id
                         """,
                         (
                             mid,
@@ -608,6 +1197,11 @@ class LocalMemoryStore:
                             json.dumps(quarantine_reasons),
                             content_hash,
                             tok_count,
+                            norm_branch,
+                            lamport_seq,
+                            branch_epoch,
+                            branch_tombstone_target,
+                            supersedes_id,
                         ),
                     )
                     wconn.execute(
@@ -619,9 +1213,9 @@ class LocalMemoryStore:
                         "VALUES (?, ?, ?, ?, ?)",
                         (mid, scope, sanitized, l0, tags_str),
                     )
-                    # INIT-036/SPEC-005: populate deterministic zero-LLM entities for clean writes
-                    # so local memory_save notes produce a rich index out of the box.
-                    if effective_tier != TrustTier.T3_QUARANTINED:
+                    # Only mutate shared entity inventory on main so discarded branches
+                    # leave zero entity refcount residue.
+                    if norm_branch == MAIN_BRANCH and effective_tier != TrustTier.T3_QUARANTINED:
                         from archivist.write.pre_extractor import extract_index_entities
 
                         ent_rows = [
@@ -657,6 +1251,9 @@ class LocalMemoryStore:
             enrichment_status="synced",
             deduplicated=False,
             quarantine_reasons=tuple(quarantine_reasons),
+            branch_id=norm_branch,
+            lamport_seq=lamport_seq,
+            branch_epoch=branch_epoch,
         )
 
     def forget_memory(
@@ -771,6 +1368,7 @@ class LocalMemoryStore:
         return self._row_to_dict(row)
 
     def _row_to_dict(self, row: sqlite3.Row) -> dict[str, Any]:
+        keys = row.keys()
         return {
             "id": str(row["id"]),
             "scope": str(row["scope_id"]),
@@ -795,6 +1393,13 @@ class LocalMemoryStore:
             "suppress_reason": str(row["suppress_reason"] or ""),
             "quarantine_reasons": json.loads(row["quarantine_reasons_json"] or "[]"),
             "token_count": int(row["token_count"] or 0),
+            "branch_id": str(row["branch_id"])
+            if "branch_id" in keys and row["branch_id"]
+            else MAIN_BRANCH,
+            "lamport_seq": int(row["lamport_seq"] or 0) if "lamport_seq" in keys else 0,
+            "branch_epoch": int(row["branch_epoch"] or 0) if "branch_epoch" in keys else 0,
+            "tombstone_for_id": row["tombstone_for_id"] if "tombstone_for_id" in keys else None,
+            "supersedes_id": row["supersedes_id"] if "supersedes_id" in keys else None,
         }
 
     def search_memories(
@@ -806,10 +1411,17 @@ class LocalMemoryStore:
         kind: str | None = None,
         as_of: str | None = None,
         include_quarantined: bool = False,
+        branch_id: str = MAIN_BRANCH,
     ) -> list[dict[str, Any]]:
-        """Hybrid vector + FTS5 BM25 search fused with RRF (k=60), excluding T3 by default."""
+        """Hybrid vector + FTS5 BM25 search fused with RRF (k=60), excluding T3 by default.
+
+        Supports zero-copy speculative branch overlay reads when *branch_id* != ``"main"``:
+        returns chunks from *branch_id* plus inherited parent chunks at
+        ``branch_epoch <= base_epoch`` excluding any chunk tombstoned/superseded on the branch.
+        """
         if limit <= 0:
             return []
+        norm_branch = validate_branch_id(branch_id, allow_main=True)
         search_scopes = list(scopes) if scopes else ["*"]
 
         q_vec = self.onnx.embed_one(query)
@@ -819,11 +1431,14 @@ class LocalMemoryStore:
         # Deduplicate search scopes so repeated entries cannot double vector RRF scores.
         dedup_scopes = list(dict.fromkeys(search_scopes))
 
-        vec_limit = max(limit * 3, 24)
+        vec_limit = max(limit * 4, 32)
         fts_query = _make_fts_query(query)
 
         with self._read_lock:
             rconn = self._require_read_conn()
+            max_epoch_by_branch, tombstoned_ids, chain_order = self._resolve_branch_visibility(
+                rconn, norm_branch
+            )
 
             # 1. Dense vector recall per scope.
             for sc in dedup_scopes:
@@ -854,13 +1469,35 @@ class LocalMemoryStore:
                     cid = str(row["chunk_id"])
                     rrf_scores[cid] = rrf_scores.get(cid, 0.0) + (1.0 / (rrf_k + rank))
 
+            # 2b. For speculative branches, guarantee branch-local active chunks are included
+            # in candidate evaluation even if parent corpus is large.
+            if norm_branch != MAIN_BRANCH:
+                branch_only = [b for b in chain_order if b != MAIN_BRANCH]
+                b_ph = ",".join("?" for _ in branch_only)
+                b_params: list[Any] = list(branch_only)
+                scope_clause = ""
+                if dedup_scopes != ["*"]:
+                    s_ph = ",".join("?" for _ in dedup_scopes)
+                    scope_clause = f" AND scope_id IN ({s_ph})"
+                    b_params.extend(dedup_scopes)
+                b_rows = rconn.execute(
+                    f"SELECT id FROM memory_chunks "
+                    f"WHERE branch_id IN ({b_ph}) AND suppressed = 0{scope_clause} "
+                    f"ORDER BY lamport_seq DESC LIMIT ?",
+                    [*b_params, vec_limit],
+                ).fetchall()
+                for rank, br in enumerate(b_rows, start=1):
+                    cid = str(br["id"])
+                    if cid not in rrf_scores:
+                        rrf_scores[cid] = 1.0 / (rrf_k + rank + 10.0)
+
             if not rrf_scores:
                 return []
 
             cand_ids = [
                 cid
                 for cid, _ in sorted(rrf_scores.items(), key=lambda kv: kv[1], reverse=True)[
-                    : max(limit * 3, 25)
+                    : max(limit * 5, 40)
                 ]
             ]
             ph = ",".join("?" for _ in cand_ids)
@@ -879,6 +1516,14 @@ class LocalMemoryStore:
         for cid in cand_ids:
             item = by_id.get(cid)
             if item is None:
+                continue
+            item_branch = item.get("branch_id", MAIN_BRANCH)
+            max_ep = max_epoch_by_branch.get(item_branch)
+            if max_ep is None:
+                continue
+            if int(item.get("branch_epoch", 0)) > max_ep:
+                continue
+            if cid in tombstoned_ids:
                 continue
             if not include_quarantined and not is_retrievable_by_default(item["trust_tier"]):
                 continue
@@ -923,6 +1568,57 @@ class LocalMemoryStore:
 
         return filtered[:limit]
 
+    def _load_stable_prefix_pool(
+        self,
+        *,
+        scopes: Sequence[str] | None,
+        branch_id: str,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Load active non-quarantined main-branch stable memories for prefix-stable packing."""
+        from archivist.retrieval.context_packer import STABLE_MEMORY_KINDS, is_stable_memory
+
+        search_scopes = list(scopes) if scopes else ["*"]
+        with self._read_lock:
+            rconn = self._require_read_conn()
+            max_epoch_by_branch, tombstoned_ids, _ = self._resolve_branch_visibility(
+                rconn, branch_id
+            )
+            main_cap = max_epoch_by_branch.get(MAIN_BRANCH, 0)
+            where_parts = [
+                "branch_id = ?",
+                "branch_epoch <= ?",
+                "suppressed = 0",
+                "expired_at IS NULL",
+                "trust_tier != ?",
+            ]
+            params: list[Any] = [MAIN_BRANCH, main_cap, TrustTier.T3_QUARANTINED.value]
+            if search_scopes != ["*"]:
+                ph = ",".join("?" for _ in search_scopes)
+                where_parts.append(f"scope_id IN ({ph})")
+                params.extend(search_scopes)
+
+            rows = rconn.execute(
+                f"SELECT * FROM memory_chunks WHERE {' AND '.join(where_parts)} "
+                "ORDER BY created_at ASC, id ASC",
+                params,
+            ).fetchall()
+
+            # Cache epoch reflects the highest branch_epoch among main stable memories
+            # visible at this snapshot — stays constant while only volatile/episodic
+            # or branch-local writes occur!
+            stable_items: list[dict[str, Any]] = []
+            max_stable_epoch = 0
+            for r in rows:
+                item = self._row_to_dict(r)
+                if item["id"] in tombstoned_ids:
+                    continue
+                if item["kind"].lower() in STABLE_MEMORY_KINDS or is_stable_memory(item):
+                    stable_items.append(item)
+                    ep = int(item.get("branch_epoch") or 0)
+                    if ep > max_stable_epoch:
+                        max_stable_epoch = ep
+        return stable_items, max_stable_epoch
+
     def build_context(
         self,
         query: str,
@@ -931,16 +1627,76 @@ class LocalMemoryStore:
         max_tokens: int = 4000,
         as_of: str | None = None,
         limit: int = 12,
+        branch_id: str = MAIN_BRANCH,
+        prefix_stable: bool = False,
+        prefix_budget_share: float = 0.65,
     ) -> dict[str, Any]:
-        """Single-call hybrid retrieval + tier-aware packing + structural framing."""
+        """Single-call hybrid retrieval + tier-aware packing + structural framing.
+
+        When *prefix_stable* is True (INIT-040/SPEC-003), splits the output into a
+        byte-identical append-only ``stable_prefix`` (for Anthropic Prompt Caching and
+        xAI Automatic Prefix Caching) and a query/branch-specific ``volatile_delta``.
+        """
+        norm_branch = validate_branch_id(branch_id, allow_main=True)
         hits = self.search_memories(
             query,
             scopes=scopes,
             limit=limit,
             as_of=as_of,
             include_quarantined=False,
+            branch_id=norm_branch,
         )
-        packed: PackedContext = pack_context(
+        if prefix_stable:
+            from archivist.retrieval.context_packer import pack_context_cache_stable
+
+            stable_pool, cache_epoch = self._load_stable_prefix_pool(
+                scopes=scopes,
+                branch_id=norm_branch,
+            )
+            packed = pack_context_cache_stable(
+                hits,
+                max_tokens=max_tokens,
+                stable_pool=stable_pool,
+                query=query,
+                prefix_budget_share=prefix_budget_share,
+                cache_epoch=cache_epoch,
+            )
+            combined = "\n\n".join(
+                part for part in (packed.stable_prefix, packed.volatile_delta) if part
+            )
+            return {
+                "query": query,
+                "scopes": list(scopes) if scopes else ["*"],
+                "branch_id": norm_branch,
+                "context": combined,
+                "stable_prefix": packed.stable_prefix,
+                "volatile_delta": packed.volatile_delta,
+                "prefix_hash": packed.prefix_hash,
+                "prefix_tokens": packed.prefix_tokens,
+                "delta_tokens": packed.delta_tokens,
+                "cache_epoch": packed.cache_epoch,
+                "prefix_stable": True,
+                "sources": [
+                    {
+                        "id": s["id"],
+                        "uri": f"archivist://{s['scope']}/memory/{s['id']}",
+                        "scope": s["scope"],
+                        "kind": s["kind"],
+                        "trust_tier": s["trust_tier"],
+                        "branch_id": s.get("branch_id", MAIN_BRANCH),
+                        "score": s.get("score", 0.0),
+                        "tier": s.get("_packed_tier", "l2"),
+                        "cache_segment": s.get("_cache_segment", "volatile_delta"),
+                    }
+                    for s in packed.sources
+                ],
+                "total_tokens": packed.total_tokens,
+                "budget_tokens": packed.budget_tokens,
+                "token_savings_pct": packed.token_savings_pct,
+                "dropped_count": packed.dropped_count,
+            }
+
+        packed = pack_context(
             hits,
             max_tokens=max_tokens,
             tier_policy="adaptive",
@@ -950,6 +1706,7 @@ class LocalMemoryStore:
         return {
             "query": query,
             "scopes": list(scopes) if scopes else ["*"],
+            "branch_id": norm_branch,
             "context": framed,
             "sources": [
                 {
@@ -958,6 +1715,7 @@ class LocalMemoryStore:
                     "scope": s["scope"],
                     "kind": s["kind"],
                     "trust_tier": s["trust_tier"],
+                    "branch_id": s.get("branch_id", MAIN_BRANCH),
                     "score": s.get("score", 0.0),
                     "tier": s.get("_packed_tier", "l2"),
                 }
@@ -976,20 +1734,22 @@ class LocalMemoryStore:
         memory_id: str | None = None,
         limit: int = 20,
         include_suppressed: bool = False,
+        branch_id: str = MAIN_BRANCH,
     ) -> dict[str, Any]:
         """Inspect single memory provenance or scope inventory (including quarantined items)."""
         if memory_id:
             item = self.get_memory(memory_id)
             return {"found": item is not None, "memory": item}
 
-        where_parts: list[str] = []
-        params: list[Any] = []
+        norm_branch = validate_branch_id(branch_id, allow_main=True)
+        where_parts: list[str] = ["branch_id = ?"]
+        params: list[Any] = [norm_branch]
         if scope and scope != "*":
             where_parts.append("scope_id = ?")
             params.append(scope)
         if not include_suppressed:
             where_parts.append("suppressed = 0")
-        where_sql = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
+        where_sql = f"WHERE {' AND '.join(where_parts)}"
         params.append(max(1, int(limit)))
 
         with self._read_lock:
@@ -1008,6 +1768,7 @@ class LocalMemoryStore:
 
         return {
             "scope": scope or "*",
+            "branch_id": norm_branch,
             "total_shown": len(items),
             "trust_tier_counts": tier_counts,
             "quarantined_count": tier_counts.get(TrustTier.T3_QUARANTINED.value, 0),
@@ -1025,6 +1786,7 @@ class LocalMemoryStore:
         limit: int = 20,
         include_quarantined: bool = False,
         include_suppressed: bool = False,
+        branch_id: str = MAIN_BRANCH,
     ) -> dict[str, Any]:
         """Build a compact, quarantine-safe, framed index payload (INIT-036/SPEC-002..005).
 
@@ -1041,21 +1803,22 @@ class LocalMemoryStore:
                 return True
             return any(fnmatch.fnmatchcase(sid, pat) for pat in allowed_scopes)
 
-        where_parts: list[str] = []
-        params: list[Any] = []
+        norm_branch = validate_branch_id(branch_id, allow_main=True)
+        where_parts: list[str] = ["branch_id = ?"]
+        params: list[Any] = [norm_branch]
         if scope and scope != "*":
             where_parts.append("scope_id = ?")
             params.append(scope)
         if not include_suppressed:
             where_parts.append("suppressed = 0")
-        base_where = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
+        base_where = f"WHERE {' AND '.join(where_parts)}"
 
         list_parts = list(where_parts)
         list_params = list(params)
         if not include_quarantined:
             list_parts.append("trust_tier != ?")
             list_params.append(TrustTier.T3_QUARANTINED.value)
-        list_where = f"WHERE {' AND '.join(list_parts)}" if list_parts else ""
+        list_where = f"WHERE {' AND '.join(list_parts)}"
 
         eff_limit = max(1, min(int(limit), 50))
         fetch_cap = eff_limit if allowed_scopes is None else max(eff_limit * 4, 200)
@@ -1173,7 +1936,12 @@ class LocalMemoryStore:
             "token_estimate": count_tokens(framed_md),
         }
 
-    def stats(self, *, allowed_scopes: Sequence[str] | None = None) -> dict[str, Any]:
+    def stats(
+        self,
+        *,
+        allowed_scopes: Sequence[str] | None = None,
+        branch_id: str = MAIN_BRANCH,
+    ) -> dict[str, Any]:
         """Return compact storage & token savings summary for ``archivist://health`` & stats.
 
         When *allowed_scopes* is provided (non-admin strict RBAC caller), totals and
@@ -1182,14 +1950,19 @@ class LocalMemoryStore:
         """
         import fnmatch
 
+        norm_branch = validate_branch_id(branch_id, allow_main=True)
         with self._read_lock:
             rconn = self._require_read_conn()
             rows = rconn.execute(
                 "SELECT scope_id, trust_tier, COUNT(*) AS cnt, "
                 "COALESCE(SUM(token_count), 0) AS tok "
-                "FROM memory_chunks WHERE suppressed = 0 "
-                "GROUP BY scope_id, trust_tier"
+                "FROM memory_chunks WHERE suppressed = 0 AND branch_id = ? "
+                "GROUP BY scope_id, trust_tier",
+                (norm_branch,),
             ).fetchall()
+            active_branches_row = rconn.execute(
+                "SELECT COUNT(*) AS cnt FROM memory_branches WHERE status = 'active'"
+            ).fetchone()
 
         total = 0
         quarantined = 0
@@ -1216,6 +1989,8 @@ class LocalMemoryStore:
             "embed_model": self.metadata.embed_model,
             "vector_dim": self.metadata.vector_dim,
             "vector_backend": self.vector_index.backend_name,
+            "branch_id": norm_branch,
+            "active_branches": int(active_branches_row["cnt"]) if active_branches_row else 0,
             "active_memories": total,
             "quarantined_memories": quarantined,
             "total_stored_tokens": total_tokens,

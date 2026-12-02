@@ -102,6 +102,18 @@ COMPETITOR_SYSTEMS: dict[str, HeadToHeadSystemSpec] = {
         endpoint_env_var="HINDSIGHT_BENCH_URL",
         docker_image_hint="vectorize/hindsight:latest",
     ),
+    "letta": HeadToHeadSystemSpec(
+        name="letta",
+        kind="http_adapter",
+        description="Letta (MemGPT) Dockerized HTTP adapter (POST /ingest, POST /retrieve)",
+        endpoint_env_var="LETTA_BENCH_URL",
+        docker_image_hint="letta/letta:latest",
+    ),
+    "raw_claude_md": HeadToHeadSystemSpec(
+        name="raw_claude_md",
+        kind="raw_claude_md",
+        description="Flat append-only CLAUDE.md baseline truncated to max_tokens budget",
+    ),
 }
 
 
@@ -173,6 +185,96 @@ async def _run_full_context_baseline(
     maybe_ci(scores, "overall_accuracy", bucket)
     summary = {
         "system": "full_context",
+        "status": "completed",
+        "evaluated_questions": len(items),
+        "overall_accuracy": bucket.get("overall_accuracy", 0.0),
+        "overall_accuracy_ci95": bucket.get("overall_accuracy_ci95"),
+        "latency_p50_ms": round(percentile(latencies, 50), 2),
+        "median_context_tokens": round(percentile(ctx_tokens, 50), 1),
+    }
+    return summary, correct_by_qid
+
+
+async def _run_raw_claude_md_baseline(
+    *,
+    items: list[dict[str, Any]],
+    max_tokens: int,
+    dry_run: bool,
+    eval_client: OpenAICompatEvalClient | None,
+) -> tuple[dict[str, Any], dict[str, bool]]:
+    """Flat append-only CLAUDE.md baseline truncated cleanly to *max_tokens*."""
+    from archivist.utils.tokenizer import count_tokens
+
+    correct_by_qid: dict[str, bool] = {}
+    latencies: list[float] = []
+    ctx_tokens: list[float] = []
+
+    for it in items:
+        qid = str(it.get("question_id", ""))
+        question = str(it.get("question", ""))
+        answer_gt = str(it.get("answer", ""))
+        question_type = str(it.get("question_type", "unknown"))
+        question_date = str(it.get("question_date") or "").strip()
+        is_abs = qid.endswith("_abs")
+        md_files, _ = _sessions_to_markdown(
+            it.get("haystack_sessions", []),
+            it.get("haystack_dates", []),
+            qid,
+            session_ids=it.get("haystack_session_ids"),
+        )
+        t0 = time.perf_counter()
+        # Append-only CLAUDE.md: keep most-recent entries up to max_tokens.
+        kept: list[str] = []
+        toks = 0
+        for _, content in reversed(md_files):
+            for ln in reversed(content.splitlines()):
+                lt = count_tokens(ln)
+                if toks + lt > max_tokens:
+                    break
+                kept.append(ln)
+                toks += lt
+            if toks >= max_tokens:
+                break
+        claude_md = "\n".join(reversed(kept))
+        lat_ms = (time.perf_counter() - t0) * 1000.0
+
+        if dry_run:
+            ok = True if is_abs else (answer_gt.lower() in claude_md.lower())
+        else:
+            assert eval_client is not None
+            date_hdr = f"Current date: {question_date}\n\n" if question_date else ""
+            hyp = await eval_client.chat_completion(
+                role="answer_raw_claude_md",
+                prompt=f"{date_hdr}CLAUDE.md:\n{claude_md}\n\nQuestion: {question}\n\nAnswer concisely:",
+                max_tokens=256,
+                temperature=0.0,
+                use_judge_endpoint=False,
+            )
+            j_prompt = _get_judge_prompt(
+                task=question_type,
+                question=question,
+                answer=answer_gt,
+                response=hyp,
+                abstention=is_abs,
+            )
+            verdict = await eval_client.chat_completion(
+                role="judge_raw_claude_md",
+                prompt=j_prompt,
+                max_tokens=10,
+                temperature=0.0,
+                use_judge_endpoint=True,
+            )
+            ok = "yes" in (verdict or "").strip().lower()
+
+        correct_by_qid[qid] = ok
+        latencies.append(lat_ms)
+        ctx_tokens.append(float(toks))
+
+    scores = [1.0 if ok else 0.0 for ok in correct_by_qid.values()]
+    bucket: dict[str, Any] = {}
+    maybe_ci(scores, "overall_accuracy", bucket)
+    summary = {
+        "system": "raw_claude_md",
         "status": "completed",
         "evaluated_questions": len(items),
         "overall_accuracy": bucket.get("overall_accuracy", 0.0),
@@ -287,9 +389,11 @@ async def run_head_to_head(
         "archivist_v3_zero_llm",
         "archivist_v3_consolidated",
         "full_context",
+        "raw_claude_md",
         "mem0_oss",
         "graphiti",
         "hindsight",
+        "letta",
     ),
     data_file: str | None = None,
     max_tokens: int = DEFAULT_MAX_TOKENS,
@@ -376,6 +480,16 @@ async def run_head_to_head(
             )
             rows.append(fc_row)
             outcomes_by_system["full_context"] = fc_out
+
+        if "raw_claude_md" in systems:
+            rc_row, rc_out = await _run_raw_claude_md_baseline(
+                items=items,
+                max_tokens=max_tokens,
+                dry_run=dry_run,
+                eval_client=eval_client,
+            )
+            rows.append(rc_row)
+            outcomes_by_system["raw_claude_md"] = rc_out
 
         for sname in systems:
             spec = COMPETITOR_SYSTEMS[sname]

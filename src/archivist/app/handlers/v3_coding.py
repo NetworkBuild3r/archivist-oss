@@ -179,6 +179,22 @@ def _resolve_tenant_id() -> str:
     return os.environ.get("ARCHIVIST_TENANT_ID", "local").strip() or "local"
 
 
+def _resolve_active_branch(arguments: dict[str, Any]) -> str:
+    """Resolve active speculative branch from explicit arg or ARCHIVIST_BRANCH env var.
+
+    Zero schema tokens added to CODING_TOOLS: subagent hooks set ARCHIVIST_BRANCH
+    in the worker process environment so worker LLMs never manage branch IDs.
+    """
+    raw = str(arguments.get("branch_id") or os.environ.get("ARCHIVIST_BRANCH", "") or "").strip()
+    return raw or "main"
+
+
+def _resolve_prefix_stable(arguments: dict[str, Any]) -> bool:
+    if "prefix_stable" in arguments:
+        return bool(arguments["prefix_stable"])
+    return os.environ.get("ARCHIVIST_PREFIX_STABLE", "").strip().lower() in ("1", "true", "yes")
+
+
 def get_local_store() -> LocalMemoryStore:
     """Return active :class:`LocalMemoryStore`, initializing lazily on first call."""
     global _LOCAL_STORE
@@ -592,12 +608,16 @@ async def _handle_memory_context(arguments: dict[str, Any]) -> list[TextContent]
                     "sources": [],
                 }
             )
+    active_branch = _resolve_active_branch(arguments)
+    prefix_stable = _resolve_prefix_stable(arguments)
     result = await asyncio.to_thread(
         store.build_context,
         query,
         scopes=scopes,
         max_tokens=max_tokens,
         as_of=str(as_of) if as_of else None,
+        branch_id=active_branch,
+        prefix_stable=prefix_stable,
     )
     return _json_text(result)
 
@@ -779,6 +799,7 @@ async def _handle_memory_save(arguments: dict[str, Any]) -> list[TextContent]:
         )
 
     local_supersedes_id = str(arguments.get("supersedes_id") or "").strip() or None
+    active_branch = _resolve_active_branch(arguments)
     store = await asyncio.to_thread(get_local_store)
     try:
         saved = await asyncio.to_thread(
@@ -789,6 +810,7 @@ async def _handle_memory_save(arguments: dict[str, Any]) -> list[TextContent]:
             tags=tags,
             ctx=ctx,
             supersedes_id=local_supersedes_id,
+            branch_id=active_branch,
         )
     except PermissionError:
         return _json_text(_enumeration_safe_denial())
@@ -797,6 +819,7 @@ async def _handle_memory_save(arguments: dict[str, Any]) -> list[TextContent]:
             "memory_id": saved.memory_id,
             "uri": f"archivist://{saved.scope}/memory/{saved.memory_id}",
             "scope": saved.scope,
+            "branch_id": saved.branch_id,
             "kind": saved.kind,
             "trust_tier": saved.trust_tier,
             "quarantined": saved.quarantined,
@@ -880,6 +903,7 @@ async def _handle_memory_search(arguments: dict[str, Any]) -> list[TextContent]:
         scopes = _expand_glob_scopes_for_caller(candidate_scopes, arguments)
         if not scopes:
             return _json_text({"query": query, "scopes": [], "count": 0, "results": []})
+    active_branch = _resolve_active_branch(arguments)
     hits = await asyncio.to_thread(
         store.search_memories,
         query,
@@ -887,6 +911,7 @@ async def _handle_memory_search(arguments: dict[str, Any]) -> list[TextContent]:
         limit=limit,
         kind=str(kind) if kind else None,
         include_quarantined=False,
+        branch_id=active_branch,
     )
     return _json_text(
         {

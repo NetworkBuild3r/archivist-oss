@@ -20,7 +20,11 @@ logger = logging.getLogger("archivist.migrations")
 
 Dialect = Literal["sqlite", "postgres"]
 
-_MIGRATION_VERSIONS: tuple[str, ...] = ("001_v3_bitemporal", "002_zero_trust_auth")
+_MIGRATION_VERSIONS: tuple[str, ...] = (
+    "001_v3_bitemporal",
+    "002_zero_trust_auth",
+    "003_speculative_branches",
+)
 
 
 def list_migration_versions() -> tuple[str, ...]:
@@ -209,6 +213,32 @@ def _upgrade_legacy_sqlite_tables(conn: sqlite3.Connection) -> None:
                 "ON relationships (source_entity_id, target_entity_id, relation_type) "
                 "WHERE expired_at IS NULL"
             )
+            conn.commit()
+
+    for table_name, idx_sql in (
+        (
+            "v3_chunks",
+            "CREATE INDEX IF NOT EXISTS idx_v3_chunks_branch_overlay "
+            "ON v3_chunks (tenant_id, scope_id, branch_id, branch_epoch)",
+        ),
+        (
+            "memory_chunks",
+            "CREATE INDEX IF NOT EXISTS idx_memory_chunks_branch_overlay "
+            "ON memory_chunks (scope_id, branch_id, branch_epoch)",
+        ),
+    ):
+        if _sqlite_table_exists(conn, table_name):
+            cols = _sqlite_columns(conn, table_name)
+            for col, typedef in (
+                ("branch_id", "TEXT NOT NULL DEFAULT 'main'"),
+                ("lamport_seq", "INTEGER NOT NULL DEFAULT 0"),
+                ("branch_epoch", "INTEGER NOT NULL DEFAULT 0"),
+                ("tombstone_for_id", "TEXT"),
+                ("supersedes_id", "TEXT"),
+            ):
+                if col not in cols:
+                    conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {col} {typedef}")
+            conn.execute(idx_sql)
             conn.commit()
 
 
