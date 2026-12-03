@@ -23,12 +23,19 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from archivist.security.trust_tiers import TrustTier
+from archivist.security.trust_tiers import TrustTier, assert_monotonic_supersession
 from archivist.storage.local_store import (
     MAIN_BRANCH,
+    BranchRecord,
     LocalMemoryStore,
     validate_branch_id,
 )
+
+_QUARANTINED_EXCERPT_PLACEHOLDER = (
+    "[quarantined content redacted — inspect explicitly by memory_id]"
+)
+_MAX_DIFF_CHUNKS = 500
+_MAX_DIFF_CONFLICTS = 100
 
 _STOPWORDS = frozenset(
     {
@@ -242,10 +249,17 @@ class BranchDiff:
     concurrent_target_writes: tuple[dict[str, Any], ...]
     tainted: tuple[dict[str, Any], ...]
     conflicts: tuple[MergeConflict, ...]
+    truncated: bool = False
 
     @property
     def clean(self) -> bool:
         return len(self.conflicts) == 0
+
+    @staticmethod
+    def _safe_diff_summary(chunk: dict[str, Any]) -> str:
+        if chunk.get("trust_tier") == TrustTier.T3_QUARANTINED.value or chunk.get("_t3_redacted"):
+            return _QUARANTINED_EXCERPT_PLACEHOLDER
+        return str(chunk.get("l0") or chunk.get("text", "")[:120])
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -256,6 +270,7 @@ class BranchDiff:
             "current_target_epoch": self.current_target_epoch,
             "verification_status": self.verification_status,
             "clean": self.clean,
+            "truncated": self.truncated,
             "added_count": len(self.added),
             "superseded_count": len(self.superseded),
             "tombstoned_count": len(self.tombstoned),
@@ -263,7 +278,12 @@ class BranchDiff:
             "tainted_count": len(self.tainted),
             "conflict_count": len(self.conflicts),
             "added": [
-                {"id": c["id"], "kind": c["kind"], "trust_tier": c["trust_tier"], "l0": c["l0"]}
+                {
+                    "id": c["id"],
+                    "kind": c["kind"],
+                    "trust_tier": c["trust_tier"],
+                    "l0": self._safe_diff_summary(c),
+                }
                 for c in self.added
             ],
             "superseded": [
@@ -271,7 +291,7 @@ class BranchDiff:
                     "id": c["id"],
                     "supersedes_id": c.get("supersedes_id"),
                     "trust_tier": c["trust_tier"],
-                    "l0": c["l0"],
+                    "l0": self._safe_diff_summary(c),
                 }
                 for c in self.superseded
             ],
@@ -301,13 +321,13 @@ class BranchDiff:
             lines.append("\n## Added")
             for c in self.added:
                 lines.append(
-                    f"- `+ [{c['id']}] ({c['kind']}, {c['trust_tier']}): {c['l0'] or c['text'][:120]}`"
+                    f"- `+ [{c['id']}] ({c['kind']}, {c['trust_tier']}): {self._safe_diff_summary(c)}`"
                 )
         if self.superseded:
             lines.append("\n## Superseded")
             for c in self.superseded:
                 lines.append(
-                    f"- `~ [{c['id']}] supersedes {c.get('supersedes_id')}: {c['l0'] or c['text'][:120]}`"
+                    f"- `~ [{c['id']}] supersedes {c.get('supersedes_id')}: {self._safe_diff_summary(c)}`"
                 )
         if self.tombstoned:
             lines.append("\n## Tombstoned")
@@ -384,8 +404,17 @@ class StaleReadTracker:
     memory ID receive a :class:`StaleReadNotice`.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        max_tracked_readers: int = 1024,
+        max_ids_per_reader: int = 4096,
+        max_notices_per_reader: int = 64,
+    ) -> None:
         self._lock = threading.Lock()
+        self._max_tracked_readers = max(1, int(max_tracked_readers))
+        self._max_ids_per_reader = max(1, int(max_ids_per_reader))
+        self._max_notices_per_reader = max(1, int(max_notices_per_reader))
         # (agent_id, branch_id) -> set of memory IDs retrieved by that active reader
         self._read_sets: dict[tuple[str, str], set[str]] = {}
         # (agent_id, branch_id) -> queued StaleReadNotice entries
@@ -402,9 +431,15 @@ class StaleReadTracker:
             return
         key = (agent_id, branch_id or MAIN_BRANCH)
         with self._lock:
-            bag = self._read_sets.setdefault(key, set())
+            if key not in self._read_sets:
+                while len(self._read_sets) >= self._max_tracked_readers:
+                    oldest_key = next(iter(self._read_sets))
+                    self._read_sets.pop(oldest_key, None)
+                    self._notices.pop(oldest_key, None)
+                self._read_sets[key] = set()
+            bag = self._read_sets[key]
             for mid in memory_ids:
-                if mid:
+                if mid and len(bag) < self._max_ids_per_reader:
                     bag.add(str(mid))
 
     def unregister(self, agent_id: str, branch_id: str | None = None) -> None:
@@ -457,7 +492,10 @@ class StaleReadTracker:
                         f"you previously read ({', '.join(overlap[:3])}); refresh context."
                     ),
                 )
-                self._notices.setdefault((agent_id, br), []).append(notice)
+                queue = self._notices.setdefault((agent_id, br), [])
+                queue.append(notice)
+                if len(queue) > self._max_notices_per_reader:
+                    del queue[: len(queue) - self._max_notices_per_reader]
                 emitted.append(notice)
         return emitted
 
@@ -483,33 +521,41 @@ class StaleReadTracker:
             return out
 
 
-def diff_branch(
+def _compute_branch_diff_on_conn(
     store: LocalMemoryStore,
-    branch_id: str,
+    conn: Any,
+    branch: BranchRecord,
+    eff_target: str,
     *,
-    target_branch: str | None = None,
     allow_untrusted: bool = False,
+    max_diff_chunks: int = _MAX_DIFF_CHUNKS,
+    max_conflicts: int = _MAX_DIFF_CONFLICTS,
 ) -> BranchDiff:
-    """Compute a 3-way diff, firewall taint check, and conflict report for *branch_id*."""
-    norm_branch = validate_branch_id(branch_id, allow_main=False)
-    branch = store.get_branch(norm_branch)
-    if branch is None:
-        raise KeyError(f"Unknown branch: {norm_branch!r}")
+    """Compute a 3-way diff, firewall taint check, and conflict report using *conn*.
 
-    eff_target = validate_branch_id(target_branch or branch.parent_branch, allow_main=True)
-    branch_chunks = store.list_branch_chunks(norm_branch, include_tombstones=True)
+    Caller must hold ``store._read_lock`` (with ``rconn``) or ``store._write_lock``
+    (with ``wconn``) so ``merge_branch`` executes diff + validation + commit atomically
+    without a TOCTOU window (SECFIND-043).
+    """
+    norm_branch = branch.branch_id
+    bc_rows = conn.execute(
+        "SELECT * FROM memory_chunks "
+        "WHERE branch_id = ? AND (suppressed = 0 OR tombstone_for_id IS NOT NULL) "
+        "ORDER BY lamport_seq ASC, created_at ASC",
+        (norm_branch,),
+    ).fetchall()
+    branch_chunks = [store._row_to_dict(r) for r in bc_rows]
 
-    with store._read_lock:
-        rconn = store._require_read_conn()
-        current_target_epoch = store._current_branch_epoch(rconn, branch.scope, eff_target)
-        target_rows = rconn.execute(
-            "SELECT * FROM memory_chunks "
-            "WHERE scope_id = ? AND branch_id = ? AND branch_epoch > ? "
-            "AND suppressed = 0 AND expired_at IS NULL "
-            "ORDER BY lamport_seq ASC",
-            (branch.scope, eff_target, branch.base_epoch),
-        ).fetchall()
-    concurrent_target = [store._row_to_dict(r) for r in target_rows]
+    current_target_epoch = store._current_branch_epoch(conn, branch.scope, eff_target)
+    target_rows = conn.execute(
+        "SELECT * FROM memory_chunks "
+        "WHERE scope_id = ? AND branch_id = ? AND branch_epoch > ? "
+        "AND suppressed = 0 AND expired_at IS NULL "
+        "ORDER BY lamport_seq ASC LIMIT ?",
+        (branch.scope, eff_target, branch.base_epoch, max_diff_chunks + 1),
+    ).fetchall()
+    truncated = len(target_rows) > max_diff_chunks
+    concurrent_target = [store._row_to_dict(r) for r in target_rows[:max_diff_chunks]]
 
     added: list[dict[str, Any]] = []
     superseded: list[dict[str, Any]] = []
@@ -558,6 +604,14 @@ def diff_branch(
         )
         is_t3 = tier_str == TrustTier.T3_QUARANTINED.value or rescreen.quarantined
         is_t2_blocked = tier_str == TrustTier.T2_EXTERNAL.value and not allow_untrusted
+        if is_t3:
+            bc["_t3_redacted"] = True
+        safe_bc_excerpt = (
+            _QUARANTINED_EXCERPT_PLACEHOLDER
+            if is_t3
+            else str(bc.get("l0") or bc.get("text", ""))[:160]
+        )
+
         if is_t3 or is_t2_blocked:
             tainted.append(bc)
             reasons = list(bc.get("quarantine_reasons") or [])
@@ -576,7 +630,7 @@ def diff_branch(
                         f"MemoryFirewall taint gate blocked '{bc['id']}' ({tier_str}): "
                         + (", ".join(reasons) if reasons else "unapproved external trust tier")
                     ),
-                    branch_excerpt=str(bc.get("l0") or bc.get("text", ""))[:160],
+                    branch_excerpt=safe_bc_excerpt,
                     suggested_resolution="quarantine_or_discard"
                     if is_t3
                     else "human_approval_required",
@@ -603,7 +657,7 @@ def diff_branch(
                                 f"Both '{norm_branch}' ({bc['id']}) and '{eff_target}' ({tc['id']}) "
                                 f"concurrently superseded base memory '{base_id}' with divergent content."
                             ),
-                            branch_excerpt=str(bc.get("l0") or bc.get("text", ""))[:160],
+                            branch_excerpt=safe_bc_excerpt,
                             main_excerpt=str(tc.get("l0") or tc.get("text", ""))[:160],
                         )
                     )
@@ -611,7 +665,13 @@ def diff_branch(
             added.append(bc)
 
         # Tier 3: Detect incomparable concurrent contradictions vs post-fork target writes.
+        if len(conflicts) >= max_conflicts:
+            truncated = True
+            continue
         for tc in concurrent_target:
+            if len(conflicts) >= max_conflicts:
+                truncated = True
+                break
             # Skip pairs already flagged as concurrent_supersession.
             if bc.get("supersedes_id") and bc.get("supersedes_id") == tc.get("supersedes_id"):
                 continue
@@ -628,7 +688,7 @@ def diff_branch(
                         main_chunk_id=tc["id"],
                         base_chunk_id=None,
                         reason=f"Concurrent sibling contradiction ({reason}); blind LWW refused.",
-                        branch_excerpt=str(bc.get("l0") or bc.get("text", ""))[:160],
+                        branch_excerpt=safe_bc_excerpt,
                         main_excerpt=str(tc.get("l0") or tc.get("text", ""))[:160],
                     )
                 )
@@ -646,7 +706,36 @@ def diff_branch(
         concurrent_target_writes=tuple(concurrent_target),
         tainted=tuple(tainted),
         conflicts=tuple(conflicts),
+        truncated=truncated,
     )
+
+
+def diff_branch(
+    store: LocalMemoryStore,
+    branch_id: str,
+    *,
+    target_branch: str | None = None,
+    allow_untrusted: bool = False,
+) -> BranchDiff:
+    """Compute a 3-way diff, firewall taint check, and conflict report for *branch_id*."""
+    norm_branch = validate_branch_id(branch_id, allow_main=False)
+    with store._read_lock:
+        rconn = store._require_read_conn()
+        b_row = rconn.execute(
+            "SELECT * FROM memory_branches WHERE branch_id = ?",
+            (norm_branch,),
+        ).fetchone()
+        if b_row is None:
+            raise KeyError(f"Unknown branch: {norm_branch!r}")
+        branch = store._branch_row_to_record(b_row)
+        eff_target = validate_branch_id(target_branch or branch.parent_branch, allow_main=True)
+        return _compute_branch_diff_on_conn(
+            store,
+            rconn,
+            branch,
+            eff_target,
+            allow_untrusted=allow_untrusted,
+        )
 
 
 def merge_branch(
@@ -669,255 +758,301 @@ def merge_branch(
     from archivist.storage.repository import now_utc_iso
 
     norm_branch = validate_branch_id(branch_id, allow_main=False)
-    branch = store.get_branch(norm_branch)
-    if branch is None:
-        raise KeyError(f"Unknown branch: {norm_branch!r}")
-    if branch.status == "discarded":
-        raise ValueError(f"Cannot merge discarded branch {norm_branch!r}")
-    if branch.status == "merged":
-        return MergeResult(
-            status="merged",
-            branch_id=norm_branch,
-            target_branch=target_branch or branch.parent_branch,
-            new_target_epoch=branch.base_epoch,
-            resolution_tier="tier1_causal",
-        )
-
-    eff_target = validate_branch_id(target_branch or branch.parent_branch, allow_main=True)
-
-    # Tier 2 CI Gate: failed_test branches NEVER merge into main.
-    if branch.verification_status == "failed_test":
-        conflict = MergeConflict(
-            conflict_id=_conflict_id("verification_failed", norm_branch, None, None),
-            kind="verification_failed",
-            branch_id=norm_branch,
-            branch_chunk_id=None,
-            main_chunk_id=None,
-            base_chunk_id=None,
-            reason=f"Branch '{norm_branch}' failed CI/test verification; merge hard-blocked.",
-            suggested_resolution="discard_branch",
-        )
-        if auto_discard_on_fail:
-            store.discard_branch(norm_branch)
-        return MergeResult(
-            status="rejected_failed_tests",
-            branch_id=norm_branch,
-            target_branch=eff_target,
-            conflicts=(conflict,),
-            resolution_tier="tier2_ci_verified",
-        )
-
-    if require_verified and branch.verification_status != "verified_by_test":
-        conflict = MergeConflict(
-            conflict_id=_conflict_id("verification_required", norm_branch, None, None),
-            kind="verification_required",
-            branch_id=norm_branch,
-            branch_chunk_id=None,
-            main_chunk_id=None,
-            base_chunk_id=None,
-            reason=(
-                f"Branch '{norm_branch}' has verification_status='{branch.verification_status}', "
-                "but require_verified=True demands 'verified_by_test'."
-            ),
-            suggested_resolution="run_tests_and_verify",
-        )
-        return MergeResult(
-            status="rejected_unverified",
-            branch_id=norm_branch,
-            target_branch=eff_target,
-            conflicts=(conflict,),
-            resolution_tier="tier2_ci_verified",
-        )
-
-    diff = diff_branch(
-        store,
-        norm_branch,
-        target_branch=eff_target,
-        allow_untrusted=allow_untrusted,
-    )
-
     resolutions = dict(conflict_resolutions or {})
-    unresolved: list[MergeConflict] = []
-    taint_blocking: list[MergeConflict] = []
-    skip_branch_ids: set[str] = set()
-    expire_main_ids: set[str] = set()
 
-    for cf in diff.conflicts:
-        if cf.kind == "taint_blocked":
-            taint_blocking.append(cf)
-            continue
-        choice = (resolutions.get(cf.conflict_id) or "").strip().lower()
-        if choice == "keep_branch":
-            if cf.main_chunk_id:
-                expire_main_ids.add(cf.main_chunk_id)
-        elif choice == "keep_main":
-            if cf.branch_chunk_id:
-                skip_branch_ids.add(cf.branch_chunk_id)
-        elif choice == "keep_both":
-            pass
-        else:
-            unresolved.append(cf)
-
-    if taint_blocking:
-        now_iso = now_utc_iso()
-        with store._write_lock:
-            wconn = store._require_write_conn()
-            with wconn:
-                wconn.execute(
-                    "UPDATE memory_branches SET status = 'conflicted', updated_at = ? "
-                    "WHERE branch_id = ?",
-                    (now_iso, norm_branch),
-                )
-        return MergeResult(
-            status="rejected_tainted",
-            branch_id=norm_branch,
-            target_branch=eff_target,
-            conflicts=tuple(taint_blocking + unresolved),
-            new_target_epoch=diff.current_target_epoch,
-            resolution_tier="tier3_conflict",
-        )
-
-    if unresolved:
-        now_iso = now_utc_iso()
-        with store._write_lock:
-            wconn = store._require_write_conn()
-            with wconn:
-                wconn.execute(
-                    "UPDATE memory_branches SET status = 'conflicted', updated_at = ? "
-                    "WHERE branch_id = ?",
-                    (now_iso, norm_branch),
-                )
-        return MergeResult(
-            status="conflicted",
-            branch_id=norm_branch,
-            target_branch=eff_target,
-            conflicts=tuple(unresolved),
-            new_target_epoch=diff.current_target_epoch,
-            resolution_tier="tier3_conflict",
-        )
-
-    # All gates passed! Atomically promote branch writes into target_branch.
-    now_iso = now_utc_iso()
+    should_auto_discard = False
+    early_result: MergeResult | None = None
     merged_ids: list[str] = []
     superseded_target_ids: list[str] = []
     tombstoned_target_ids: list[str] = []
-    new_target_epoch = diff.current_target_epoch
+    new_target_epoch = 0
+    eff_target = MAIN_BRANCH
+    tier_label = "tier1_causal"
 
-    to_promote = [c for c in (*diff.added, *diff.superseded) if c["id"] not in skip_branch_ids]
-    to_tombstone = [c for c in diff.tombstoned if c["id"] not in skip_branch_ids]
-
+    # SECFIND-043: hold store._write_lock across branch-status check, CI gate, diff/conflict
+    # detection, and atomic promotion so concurrent sibling merges cannot race past gates.
     with store._write_lock:
         wconn = store._require_write_conn()
-        try:
-            with wconn:
-                # 1. Remove skipped branch chunks cleanly.
-                for skip_id in skip_branch_ids:
-                    wconn.execute("DELETE FROM memory_chunks_fts WHERE chunk_id = ?", (skip_id,))
-                    store.vector_index.delete(wconn, skip_id)
-                    wconn.execute("DELETE FROM memory_chunks WHERE id = ?", (skip_id,))
+        b_row = wconn.execute(
+            "SELECT * FROM memory_branches WHERE branch_id = ?",
+            (norm_branch,),
+        ).fetchone()
+        if b_row is None:
+            raise KeyError(f"Unknown branch: {norm_branch!r}")
+        branch = store._branch_row_to_record(b_row)
+        if branch.status == "discarded":
+            raise ValueError(f"Cannot merge discarded branch {norm_branch!r}")
+        if branch.status == "merged":
+            return MergeResult(
+                status="merged",
+                branch_id=norm_branch,
+                target_branch=target_branch or branch.parent_branch,
+                new_target_epoch=branch.base_epoch,
+                resolution_tier="tier1_causal",
+            )
 
-                # 2. Expire main chunks explicitly overridden by keep_branch conflict resolution.
-                for exp_id in expire_main_ids:
+        eff_target = validate_branch_id(target_branch or branch.parent_branch, allow_main=True)
+
+        # Tier 2 CI Gate: failed_test branches NEVER merge into main.
+        if branch.verification_status == "failed_test":
+            conflict = MergeConflict(
+                conflict_id=_conflict_id("verification_failed", norm_branch, None, None),
+                kind="verification_failed",
+                branch_id=norm_branch,
+                branch_chunk_id=None,
+                main_chunk_id=None,
+                base_chunk_id=None,
+                reason=f"Branch '{norm_branch}' failed CI/test verification; merge hard-blocked.",
+                suggested_resolution="discard_branch",
+            )
+            should_auto_discard = auto_discard_on_fail
+            early_result = MergeResult(
+                status="rejected_failed_tests",
+                branch_id=norm_branch,
+                target_branch=eff_target,
+                conflicts=(conflict,),
+                resolution_tier="tier2_ci_verified",
+            )
+        elif require_verified and branch.verification_status != "verified_by_test":
+            conflict = MergeConflict(
+                conflict_id=_conflict_id("verification_required", norm_branch, None, None),
+                kind="verification_required",
+                branch_id=norm_branch,
+                branch_chunk_id=None,
+                main_chunk_id=None,
+                base_chunk_id=None,
+                reason=(
+                    f"Branch '{norm_branch}' has verification_status='{branch.verification_status}', "
+                    "but require_verified=True demands 'verified_by_test'."
+                ),
+                suggested_resolution="run_tests_and_verify",
+            )
+            early_result = MergeResult(
+                status="rejected_unverified",
+                branch_id=norm_branch,
+                target_branch=eff_target,
+                conflicts=(conflict,),
+                resolution_tier="tier2_ci_verified",
+            )
+        else:
+            diff = _compute_branch_diff_on_conn(
+                store,
+                wconn,
+                branch,
+                eff_target,
+                allow_untrusted=allow_untrusted,
+            )
+
+            unresolved: list[MergeConflict] = []
+            taint_blocking: list[MergeConflict] = []
+            skip_branch_ids: set[str] = set()
+            expire_main_ids: set[str] = set()
+
+            for cf in diff.conflicts:
+                if cf.kind == "taint_blocked":
+                    taint_blocking.append(cf)
+                    continue
+                choice = (resolutions.get(cf.conflict_id) or "").strip().lower()
+                if choice == "keep_branch":
+                    if cf.main_chunk_id:
+                        expire_main_ids.add(cf.main_chunk_id)
+                elif choice == "keep_main":
+                    if cf.branch_chunk_id:
+                        skip_branch_ids.add(cf.branch_chunk_id)
+                elif choice == "keep_both":
+                    pass
+                else:
+                    unresolved.append(cf)
+
+            if taint_blocking:
+                now_iso = now_utc_iso()
+                with wconn:
                     wconn.execute(
-                        "UPDATE memory_chunks "
-                        "SET expired_at = COALESCE(expired_at, ?), "
-                        "    invalid_at = COALESCE(NULLIF(invalid_at, ''), ?), "
-                        "    updated_at = ? "
-                        "WHERE id = ? AND scope_id = ? AND branch_id = ? AND expired_at IS NULL",
-                        (now_iso, now_iso, now_iso, exp_id, branch.scope, eff_target),
+                        "UPDATE memory_branches SET status = 'conflicted', updated_at = ? "
+                        "WHERE branch_id = ?",
+                        (now_iso, norm_branch),
                     )
-                    superseded_target_ids.append(exp_id)
+                early_result = MergeResult(
+                    status="rejected_tainted",
+                    branch_id=norm_branch,
+                    target_branch=eff_target,
+                    conflicts=tuple(taint_blocking + unresolved),
+                    new_target_epoch=diff.current_target_epoch,
+                    resolution_tier="tier3_conflict",
+                )
+            elif unresolved:
+                now_iso = now_utc_iso()
+                with wconn:
+                    wconn.execute(
+                        "UPDATE memory_branches SET status = 'conflicted', updated_at = ? "
+                        "WHERE branch_id = ?",
+                        (now_iso, norm_branch),
+                    )
+                early_result = MergeResult(
+                    status="conflicted",
+                    branch_id=norm_branch,
+                    target_branch=eff_target,
+                    conflicts=tuple(unresolved),
+                    new_target_epoch=diff.current_target_epoch,
+                    resolution_tier="tier3_conflict",
+                )
+            else:
+                # All gates passed! Atomically promote branch writes into target_branch.
+                now_iso = now_utc_iso()
+                new_target_epoch = diff.current_target_epoch
 
-                # 3. Promote active branch chunks into target_branch with monotonic epoch & Lamport.
-                for bc in to_promote:
-                    cid = str(bc["id"])
-                    sup_id = bc.get("supersedes_id")
-                    lamport = store._next_lamport_seq(wconn, branch.scope, now_iso)
-                    new_target_epoch = store._bump_branch_epoch(
-                        wconn, branch.scope, eff_target, now_iso
-                    )
-                    if sup_id:
+                to_promote = [
+                    c for c in (*diff.added, *diff.superseded) if c["id"] not in skip_branch_ids
+                ]
+                to_tombstone = [c for c in diff.tombstoned if c["id"] not in skip_branch_ids]
+
+                try:
+                    with wconn:
+                        # 1. Remove skipped branch chunks cleanly.
+                        for skip_id in skip_branch_ids:
+                            wconn.execute(
+                                "DELETE FROM memory_chunks_fts WHERE chunk_id = ?", (skip_id,)
+                            )
+                            store.vector_index.delete(wconn, skip_id)
+                            wconn.execute("DELETE FROM memory_chunks WHERE id = ?", (skip_id,))
+
+                        # 2. Expire main chunks explicitly overridden by keep_branch conflict resolution.
+                        for exp_id in expire_main_ids:
+                            wconn.execute(
+                                "UPDATE memory_chunks "
+                                "SET expired_at = COALESCE(expired_at, ?), "
+                                "    invalid_at = COALESCE(NULLIF(invalid_at, ''), ?), "
+                                "    updated_at = ? "
+                                "WHERE id = ? AND scope_id = ? AND branch_id = ? AND expired_at IS NULL",
+                                (now_iso, now_iso, now_iso, exp_id, branch.scope, eff_target),
+                            )
+                            superseded_target_ids.append(exp_id)
+
+                        # 3. Promote active branch chunks into target_branch with monotonic epoch & Lamport.
+                        for bc in to_promote:
+                            cid = str(bc["id"])
+                            sup_id = bc.get("supersedes_id")
+                            lamport = store._next_lamport_seq(wconn, branch.scope, now_iso)
+                            new_target_epoch = store._bump_branch_epoch(
+                                wconn, branch.scope, eff_target, now_iso
+                            )
+                            if sup_id:
+                                wconn.execute(
+                                    "UPDATE memory_chunks "
+                                    "SET expired_at = COALESCE(expired_at, ?), "
+                                    "    invalid_at = COALESCE(NULLIF(invalid_at, ''), ?), "
+                                    "    updated_at = ? "
+                                    "WHERE id = ? AND scope_id = ? AND branch_id = ? AND expired_at IS NULL",
+                                    (
+                                        now_iso,
+                                        now_iso,
+                                        now_iso,
+                                        str(sup_id),
+                                        branch.scope,
+                                        eff_target,
+                                    ),
+                                )
+                                if str(sup_id) not in superseded_target_ids:
+                                    superseded_target_ids.append(str(sup_id))
+
+                            wconn.execute(
+                                "UPDATE memory_chunks "
+                                "SET branch_id = ?, branch_epoch = ?, lamport_seq = ?, "
+                                "    tombstone_for_id = NULL, updated_at = ? "
+                                "WHERE id = ?",
+                                (eff_target, new_target_epoch, lamport, now_iso, cid),
+                            )
+                            merged_ids.append(cid)
+
+                            # Populate shared entity index upon promotion to main.
+                            if (
+                                eff_target == MAIN_BRANCH
+                                and bc.get("trust_tier") != TrustTier.T3_QUARANTINED.value
+                            ):
+                                from archivist.write.pre_extractor import extract_index_entities
+
+                                ent_rows = [
+                                    (branch.scope, ent["name"], ent["type"], now_iso)
+                                    for ent in extract_index_entities(
+                                        str(bc.get("text") or ""),
+                                        tags=list(bc.get("tags") or []),
+                                        limit=12,
+                                        already_screened=True,
+                                    )
+                                ]
+                                if ent_rows:
+                                    wconn.executemany(
+                                        "INSERT INTO entities "
+                                        "(tenant_id, scope_id, name, entity_type, mention_count, created_at) "
+                                        "VALUES ('local', ?, ?, ?, 1, ?) "
+                                        "ON CONFLICT (tenant_id, scope_id, name) DO UPDATE SET "
+                                        "mention_count = entities.mention_count + 1",
+                                        ent_rows,
+                                    )
+
+                        # 4. Apply explicit branch tombstones to target_branch and clean up marker rows.
+                        # SECFIND-041: re-verify trust-tier monotonicity and ONLY delete FTS5/vector
+                        # entries when the scoped UPDATE actually matched a row on (scope, eff_target).
+                        for tb in to_tombstone:
+                            target_mid = str(tb["tombstone_for_id"])
+                            target_row = wconn.execute(
+                                "SELECT trust_tier FROM memory_chunks "
+                                "WHERE id = ? AND scope_id = ? AND branch_id = ?",
+                                (target_mid, branch.scope, eff_target),
+                            ).fetchone()
+                            if target_row is not None:
+                                tb_tier = TrustTier(
+                                    str(tb.get("trust_tier") or TrustTier.T1_AGENT.value)
+                                )
+                                assert_monotonic_supersession(
+                                    tb_tier, TrustTier(str(target_row["trust_tier"]))
+                                )
+                                upd_cur = wconn.execute(
+                                    "UPDATE memory_chunks "
+                                    "SET suppressed = 1, suppress_reason = 'branch_tombstone_merged', "
+                                    "    updated_at = ? "
+                                    "WHERE id = ? AND scope_id = ? AND branch_id = ?",
+                                    (now_iso, target_mid, branch.scope, eff_target),
+                                )
+                                if upd_cur.rowcount > 0:
+                                    wconn.execute(
+                                        "DELETE FROM memory_chunks_fts WHERE chunk_id = ?",
+                                        (target_mid,),
+                                    )
+                                    store.vector_index.delete(wconn, target_mid)
+                                    tombstoned_target_ids.append(target_mid)
+                                    new_target_epoch = store._bump_branch_epoch(
+                                        wconn, branch.scope, eff_target, now_iso
+                                    )
+                            wconn.execute(
+                                "DELETE FROM memory_chunks WHERE id = ?", (str(tb["id"]),)
+                            )
+
+                        # 5. Mark branch merged and drop its temporary epoch counter.
                         wconn.execute(
-                            "UPDATE memory_chunks "
-                            "SET expired_at = COALESCE(expired_at, ?), "
-                            "    invalid_at = COALESCE(NULLIF(invalid_at, ''), ?), "
-                            "    updated_at = ? "
-                            "WHERE id = ? AND scope_id = ? AND branch_id = ? AND expired_at IS NULL",
-                            (now_iso, now_iso, now_iso, str(sup_id), branch.scope, eff_target),
+                            "DELETE FROM memory_branch_epochs WHERE scope_id = ? AND branch_id = ?",
+                            (branch.scope, norm_branch),
                         )
-                        if str(sup_id) not in superseded_target_ids:
-                            superseded_target_ids.append(str(sup_id))
+                        wconn.execute(
+                            "UPDATE memory_branches SET status = 'merged', updated_at = ? "
+                            "WHERE branch_id = ?",
+                            (now_iso, norm_branch),
+                        )
+                    store.vector_index.on_commit()
+                except Exception:
+                    store.vector_index.on_rollback()
+                    raise
 
-                    wconn.execute(
-                        "UPDATE memory_chunks "
-                        "SET branch_id = ?, branch_epoch = ?, lamport_seq = ?, "
-                        "    tombstone_for_id = NULL, updated_at = ? "
-                        "WHERE id = ?",
-                        (eff_target, new_target_epoch, lamport, now_iso, cid),
-                    )
-                    merged_ids.append(cid)
-
-                    # Populate shared entity index upon promotion to main.
-                    if (
-                        eff_target == MAIN_BRANCH
-                        and bc.get("trust_tier") != TrustTier.T3_QUARANTINED.value
-                    ):
-                        from archivist.write.pre_extractor import extract_index_entities
-
-                        ent_rows = [
-                            (branch.scope, ent["name"], ent["type"], now_iso)
-                            for ent in extract_index_entities(
-                                str(bc.get("text") or ""),
-                                tags=list(bc.get("tags") or []),
-                                limit=12,
-                                already_screened=True,
-                            )
-                        ]
-                        if ent_rows:
-                            wconn.executemany(
-                                "INSERT INTO entities "
-                                "(tenant_id, scope_id, name, entity_type, mention_count, created_at) "
-                                "VALUES ('local', ?, ?, ?, 1, ?) "
-                                "ON CONFLICT (tenant_id, scope_id, name) DO UPDATE SET "
-                                "mention_count = entities.mention_count + 1",
-                                ent_rows,
-                            )
-
-                # 4. Apply explicit branch tombstones to target_branch and clean up marker rows.
-                for tb in to_tombstone:
-                    target_mid = str(tb["tombstone_for_id"])
-                    wconn.execute(
-                        "DELETE FROM memory_chunks_fts WHERE chunk_id = ?",
-                        (target_mid,),
-                    )
-                    store.vector_index.delete(wconn, target_mid)
-                    wconn.execute(
-                        "UPDATE memory_chunks "
-                        "SET suppressed = 1, suppress_reason = 'branch_tombstone_merged', "
-                        "    updated_at = ? "
-                        "WHERE id = ? AND scope_id = ? AND branch_id = ?",
-                        (now_iso, target_mid, branch.scope, eff_target),
-                    )
-                    wconn.execute("DELETE FROM memory_chunks WHERE id = ?", (str(tb["id"]),))
-                    tombstoned_target_ids.append(target_mid)
-                    new_target_epoch = store._bump_branch_epoch(
-                        wconn, branch.scope, eff_target, now_iso
-                    )
-
-                # 5. Mark branch merged and drop its temporary epoch counter.
-                wconn.execute(
-                    "DELETE FROM memory_branch_epochs WHERE scope_id = ? AND branch_id = ?",
-                    (branch.scope, norm_branch),
+                tier_label = (
+                    "tier2_ci_verified"
+                    if branch.verification_status == "verified_by_test"
+                    else "tier1_causal"
                 )
-                wconn.execute(
-                    "UPDATE memory_branches SET status = 'merged', updated_at = ? "
-                    "WHERE branch_id = ?",
-                    (now_iso, norm_branch),
-                )
-            store.vector_index.on_commit()
-        except Exception:
-            store.vector_index.on_rollback()
-            raise
+
+    if early_result is not None:
+        if should_auto_discard:
+            store.discard_branch(norm_branch)
+        return early_result
 
     invalidated_all = [*superseded_target_ids, *tombstoned_target_ids]
     notices: list[StaleReadNotice] = []
@@ -929,9 +1064,6 @@ def merge_branch(
             target_epoch=new_target_epoch,
         )
 
-    tier_label = (
-        "tier2_ci_verified" if branch.verification_status == "verified_by_test" else "tier1_causal"
-    )
     return MergeResult(
         status="merged",
         branch_id=norm_branch,

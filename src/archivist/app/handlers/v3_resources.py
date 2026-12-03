@@ -99,9 +99,15 @@ def get_resource_templates() -> list[ResourceTemplate]:
             mimeType="application/json",
         ),
         ResourceTemplate(
-            uriTemplate="archivist://{scope}/memory/{id}",
+            uriTemplate="archivist://memory/{scope}/{id}",
             name="Single Memory Record",
-            description="Read full content, provenance, and trust tier for one memory.",
+            description="Read full content, provenance, and trust tier for one memory (RFC-3986 path form).",
+            mimeType="application/json",
+        ),
+        ResourceTemplate(
+            uriTemplate="archivist://{scope}/memory/{id}",
+            name="Single Memory Record (Legacy Alias)",
+            description="Legacy URI alias for reading one memory record (use archivist://memory/{scope}/{id} for colon-prefixed scopes).",
             mimeType="application/json",
         ),
         ResourceTemplate(
@@ -272,7 +278,7 @@ def _repo_compact_index_from_inventory(
         compact_entries.append(
             {
                 "id": str(c.id),
-                "uri": f"archivist://{c.scope_id}/memory/{c.id}",
+                "uri": f"archivist://memory/{c.scope_id}/{c.id}",
                 "scope": str(c.scope_id),
                 "kind": str(c.kind),
                 "trust_tier": str(c.trust_tier),
@@ -501,21 +507,32 @@ def read_resource_uri(uri: str | AnyUrl) -> str:
             ensure_ascii=False,
         )
 
-    # 1d. archivist://branch/{branch_id}/diff (INIT-040/SPEC-004)
+    # 1d. archivist://branch/{branch_id}/diff (INIT-040/SPEC-004; hardened SECFIND-040)
     if remainder.startswith("branch/") and remainder.endswith("/diff"):
         from archivist.lifecycle.branching import diff_branch
+
+        # Authenticate & verify revocation BEFORE any storage lookup (no pre-auth oracle).
+        err_base, allowed_scopes = _authorize_resource_read(None)
+        if err_base is not None:
+            return json.dumps(err_base, indent=2, ensure_ascii=False)
 
         raw_bid = unquote(remainder[len("branch/") : -len("/diff")]).strip()
         store = get_local_store()
         try:
             br = store.get_branch(raw_bid)
-        except ValueError as exc:
-            return json.dumps({"error": "invalid_branch_id", "detail": str(exc)}, indent=2)
-        if br is None:
-            return json.dumps({"error": "branch_not_found", "branch_id": raw_bid}, indent=2)
-        err, _allowed = _authorize_resource_read(br.scope)
-        if err is not None:
-            return json.dumps(err, indent=2, ensure_ascii=False)
+        except ValueError:
+            return json.dumps(
+                {"error": "access_denied", "reason": "Access denied or branch not found"},
+                indent=2,
+                ensure_ascii=False,
+            )
+        if br is None or not _scope_matches_allowed(br.scope, allowed_scopes):
+            # Enumeration-safe denial: never leak branch existence or foreign scope names.
+            return json.dumps(
+                {"error": "access_denied", "reason": "Access denied or branch not found"},
+                indent=2,
+                ensure_ascii=False,
+            )
         diff = diff_branch(store, raw_bid)
         return json.dumps(diff.to_dict(), indent=2, ensure_ascii=False)
 
@@ -583,12 +600,10 @@ def read_resource_uri(uri: str | AnyUrl) -> str:
             )
         return json.dumps(info, indent=2, ensure_ascii=False)
 
-    # 5. archivist://{scope}/memory/{id}
-    marker = "/memory/"
-    if marker in remainder:
-        scope_part, mem_id = remainder.rsplit(marker, 1)
-        scope_clean = unquote(scope_part).strip()
-        mem_id_clean = unquote(mem_id).strip()
+    # 5. archivist://memory/{scope}/{id} (primary) or archivist://{scope}/memory/{id} (legacy)
+    parsed_mem = _parse_memory_resource_remainder(remainder)
+    if parsed_mem is not None:
+        scope_clean, mem_id_clean = parsed_mem
         if scope_clean and scope_clean != "*":
             err, _allowed = _authorize_resource_read(scope_clean)
             if err is not None:
@@ -606,6 +621,25 @@ def read_resource_uri(uri: str | AnyUrl) -> str:
         )
 
     raise ValueError(f"Unknown Archivist resource URI: {raw!r}")
+
+
+def _parse_memory_resource_remainder(remainder: str) -> tuple[str, str] | None:
+    """Parse ``memory/{scope}/{id}`` (RFC-3986 safe) or legacy ``{scope}/memory/{id}``."""
+    if remainder.startswith("memory/"):
+        rest = remainder[len("memory/") :]
+        if "/" in rest:
+            scope_part, mem_id = rest.rsplit("/", 1)
+            scope_clean, mem_id_clean = unquote(scope_part).strip(), unquote(mem_id).strip()
+            if scope_clean and mem_id_clean:
+                return scope_clean, mem_id_clean
+        return None
+    marker = "/memory/"
+    if marker in remainder:
+        scope_part, mem_id = remainder.rsplit(marker, 1)
+        scope_clean, mem_id_clean = unquote(scope_part).strip(), unquote(mem_id).strip()
+        if scope_clean and mem_id_clean:
+            return scope_clean, mem_id_clean
+    return None
 
 
 async def read_resource_uri_async(uri: str | AnyUrl) -> str:
@@ -670,11 +704,9 @@ async def read_resource_uri_async(uri: str | AnyUrl) -> str:
         )
         return json.dumps(info, indent=2, ensure_ascii=False)
 
-    marker = "/memory/"
-    if marker in remainder:
-        scope_part, mem_id = remainder.rsplit(marker, 1)
-        scope_clean = unquote(scope_part).strip()
-        mem_id_clean = unquote(mem_id).strip()
+    parsed_mem = _parse_memory_resource_remainder(remainder)
+    if parsed_mem is not None:
+        scope_clean, mem_id_clean = parsed_mem
         if scope_clean and scope_clean != "*":
             err, _allowed = _authorize_resource_read(scope_clean)
             if err is not None:

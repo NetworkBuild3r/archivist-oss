@@ -160,6 +160,7 @@ class RemoteArchivistConfig:
     outbox_poll_timeout: float = DEFAULT_OUTBOX_POLL_TIMEOUT
     outbox_poll_interval: float = DEFAULT_OUTBOX_POLL_INTERVAL
     keep_namespaces: bool = False
+    use_index_context: bool = False
     timeout_s: float = 60.0
     max_retries: int = 3
     retry_base_delay_s: float = 0.5
@@ -179,6 +180,7 @@ class RemoteArchivistConfig:
         outbox_poll_timeout: float = DEFAULT_OUTBOX_POLL_TIMEOUT,
         outbox_poll_interval: float = DEFAULT_OUTBOX_POLL_INTERVAL,
         keep_namespaces: bool = False,
+        use_index_context: bool = False,
         timeout_s: float = 60.0,
         max_retries: int = 3,
         retry_base_delay_s: float = 0.5,
@@ -228,6 +230,7 @@ class RemoteArchivistConfig:
             outbox_poll_timeout=max(0.0, float(outbox_poll_timeout)),
             outbox_poll_interval=max(0.05, float(outbox_poll_interval)),
             keep_namespaces=bool(keep_namespaces),
+            use_index_context=bool(use_index_context),
             timeout_s=max(1.0, float(timeout_s)),
             max_retries=max(1, int(max_retries)),
             retry_base_delay_s=max(0.01, float(retry_base_delay_s)),
@@ -1069,6 +1072,23 @@ class RemoteMcpSession:
             "format_for_prompt": False,
         }
         return await self.call_tool("archivist_get_context", args)
+
+    async def index(
+        self,
+        *,
+        agent_id: str,
+        namespace: str,
+    ) -> dict[str, Any]:
+        """Call ``archivist_index`` (or ``memory_inspect(view='index')`` on fleet surface)."""
+        if (self.config.tool_surface or "legacy").strip().lower() == "fleet":
+            return await self.call_tool(
+                "memory_inspect",
+                {"view": "index", "namespace": namespace},
+            )
+        return await self.call_tool(
+            "archivist_index",
+            {"agent_id": agent_id, "namespace": namespace},
+        )
 
     async def search(
         self,

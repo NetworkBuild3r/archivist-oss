@@ -99,6 +99,7 @@ class PackedContext:
 STABLE_MEMORY_KINDS: frozenset[str] = frozenset(
     {"decision", "preference", "invariant", "convention", "architecture", "policy", "pinned"}
 )
+_STABLE_ALLOWED_TIERS: frozenset[str] = frozenset({"T0_HUMAN", "T1_AGENT"})
 
 
 def is_stable_memory(item: dict) -> bool:
@@ -106,16 +107,20 @@ def is_stable_memory(item: dict) -> bool:
 
     Speculative branch-local writes (``branch_id != "main"``) are ALWAYS routed to
     ``volatile_delta`` so parallel worker experiments never bust the shared prefix cache.
+    Untrusted ``T2_EXTERNAL`` and ``T3_QUARANTINED`` memories are NEVER promoted into
+    the system-level ``stable_prefix`` (SECFIND-039).
     """
     branch = str(item.get("branch_id") or "main")
     if branch != "main":
+        return False
+    tier = str(item.get("trust_tier") or "T1_AGENT")
+    if tier not in _STABLE_ALLOWED_TIERS:
         return False
     if bool(item.get("pinned")):
         return True
     kind = str(item.get("kind") or "").strip().lower()
     if kind in STABLE_MEMORY_KINDS:
         return True
-    tier = str(item.get("trust_tier") or "")
     if tier == "T0_HUMAN":
         return True
     tags = item.get("tags") or ()
@@ -123,12 +128,15 @@ def is_stable_memory(item: dict) -> bool:
 
 
 def _format_stable_entry(item: dict, text: str) -> str:
-    """Deterministic canonical format for a stable-prefix entry (zero dynamic fields)."""
-    mid = str(item.get("id") or "")
-    scope = str(item.get("scope") or "user:global")
-    kind = str(item.get("kind") or "fact")
-    tier = str(item.get("trust_tier") or "T1_AGENT")
-    return f"[{mid} | {scope} | {kind} | {tier}]\n{text.strip()}"
+    """Deterministic canonical format for a stable-prefix entry (escaped, zero dynamic fields)."""
+    from archivist.security.firewall import _escape_memory_body
+
+    mid = _escape_memory_body(str(item.get("id") or "")).replace("\n", " ")
+    scope = _escape_memory_body(str(item.get("scope") or "user:global")).replace("\n", " ")
+    kind = _escape_memory_body(str(item.get("kind") or "fact")).replace("\n", " ")
+    tier = _escape_memory_body(str(item.get("trust_tier") or "T1_AGENT")).replace("\n", " ")
+    safe_body = _escape_memory_body(text.strip())
+    return f"[{mid} | {scope} | {kind} | {tier}]\n{safe_body}"
 
 
 def pack_context_cache_stable(

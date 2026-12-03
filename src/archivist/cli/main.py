@@ -202,6 +202,7 @@ def _cmd_hook(args: argparse.Namespace) -> int:
                 hook_name=hook_label,
                 payload_text=payload or "",
                 scope=args.scope,
+                branch_id=args.branch,
                 ctx=ctx,
             )
         sys.stdout.write(json.dumps(res, ensure_ascii=False) + "\n")

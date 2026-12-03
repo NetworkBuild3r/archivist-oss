@@ -151,6 +151,7 @@ async def embed_text(text: str, model: str = EMBED_MODEL) -> list[float]:
                 health.register("embeddings", healthy=False, detail=str(e))
                 logger.error("Embed failed after %d attempts: %s", _MAX_RETRIES, e)
                 raise
+    raise RuntimeError("embed_text retry loop exhausted")
 
 
 async def embed_batch(texts: list[str], model: str = EMBED_MODEL) -> list[list[float]]:

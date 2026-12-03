@@ -156,7 +156,7 @@ def test_no_module_level_pool_import_anywhere():
     offenders = sorted(
         str(path.relative_to(src_root))
         for path in src_root.rglob("*.py")
-        if pattern.search(path.read_text())
+        if pattern.search(path.read_text(encoding="utf-8"))
     )
 
     assert offenders == [], (

@@ -709,6 +709,7 @@ class LocalMemoryStore:
         *,
         scope: str | None = None,
         status: str | None = None,
+        limit: int = 200,
     ) -> list[BranchRecord]:
         """List speculative branches optionally filtered by *scope* and *status*."""
         where_parts: list[str] = []
@@ -721,11 +722,13 @@ class LocalMemoryStore:
                 raise ValueError(f"Invalid branch status: {status!r}")
             where_parts.append("status = ?")
             params.append(status)
+        eff_limit = max(1, min(int(limit), 1000))
         where_sql = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
+        params.append(eff_limit)
         with self._read_lock:
             rconn = self._require_read_conn()
             rows = rconn.execute(
-                f"SELECT * FROM memory_branches {where_sql} ORDER BY created_at DESC",
+                f"SELECT * FROM memory_branches {where_sql} ORDER BY created_at DESC LIMIT ?",
                 params,
             ).fetchall()
         return [self._branch_row_to_record(r) for r in rows]
@@ -787,6 +790,7 @@ class LocalMemoryStore:
         now_iso = now_utc_iso()
         actor_id = ctx.principal_id if ctx is not None else "local"
         source_client = ctx.source_client if ctx is not None else "unknown"
+        caller_tier = ctx.trust_tier if ctx is not None else TrustTier.T1_AGENT
         tid = f"tomb_{uuid.uuid4().hex[:12]}"
 
         with self._write_lock:
@@ -803,7 +807,7 @@ class LocalMemoryStore:
                 )
             scope = str(b_row["scope_id"])
             target = wconn.execute(
-                "SELECT id, scope_id FROM memory_chunks WHERE id = ?",
+                "SELECT id, scope_id, trust_tier, branch_id FROM memory_chunks WHERE id = ?",
                 (memory_id,),
             ).fetchone()
             if target is None:
@@ -812,6 +816,8 @@ class LocalMemoryStore:
                 raise PermissionError(
                     f"Cannot tombstone memory {memory_id!r} belonging to scope {target['scope_id']!r}"
                 )
+            # SECFIND-041: enforce trust-tier monotonicity (e.g. T1_AGENT cannot tombstone T0_HUMAN).
+            assert_monotonic_supersession(caller_tier, TrustTier(str(target["trust_tier"])))
 
             with wconn:
                 lamport = self._next_lamport_seq(wconn, scope, now_iso)
@@ -833,7 +839,7 @@ class LocalMemoryStore:
                         tid,
                         scope,
                         f"[tombstone:{memory_id}]",
-                        TrustTier.T1_AGENT.value,
+                        caller_tier.value,
                         actor_id,
                         source_client,
                         now_iso,
@@ -851,7 +857,7 @@ class LocalMemoryStore:
                 memory_id=tid,
                 scope=scope,
                 kind="tombstone",
-                trust_tier=TrustTier.T1_AGENT.value,
+                trust_tier=caller_tier.value,
                 quarantined=False,
                 redacted_count=0,
                 enrichment_status="synced",
@@ -1573,33 +1579,51 @@ class LocalMemoryStore:
         *,
         scopes: Sequence[str] | None,
         branch_id: str,
+        max_candidates: int = 500,
     ) -> tuple[list[dict[str, Any]], int]:
-        """Load active non-quarantined main-branch stable memories for prefix-stable packing."""
+        """Load active trusted (T0/T1) main-branch stable memories for prefix-stable packing."""
         from archivist.retrieval.context_packer import STABLE_MEMORY_KINDS, is_stable_memory
 
         search_scopes = list(scopes) if scopes else ["*"]
+        eff_cap = max(1, min(int(max_candidates), 2000))
+        stable_kinds_list = sorted(STABLE_MEMORY_KINDS)
+        kind_ph = ",".join("?" for _ in stable_kinds_list)
         with self._read_lock:
             rconn = self._require_read_conn()
             max_epoch_by_branch, tombstoned_ids, _ = self._resolve_branch_visibility(
                 rconn, branch_id
             )
             main_cap = max_epoch_by_branch.get(MAIN_BRANCH, 0)
+            # SECFIND-039: restrict stable prefix pool to T0_HUMAN / T1_AGENT only (never T2/T3).
+            # SECFIND-044: pre-filter candidate rows in SQL with a hard LIMIT.
             where_parts = [
                 "branch_id = ?",
                 "branch_epoch <= ?",
                 "suppressed = 0",
                 "expired_at IS NULL",
-                "trust_tier != ?",
+                "trust_tier IN (?, ?)",
+                f"(LOWER(kind) IN ({kind_ph}) OR trust_tier = ? "
+                "OR LOWER(tags_json) LIKE '%\"pinned\"%' "
+                "OR LOWER(tags_json) LIKE '%\"invariant\"%' "
+                "OR LOWER(tags_json) LIKE '%\"stable\"%')",
             ]
-            params: list[Any] = [MAIN_BRANCH, main_cap, TrustTier.T3_QUARANTINED.value]
+            params: list[Any] = [
+                MAIN_BRANCH,
+                main_cap,
+                TrustTier.T0_HUMAN.value,
+                TrustTier.T1_AGENT.value,
+                *stable_kinds_list,
+                TrustTier.T0_HUMAN.value,
+            ]
             if search_scopes != ["*"]:
                 ph = ",".join("?" for _ in search_scopes)
                 where_parts.append(f"scope_id IN ({ph})")
                 params.extend(search_scopes)
+            params.append(eff_cap)
 
             rows = rconn.execute(
                 f"SELECT * FROM memory_chunks WHERE {' AND '.join(where_parts)} "
-                "ORDER BY created_at ASC, id ASC",
+                "ORDER BY created_at ASC, id ASC LIMIT ?",
                 params,
             ).fetchall()
 
@@ -1612,7 +1636,7 @@ class LocalMemoryStore:
                 item = self._row_to_dict(r)
                 if item["id"] in tombstoned_ids:
                     continue
-                if item["kind"].lower() in STABLE_MEMORY_KINDS or is_stable_memory(item):
+                if is_stable_memory(item):
                     stable_items.append(item)
                     ep = int(item.get("branch_epoch") or 0)
                     if ep > max_stable_epoch:
@@ -1679,7 +1703,7 @@ class LocalMemoryStore:
                 "sources": [
                     {
                         "id": s["id"],
-                        "uri": f"archivist://{s['scope']}/memory/{s['id']}",
+                        "uri": f"archivist://memory/{s['scope']}/{s['id']}",
                         "scope": s["scope"],
                         "kind": s["kind"],
                         "trust_tier": s["trust_tier"],
@@ -1711,7 +1735,7 @@ class LocalMemoryStore:
             "sources": [
                 {
                     "id": s["id"],
-                    "uri": f"archivist://{s['scope']}/memory/{s['id']}",
+                    "uri": f"archivist://memory/{s['scope']}/{s['id']}",
                     "scope": s["scope"],
                     "kind": s["kind"],
                     "trust_tier": s["trust_tier"],
@@ -1873,7 +1897,7 @@ class LocalMemoryStore:
             compact_memories.append(
                 {
                     "id": str(r["id"]),
-                    "uri": f"archivist://{sid}/memory/{r['id']}",
+                    "uri": f"archivist://memory/{sid}/{r['id']}",
                     "scope": sid,
                     "kind": kind_str,
                     "tags": safe_tags,

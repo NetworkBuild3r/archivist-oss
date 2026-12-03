@@ -10,6 +10,7 @@ Provides `<100ms` local hook handlers for IDE lifecycle events:
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 from typing import Any
@@ -143,11 +144,13 @@ def run_passive_capture_hook(
     hook_name: str,
     payload_text: str,
     scope: str | None = None,
+    branch_id: str | None = None,
     ctx: RequestContext | None = None,
 ) -> dict[str, Any]:
     """Deterministic zero-LLM ``PreCompact`` / ``Stop`` capture through Memory Firewall."""
     t0 = time.perf_counter()
     resolved_scope = resolve_write_scope(scope)
+    eff_branch = (branch_id or os.environ.get("ARCHIVIST_BRANCH") or "").strip() or "main"
     candidates = extract_passive_candidates(payload_text)
 
     saved_ids: list[str] = []
@@ -161,6 +164,7 @@ def run_passive_capture_hook(
             scope=resolved_scope,
             kind=kind,
             tags=["passive-hook", hook_name.lower()],
+            branch_id=eff_branch,
             ctx=ctx,
             deduplicate=True,
         )
@@ -176,6 +180,7 @@ def run_passive_capture_hook(
     return {
         "hook": hook_name,
         "scope": resolved_scope,
+        "branch_id": eff_branch,
         "candidates_extracted": len(candidates),
         "saved_count": len(saved_ids),
         "saved_ids": saved_ids,

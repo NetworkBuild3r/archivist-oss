@@ -195,6 +195,46 @@ def _resolve_prefix_stable(arguments: dict[str, Any]) -> bool:
     return os.environ.get("ARCHIVIST_PREFIX_STABLE", "").strip().lower() in ("1", "true", "yes")
 
 
+def _authorize_active_branch(
+    store: LocalMemoryStore,
+    active_branch: str,
+    allowed_scopes: list[str],
+    *,
+    is_write: bool = False,
+) -> dict[str, Any] | None:
+    """Verify caller authorization and validity for a non-main speculative branch (SECFIND-042).
+
+    Returns an enumeration-safe denial payload whenever the branch is invalid, missing,
+    in a disallowed lifecycle state, or outside the caller's authorized scopes — preventing
+    cross-tenant branch existence/status oracles and foreign ``base_epoch`` bleed.
+    """
+    if active_branch == "main":
+        return None
+    import fnmatch
+
+    from archivist.core.rbac import is_permissive_mode
+
+    try:
+        br = store.get_branch(active_branch)
+    except ValueError:
+        return _enumeration_safe_denial()
+    if br is None:
+        return _enumeration_safe_denial()
+    if is_write:
+        if br.status not in ("active", "conflicted"):
+            return _enumeration_safe_denial()
+    elif br.status == "discarded":
+        return _enumeration_safe_denial()
+
+    if not is_permissive_mode():
+        if not any(
+            pat == "*" or br.scope == pat or fnmatch.fnmatchcase(br.scope, pat)
+            for pat in allowed_scopes
+        ):
+            return _enumeration_safe_denial()
+    return None
+
+
 def get_local_store() -> LocalMemoryStore:
     """Return active :class:`LocalMemoryStore`, initializing lazily on first call."""
     global _LOCAL_STORE
@@ -609,6 +649,9 @@ async def _handle_memory_context(arguments: dict[str, Any]) -> list[TextContent]
                 }
             )
     active_branch = _resolve_active_branch(arguments)
+    br_err = await asyncio.to_thread(_authorize_active_branch, store, active_branch, scopes)
+    if br_err is not None:
+        return _json_text(br_err)
     prefix_stable = _resolve_prefix_stable(arguments)
     result = await asyncio.to_thread(
         store.build_context,
@@ -786,7 +829,7 @@ async def _handle_memory_save(arguments: dict[str, Any]) -> list[TextContent]:
         return _json_text(
             {
                 "memory_id": saved_chunk.id,
-                "uri": f"archivist://{saved_chunk.scope_id}/memory/{saved_chunk.id}",
+                "uri": f"archivist://memory/{saved_chunk.scope_id}/{saved_chunk.id}",
                 "scope": saved_chunk.scope_id,
                 "kind": saved_chunk.kind,
                 "trust_tier": saved_chunk.trust_tier,
@@ -801,6 +844,11 @@ async def _handle_memory_save(arguments: dict[str, Any]) -> list[TextContent]:
     local_supersedes_id = str(arguments.get("supersedes_id") or "").strip() or None
     active_branch = _resolve_active_branch(arguments)
     store = await asyncio.to_thread(get_local_store)
+    br_err = await asyncio.to_thread(
+        _authorize_active_branch, store, active_branch, [scope], is_write=True
+    )
+    if br_err is not None:
+        return _json_text(br_err)
     try:
         saved = await asyncio.to_thread(
             store.save_memory,
@@ -817,7 +865,7 @@ async def _handle_memory_save(arguments: dict[str, Any]) -> list[TextContent]:
     return _json_text(
         {
             "memory_id": saved.memory_id,
-            "uri": f"archivist://{saved.scope}/memory/{saved.memory_id}",
+            "uri": f"archivist://memory/{saved.scope}/{saved.memory_id}",
             "scope": saved.scope,
             "branch_id": saved.branch_id,
             "kind": saved.kind,
@@ -875,7 +923,7 @@ async def _handle_memory_search(arguments: dict[str, Any]) -> list[TextContent]:
         results = [
             {
                 "id": s["id"],
-                "uri": f"archivist://{s['scope']}/memory/{s['id']}",
+                "uri": f"archivist://memory/{s['scope']}/{s['id']}",
                 "scope": s["scope"],
                 "kind": s["kind"],
                 "trust_tier": s["trust_tier"],
@@ -904,6 +952,9 @@ async def _handle_memory_search(arguments: dict[str, Any]) -> list[TextContent]:
         if not scopes:
             return _json_text({"query": query, "scopes": [], "count": 0, "results": []})
     active_branch = _resolve_active_branch(arguments)
+    br_err = await asyncio.to_thread(_authorize_active_branch, store, active_branch, scopes)
+    if br_err is not None:
+        return _json_text(br_err)
     hits = await asyncio.to_thread(
         store.search_memories,
         query,
@@ -921,7 +972,7 @@ async def _handle_memory_search(arguments: dict[str, Any]) -> list[TextContent]:
             "results": [
                 {
                     "id": h["id"],
-                    "uri": f"archivist://{h['scope']}/memory/{h['id']}",
+                    "uri": f"archivist://memory/{h['scope']}/{h['id']}",
                     "scope": h["scope"],
                     "kind": h["kind"],
                     "trust_tier": h["trust_tier"],
@@ -1079,7 +1130,7 @@ async def _handle_memory_inspect(arguments: dict[str, Any]) -> list[TextContent]
             compact_memories.append(
                 {
                     "id": c.id,
-                    "uri": f"archivist://{c.scope_id}/memory/{c.id}",
+                    "uri": f"archivist://memory/{c.scope_id}/{c.id}",
                     "scope": c.scope_id,
                     "kind": c.kind,
                     "tags": safe_tags,

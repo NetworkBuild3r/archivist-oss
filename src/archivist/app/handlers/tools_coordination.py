@@ -830,6 +830,8 @@ async def _handle_share_attach_conflict(arguments: dict) -> list[TextContent]:
 
         entity_raw = arguments.get("entity_id")
         try:
+            if entity_raw is None:
+                raise TypeError("entity_id is None")
             entity_id = int(entity_raw)
         except (TypeError, ValueError):
             return error_response(
@@ -848,6 +850,8 @@ async def _handle_share_attach_conflict(arguments: dict) -> list[TextContent]:
                 }
             )
         try:
+            if fact_a is None or fact_b is None:
+                raise TypeError("fact_ids missing")
             fact_a_id = int(fact_a)
             fact_b_id = int(fact_b)
         except (TypeError, ValueError):

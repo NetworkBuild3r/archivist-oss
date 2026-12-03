@@ -116,6 +116,80 @@ _ANSWER_SYSTEM_PROMPT = (
     "state that the information is not available in your memory."
 )
 
+_INDEX_QUERY_PLANNER_SYSTEM = (
+    "You are an agent querying an Archivist memory store. You are shown the "
+    "Memory Index (a navigational map of entities and topics in memory — NOT "
+    "evidence) and a user question. Output 1 or 2 concise search queries (one "
+    "per line, no numbering, bullets, or explanation) to pass to "
+    "archivist_get_context so you retrieve all relevant memories. "
+    "Preserve the user's exact question intent without guessing unstated facts "
+    "or including agent IDs (e.g. longmemeval-bench). Add exact entity or topic "
+    "names from the Memory Index ONLY when they clearly match the question; "
+    "if none match, output the user's question verbatim. Output 2 queries only "
+    "when the question compares, orders, or aggregates across two distinct "
+    "events or topics; otherwise output 1 query."
+)
+
+
+def _parse_planned_queries(raw_plan: str, fallback: str) -> list[str]:
+    """Extract 1–2 clean search queries from the index-guided query planner."""
+    queries: list[str] = []
+    seen: set[str] = set()
+    for line in (raw_plan or "").splitlines():
+        q = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", line).strip().strip("\"'`")
+        if not q or len(q) < 3:
+            continue
+        key = q.lower()
+        if key not in seen:
+            seen.add(key)
+            queries.append(q)
+        if len(queries) >= 2:
+            break
+    return queries or [fallback]
+
+
+def _merge_remote_retrievals(raw_list: list[dict[str, Any]]) -> dict[str, Any]:
+    """Merge 1–2 ``archivist_get_context`` / ``search`` payloads by interleaved rank."""
+    if len(raw_list) == 1:
+        return raw_list[0]
+    merged_sources: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    # Interleave rank 0 from q1, rank 0 from q2, rank 1 from q1, ...
+    source_lists: list[list[dict[str, Any]]] = []
+    for raw in raw_list:
+        items = raw.get("sources") or raw.get("memories") or raw.get("results") or []
+        source_lists.append([s for s in items if isinstance(s, dict)])
+    max_len = max((len(lst) for lst in source_lists), default=0)
+    for idx in range(max_len):
+        for lst in source_lists:
+            if idx >= len(lst):
+                continue
+            item = lst[idx]
+            mid = str(
+                item.get("memory_id") or item.get("id") or item.get("qdrant_id") or ""
+            ).strip()
+            dedup_key = mid or str(item.get("text") or "")[:120]
+            if dedup_key in seen_ids:
+                continue
+            seen_ids.add(dedup_key)
+            merged_sources.append(item)
+    merged_facts: list[str] = []
+    seen_facts: set[str] = set()
+    for raw in raw_list:
+        for f in raw.get("graph_facts") or []:
+            fs = str(f).strip()
+            if fs and fs not in seen_facts:
+                seen_facts.add(fs)
+                merged_facts.append(fs)
+    out = dict(raw_list[0])
+    out["sources"] = merged_sources
+    if "memories" in out:
+        out["memories"] = merged_sources
+    if merged_facts:
+        out["graph_facts"] = merged_facts
+    return out
+
+
 DGX_SPARK_HELP_EPILOG = """
 DGX Spark (local OpenAI-compatible vLLM / SGLang / Ollama / llama.cpp) $0 cloud spend example:
 
@@ -714,30 +788,74 @@ async def _evaluate_single_question_remote_mcp(
             drain_info = await remote_client.wait_for_outbox_drain()
             outbox_wait_ms = float(drain_info.get("wait_ms", 0.0))
 
+            # 2b. Optional Archivist-native deviation (--use-index-context):
+            # fetch the live Memory Index map via archivist_index so the agent
+            # knows what entities/topics exist in memory before querying.
+            index_md = ""
+            planned_queries: list[str] = [question]
+            if remote_config.use_index_context:
+                try:
+                    index_res = await mcp_session.index(
+                        agent_id=remote_config.agent_id,
+                        namespace=namespace,
+                    )
+                    index_md = str(index_res.get("markdown") or "").strip()
+                except Exception as exc:
+                    logger.warning("archivist_index failed for %s (continuing): %s", qid, exc)
+                if not dry_run and eval_client is not None and index_md:
+                    plan_date = f"Current date: {question_date}\n\n" if question_date else ""
+                    plan_prompt = (
+                        f"{plan_date}"
+                        f"{index_md}\n\n"
+                        f"User question: {question}\n\n"
+                        "Search queries (1 or 2 lines):"
+                    )
+                    raw_plan = await eval_client.chat_completion(
+                        role="answer",
+                        prompt=plan_prompt,
+                        system=_INDEX_QUERY_PLANNER_SYSTEM,
+                        max_tokens=96,
+                        temperature=0.0,
+                        use_judge_endpoint=False,
+                    )
+                    planned_queries = _parse_planned_queries(raw_plan, question)
+
             # 3. Retrieve context via configured core MCP tool.
             t_ret = time.perf_counter()
-            if remote_config.retrieval_tool == "get_context":
-                raw_ret = await mcp_session.get_context(
-                    agent_id=remote_config.agent_id,
-                    task_description=question,
-                    namespace=namespace,
-                    max_tokens=max_tokens,
-                    mode="normal",
-                    tier_policy="adaptive",
-                    include_graph=True,
-                    include_tips=False,
-                )
-            else:
-                raw_ret = await mcp_session.search(
-                    query=question,
-                    agent_id=remote_config.agent_id,
-                    namespace=namespace,
-                    limit=search_limit,
-                    max_tokens=max_tokens,
-                    refine=False,
-                    tier="l2",
-                    min_score=remote_config.min_score,
-                )
+            per_q_budget = (
+                max(512, max_tokens // len(planned_queries))
+                if len(planned_queries) > 1
+                else max_tokens
+            )
+            raw_rets: list[dict[str, Any]] = []
+            for pq in planned_queries:
+                if remote_config.retrieval_tool == "get_context":
+                    raw_rets.append(
+                        await mcp_session.get_context(
+                            agent_id=remote_config.agent_id,
+                            task_description=pq,
+                            namespace=namespace,
+                            max_tokens=per_q_budget,
+                            mode="normal",
+                            tier_policy="adaptive",
+                            include_graph=True,
+                            include_tips=False,
+                        )
+                    )
+                else:
+                    raw_rets.append(
+                        await mcp_session.search(
+                            query=pq,
+                            agent_id=remote_config.agent_id,
+                            namespace=namespace,
+                            limit=search_limit,
+                            max_tokens=per_q_budget,
+                            refine=False,
+                            tier="l2",
+                            min_score=remote_config.min_score,
+                        )
+                    )
+            raw_ret = _merge_remote_retrievals(raw_rets)
             latency_ms = round((time.perf_counter() - t_ret) * 1000.0, 2)
 
             context_text, enriched_sources, context_tokens = format_remote_retrieval(
@@ -773,8 +891,14 @@ async def _evaluate_single_question_remote_mcp(
             else:
                 assert eval_client is not None
                 date_header = f"Current date: {question_date}\n\n" if question_date else ""
+                index_header = (
+                    f"Memory Index (navigational map only — NOT citable evidence):\n{index_md}\n\n"
+                    if (remote_config.use_index_context and index_md)
+                    else ""
+                )
                 ans_prompt = (
                     f"{date_header}"
+                    f"{index_header}"
                     f"Retrieved memories:\n{context_text or '(no memories retrieved)'}\n\n"
                     f"Question: {question}\n\nAnswer concisely:"
                 )
@@ -840,6 +964,8 @@ async def _evaluate_single_question_remote_mcp(
         "deleted_count": cleanup_deleted,
         "cleanup_failures": cleanup_failures,
         "keep_namespaces": remote_config.keep_namespaces,
+        "use_index_context": remote_config.use_index_context,
+        "planned_queries": planned_queries if remote_config.use_index_context else None,
     }
 
 
@@ -1528,6 +1654,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Opt out of guaranteed finally: archivist_delete scratch cleanup (debug only)",
     )
     parser.add_argument(
+        "--use-index-context",
+        action="store_true",
+        help=(
+            "Opt-in Archivist-native deviation: fetch live archivist_index map before "
+            "retrieval so the agent uses the Memory Index to plan its query and answer."
+        ),
+    )
+    parser.add_argument(
         "--max-tokens",
         type=int,
         default=DEFAULT_MAX_TOKENS,
@@ -1648,6 +1782,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
             outbox_wait_seconds=args.outbox_wait_seconds,
             outbox_poll_timeout=args.outbox_poll_timeout,
             keep_namespaces=bool(args.keep_namespaces),
+            use_index_context=bool(args.use_index_context),
         )
     budgets = (
         tuple(int(x.strip()) for x in args.max_tokens_sweep.split(",") if x.strip())

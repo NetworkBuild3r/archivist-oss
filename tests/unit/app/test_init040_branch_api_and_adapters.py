@@ -224,3 +224,44 @@ def test_claude_and_xai_adapters_cross_model_handoff_and_cache_control(tmp_path:
         assert "Archivist v3 Multi-Agent Memory Demo" in demo_out
     finally:
         store.close()
+
+
+def test_passive_capture_hook_isolates_to_branch_arg_and_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """INIT-042 QA regression: PreCompact/Stop hooks respect branch_id and ARCHIVIST_BRANCH."""
+    from archivist.cli.hooks import run_passive_capture_hook
+    from archivist.lifecycle.branching import diff_branch
+
+    store = LocalMemoryStore(
+        db_path=tmp_path / "hook_branch_iso.db",
+        vector_backend="sqlite-vec",
+        offline_deterministic=True,
+    )
+    try:
+        store.fork_branch("feat/hook-iso", scope="project:qa", owner_agent_id="qa")
+        res1 = run_passive_capture_hook(
+            store,
+            hook_name="PreCompact",
+            payload_text="Decision: isolate passive hook captures onto the active branch.",
+            scope="project:qa",
+            branch_id="feat/hook-iso",
+        )
+        assert res1["branch_id"] == "feat/hook-iso"
+        d1 = diff_branch(store, "feat/hook-iso")
+        assert len(d1.added) == 1
+        assert d1.current_target_epoch == 0
+
+        monkeypatch.setenv("ARCHIVIST_BRANCH", "feat/hook-iso")
+        res2 = run_passive_capture_hook(
+            store,
+            hook_name="Stop",
+            payload_text="Architecture decision: honor ARCHIVIST_BRANCH when --branch is omitted.",
+            scope="project:qa",
+        )
+        assert res2["branch_id"] == "feat/hook-iso"
+        d2 = diff_branch(store, "feat/hook-iso")
+        assert len(d2.added) == 2
+        assert d2.current_target_epoch == 0
+    finally:
+        store.close()

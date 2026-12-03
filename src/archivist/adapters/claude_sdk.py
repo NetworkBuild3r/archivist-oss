@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from archivist.lifecycle.branching import MergeResult, StaleReadTracker, merge_branch
+from archivist.security.firewall import _escape_memory_body
 from archivist.storage.local_store import MAIN_BRANCH, LocalMemoryStore
 
 
@@ -99,7 +100,9 @@ class ArchivistClaudeAdapter:
 
         pending_notices = self.stale_tracker.pop_notices(agent_id, branch_id)
         if pending_notices:
-            notice_text = "\n".join(f"- [STALE_READ] {n.summary}" for n in pending_notices)
+            notice_text = "\n".join(
+                f"- [STALE_READ] {_escape_memory_body(n.summary)}" for n in pending_notices
+            )
             blocks.append(
                 {
                     "type": "text",

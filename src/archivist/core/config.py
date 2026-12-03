@@ -62,6 +62,7 @@ class ArchivistSettings(BaseSettings):
     )
 
     # ── Vector store ──────────────────────────────────────────────────────────
+    qdrant_enabled: bool = True
     qdrant_url: str = "http://localhost:6333"
     qdrant_collection: str = "archivist_memories"
     vector_dim: int = Field(default=1024, ge=1)
@@ -809,9 +810,27 @@ DURABLE_ENTITY_TYPES = frozenset(
 # and consumers will use ``from archivist.core.config import settings``.
 # ---------------------------------------------------------------------------
 
+QDRANT_ENABLED = _settings.qdrant_enabled
 QDRANT_URL = _settings.qdrant_url
 QDRANT_COLLECTION = _settings.qdrant_collection
 VECTOR_DIM = _settings.vector_dim
+
+
+def is_qdrant_enabled(qdrant_url: str | None = None) -> bool:
+    """Return True when Qdrant is enabled and a non-empty URL is configured."""
+    env_flag = os.environ.get("QDRANT_ENABLED")
+    if env_flag is not None and env_flag.strip().lower() in ("0", "false", "no", "off"):
+        return False
+    if not QDRANT_ENABLED:
+        return False
+    if qdrant_url is not None and not qdrant_url.strip():
+        return False
+    env_url = os.environ.get("QDRANT_URL")
+    if env_url is not None and not env_url.strip():
+        return False
+    url = qdrant_url if qdrant_url is not None else (env_url if env_url is not None else QDRANT_URL)
+    return bool((url or "").strip())
+
 
 EMBED_MODEL = _settings.embed_model
 EMBED_URL = _settings.embed_url

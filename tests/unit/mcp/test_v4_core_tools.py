@@ -24,7 +24,14 @@ pytestmark = [pytest.mark.unit, pytest.mark.mcp]
 
 
 @pytest.fixture
-def local_store(tmp_path: Path):
+def local_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from archivist.app.handlers.v3_coding import set_storage_repository
+    from archivist.core import rbac as _rbac
+
+    monkeypatch.setenv("ARCHIVIST_V3_REPOSITORY_ENABLED", "false")
+    monkeypatch.setattr(_rbac, "_config", None, raising=False)
+    set_storage_repository(None)
+    tok = set_request_context(None)
     store = LocalMemoryStore(
         db_path=tmp_path / "v4_core.db",
         vector_backend="sqlite-vec",
@@ -35,6 +42,9 @@ def local_store(tmp_path: Path):
         yield store
     finally:
         set_local_store(None)
+        set_storage_repository(None)
+        reset_request_context(tok)
+        store.close()
 
 
 async def test_core_4_tools_local_roundtrip(local_store: LocalMemoryStore) -> None:
