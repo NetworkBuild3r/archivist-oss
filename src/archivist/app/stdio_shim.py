@@ -132,11 +132,12 @@ def _run_direct_stdio_server(
     from archivist.app.mcp_server import create_mcp_server
     from archivist.storage.local_store import LocalMemoryStore
 
+    prev_embed_url = os.environ.get("ARCHIVIST_EMBED_URL")
+    prev_offline = os.environ.get("ARCHIVIST_LOCAL_EMBED_OFFLINE")
     eff_offline = (
         offline_embed
         or os.environ.get("ARCHIVIST_OFFLINE_EMBED", "").strip().lower() in ("1", "true", "yes")
-        or os.environ.get("ARCHIVIST_LOCAL_EMBED_OFFLINE", "").strip().lower()
-        in ("1", "true", "yes")
+        or (prev_offline or "").strip().lower() in ("1", "true", "yes")
     )
     if embed_url:
         os.environ["ARCHIVIST_EMBED_URL"] = embed_url
@@ -166,6 +167,14 @@ def _run_direct_stdio_server(
     finally:
         set_local_store(None)
         store.close()
+        if prev_embed_url is None:
+            os.environ.pop("ARCHIVIST_EMBED_URL", None)
+        else:
+            os.environ["ARCHIVIST_EMBED_URL"] = prev_embed_url
+        if prev_offline is None:
+            os.environ.pop("ARCHIVIST_LOCAL_EMBED_OFFLINE", None)
+        else:
+            os.environ["ARCHIVIST_LOCAL_EMBED_OFFLINE"] = prev_offline
 
 
 def run_stdio_bridge(

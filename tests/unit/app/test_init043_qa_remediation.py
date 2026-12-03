@@ -15,6 +15,7 @@ Covers:
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -219,9 +220,11 @@ def test_defect04_stdio_shim_direct_fallback_when_af_unix_missing(
         pass
 
     monkeypatch.setattr(stdio_shim, "socket", _NoUnixSocket)
+    monkeypatch.delenv("ARCHIVIST_LOCAL_EMBED_OFFLINE", raising=False)
     rc = stdio_shim.run_stdio_bridge(
         db_path=tmp_path / "stdio_direct.db",
         offline_embed=True,
     )
     assert rc == 0
     assert ran["called"] is True
+    assert "ARCHIVIST_LOCAL_EMBED_OFFLINE" not in os.environ
