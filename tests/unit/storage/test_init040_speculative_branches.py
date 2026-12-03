@@ -20,6 +20,8 @@ from archivist.storage.migrations import (
     load_migration_sql,
 )
 
+pytestmark = [pytest.mark.unit]
+
 
 def _make_store(tmp_path: Path, name: str = "branch.db") -> LocalMemoryStore:
     return LocalMemoryStore(tmp_path / name, offline_deterministic=True)

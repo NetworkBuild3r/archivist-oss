@@ -4,12 +4,16 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from archivist.retrieval.context_packer import (
     is_stable_memory,
     pack_context_cache_stable,
 )
 from archivist.security.trust_tiers import TrustTier
 from archivist.storage.local_store import LocalMemoryStore
+
+pytestmark = [pytest.mark.unit]
 
 
 def test_prefix_hash_is_byte_identical_across_diverse_queries_and_siblings(tmp_path: Path) -> None:

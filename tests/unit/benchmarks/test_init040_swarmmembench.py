@@ -5,10 +5,14 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from benchmarks.head_to_head.runner import COMPETITOR_SYSTEMS, run_head_to_head
 from benchmarks.swarmmembench.runner import render_markdown_report, run_swarmmembench
 from benchmarks.swarmmembench.scenarios import generate_swarmmembench_tasks
 from benchmarks.swarmmembench.schema import SWARM_LANES
+
+pytestmark = [pytest.mark.unit]
 
 
 def test_swarmmembench_has_at_least_50_tasks_across_5_lanes() -> None:

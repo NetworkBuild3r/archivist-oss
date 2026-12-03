@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from archivist.lifecycle.branching import (
     StaleReadTracker,
     diff_branch,
@@ -11,6 +13,8 @@ from archivist.lifecycle.branching import (
 )
 from archivist.security.trust_tiers import TrustTier
 from archivist.storage.local_store import MAIN_BRANCH, LocalMemoryStore
+
+pytestmark = [pytest.mark.unit]
 
 
 def _make_store(tmp_path: Path, name: str = "merge.db") -> LocalMemoryStore:

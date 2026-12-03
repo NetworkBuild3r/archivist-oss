@@ -25,6 +25,8 @@ from archivist.cli.main import main as cli_main
 from archivist.lifecycle.branching import StaleReadTracker
 from archivist.storage.local_store import LocalMemoryStore
 
+pytestmark = [pytest.mark.unit]
+
 
 def test_coding_tools_schema_remains_under_900_tokens() -> None:
     serialized = json.dumps([t.model_dump(mode="json") for t in CODING_TOOLS])
