@@ -146,13 +146,49 @@ def _cmd_import(args: argparse.Namespace) -> int:
 
 
 def _cmd_hook(args: argparse.Namespace) -> int:
-    from archivist.cli.hooks import run_passive_capture_hook, run_session_start_hook
+    from archivist.cli.hooks import (
+        run_passive_capture_hook,
+        run_session_start_hook,
+        run_subagent_start_hook,
+        run_subagent_stop_hook,
+    )
     from archivist.security.trust_tiers import RequestContext
 
     store = _open_store(args.db, offline_embed=bool(args.offline_embed))
     try:
         if args.event == "session-start":
             res = run_session_start_hook(store, scope=args.scope, max_tokens=args.max_tokens)
+        elif args.event == "subagent-start":
+            res = run_subagent_start_hook(
+                store,
+                branch_id=args.branch,
+                scope=args.scope,
+                parent_branch=args.parent_branch,
+                owner_agent_id=args.agent_id,
+                max_tokens=args.max_tokens,
+            )
+        elif args.event == "subagent-stop":
+            if not args.branch:
+                sys.stderr.write("error: --branch is required for subagent-stop hook\n")
+                return 2
+            payload = args.input_text
+            if payload is None and not sys.stdin.isatty():
+                payload = sys.stdin.read(262_144)
+            uid = os.getuid() if hasattr(os, "getuid") else 0
+            ctx = RequestContext.for_local_uid(uid, source_client="hook-subagent-stop")
+            tests_passed: bool | None = None
+            if args.tests_passed:
+                tests_passed = True
+            elif args.tests_failed:
+                tests_passed = False
+            res = run_subagent_stop_hook(
+                store,
+                branch_id=args.branch,
+                tests_passed=tests_passed,
+                payload_text=payload or "",
+                require_verified=bool(args.require_verified),
+                ctx=ctx,
+            )
         else:
             payload = args.input_text
             if payload is None and not sys.stdin.isatty():
@@ -166,12 +202,79 @@ def _cmd_hook(args: argparse.Namespace) -> int:
                 hook_name=hook_label,
                 payload_text=payload or "",
                 scope=args.scope,
+                branch_id=args.branch,
                 ctx=ctx,
             )
         sys.stdout.write(json.dumps(res, ensure_ascii=False) + "\n")
         return 0
     finally:
         store.close()
+
+
+def _cmd_branch(args: argparse.Namespace) -> int:
+    from archivist.lifecycle.branching import diff_branch, merge_branch
+
+    action = getattr(args, "branch_action", None)
+    if not action:
+        sys.stderr.write("error: branch subcommand required (fork|list|diff|merge|discard)\n")
+        return 2
+    store = _open_store(args.db, offline_embed=bool(args.offline_embed))
+    try:
+        if action == "fork":
+            rec = store.fork_branch(
+                args.branch_id,
+                scope=args.scope or "user:global",
+                parent_branch=args.parent,
+                owner_agent_id=args.agent_id,
+            )
+            sys.stdout.write(json.dumps(rec.to_dict(), indent=2, ensure_ascii=False) + "\n")
+            return 0
+        if action == "list":
+            rows = [b.to_dict() for b in store.list_branches(scope=args.scope, status=args.status)]
+            sys.stdout.write(
+                json.dumps({"count": len(rows), "branches": rows}, indent=2, ensure_ascii=False)
+                + "\n"
+            )
+            return 0
+        if action == "diff":
+            d = diff_branch(store, args.branch_id, allow_untrusted=bool(args.allow_untrusted))
+            if args.format == "md":
+                sys.stdout.write(d.to_markdown() + "\n")
+            else:
+                sys.stdout.write(json.dumps(d.to_dict(), indent=2, ensure_ascii=False) + "\n")
+            return 0
+        if action == "merge":
+            if args.verified:
+                store.mark_branch_verification(args.branch_id, "verified_by_test")
+            elif args.failed:
+                store.mark_branch_verification(args.branch_id, "failed_test")
+            res = merge_branch(
+                store,
+                args.branch_id,
+                require_verified=bool(args.require_verified),
+                allow_untrusted=bool(args.allow_untrusted),
+                auto_discard_on_fail=bool(args.auto_discard_on_fail),
+            )
+            sys.stdout.write(json.dumps(res.to_dict(), indent=2, ensure_ascii=False) + "\n")
+            return 0 if res.status == "merged" else 1
+        if action == "discard":
+            res = store.discard_branch(args.branch_id)
+            sys.stdout.write(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+            return 0 if res.get("found") else 1
+        return 2
+    finally:
+        store.close()
+
+
+def _cmd_demo(args: argparse.Namespace) -> int:
+    from archivist.cli.demo_cmd import format_demo_report, run_demo
+
+    res = run_demo(db_path=args.db, offline_embed=True)
+    if args.json:
+        sys.stdout.write(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    else:
+        sys.stdout.write(format_demo_report(res))
+    return 0
 
 
 def _cmd_consolidate(args: argparse.Namespace) -> int:
@@ -314,13 +417,78 @@ def build_parser() -> argparse.ArgumentParser:
 
     # archivist hook
     p_hook = sub.add_parser("hook", help="Run zero-LLM deterministic IDE lifecycle hooks")
-    p_hook.add_argument("event", choices=["session-start", "pre-compact", "stop"])
+    p_hook.add_argument(
+        "event",
+        choices=["session-start", "pre-compact", "stop", "subagent-start", "subagent-stop"],
+    )
     p_hook.add_argument("--scope", default=None)
     p_hook.add_argument("--max-tokens", type=int, default=300)
     p_hook.add_argument("--input-text", default=None)
+    p_hook.add_argument("--branch", default=None, help="Speculative branch ID for subagent hooks")
+    p_hook.add_argument("--parent-branch", default="main")
+    p_hook.add_argument("--agent-id", default="subagent")
+    p_hook.add_argument("--tests-passed", action="store_true")
+    p_hook.add_argument("--tests-failed", action="store_true")
+    p_hook.add_argument("--require-verified", action="store_true")
     p_hook.add_argument("--db", type=Path, default=None)
     p_hook.add_argument("--offline-embed", action="store_true")
     p_hook.set_defaults(func=_cmd_hook)
+
+    # archivist branch (INIT-040/SPEC-004)
+    p_br = sub.add_parser(
+        "branch", help="Manage zero-copy speculative memory branches (Git worktrees for memory)"
+    )
+    br_sub = p_br.add_subparsers(dest="branch_action")
+
+    p_br_fork = br_sub.add_parser("fork", help="Create an O(1) speculative memory branch")
+    p_br_fork.add_argument("branch_id")
+    p_br_fork.add_argument("--scope", default="user:global")
+    p_br_fork.add_argument("--parent", default="main")
+    p_br_fork.add_argument("--agent-id", default="local")
+    p_br_fork.add_argument("--db", type=Path, default=None)
+    p_br_fork.add_argument("--offline-embed", action="store_true")
+    p_br_fork.set_defaults(func=_cmd_branch)
+
+    p_br_list = br_sub.add_parser("list", help="List speculative memory branches")
+    p_br_list.add_argument("--scope", default=None)
+    p_br_list.add_argument("--status", default=None)
+    p_br_list.add_argument("--db", type=Path, default=None)
+    p_br_list.add_argument("--offline-embed", action="store_true")
+    p_br_list.set_defaults(func=_cmd_branch)
+
+    p_br_diff = br_sub.add_parser("diff", help="Compute 3-way diff and conflicts for a branch")
+    p_br_diff.add_argument("branch_id")
+    p_br_diff.add_argument("--format", choices=["json", "md"], default="md")
+    p_br_diff.add_argument("--allow-untrusted", action="store_true")
+    p_br_diff.add_argument("--db", type=Path, default=None)
+    p_br_diff.add_argument("--offline-embed", action="store_true")
+    p_br_diff.set_defaults(func=_cmd_branch)
+
+    p_br_merge = br_sub.add_parser("merge", help="CI-gated 3-tier merge of a branch into parent")
+    p_br_merge.add_argument("branch_id")
+    p_br_merge.add_argument("--verified", action="store_true")
+    p_br_merge.add_argument("--failed", action="store_true")
+    p_br_merge.add_argument("--require-verified", action="store_true")
+    p_br_merge.add_argument("--allow-untrusted", action="store_true")
+    p_br_merge.add_argument("--auto-discard-on-fail", action="store_true")
+    p_br_merge.add_argument("--db", type=Path, default=None)
+    p_br_merge.add_argument("--offline-embed", action="store_true")
+    p_br_merge.set_defaults(func=_cmd_branch)
+
+    p_br_discard = br_sub.add_parser("discard", help="Atomically purge a speculative branch")
+    p_br_discard.add_argument("branch_id")
+    p_br_discard.add_argument("--db", type=Path, default=None)
+    p_br_discard.add_argument("--offline-embed", action="store_true")
+    p_br_discard.set_defaults(func=_cmd_branch)
+
+    # archivist demo (INIT-040/SPEC-004)
+    p_demo = sub.add_parser(
+        "demo",
+        help="Run a 45-second offline multi-agent branching, prompt-cache & CI-gate demo",
+    )
+    p_demo.add_argument("--db", type=Path, default=None)
+    p_demo.add_argument("--json", action="store_true")
+    p_demo.set_defaults(func=_cmd_demo)
 
     # archivist consolidate
     p_cons = sub.add_parser(

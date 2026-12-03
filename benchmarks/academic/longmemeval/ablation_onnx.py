@@ -34,7 +34,6 @@ import json
 import math
 import os
 import random
-import resource
 import sys
 import time
 from collections.abc import Sequence
@@ -42,6 +41,11 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+try:
+    import resource
+except ImportError:  # Windows lacks POSIX resource module
+    resource = None  # type: ignore[assignment]
 
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 if _REPO_ROOT not in sys.path:
@@ -242,6 +246,8 @@ def load_dev100_ids(split_path: str | Path = DEFAULT_SPLIT_PATH) -> list[str]:
 
 def _current_rss_mb() -> float:
     """Return current process max RSS in MB (Linux ru_maxrss is in KB)."""
+    if resource is None:
+        return 0.0
     rss_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return round(rss_kb / 1024.0, 2)
 

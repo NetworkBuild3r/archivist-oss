@@ -236,6 +236,11 @@ def _append_invalidation_export(path: str, payload: dict) -> None:
 
 async def handle_invalidate(_request):
     """Endpoint to delete expired memories (TTL-based)."""
+    from archivist.core.config import is_qdrant_enabled
+
+    if not is_qdrant_enabled():
+        return JSONResponse({"invalidated": 0, "qdrant": "disabled"})
+
     from qdrant_client.models import FieldCondition, Filter, Range
 
     import archivist.core.metrics as met
@@ -375,12 +380,14 @@ async def _startup():
 
     _warn_if_no_access_control()
 
+    from archivist.core.config import is_qdrant_enabled
+
     v3_repo_enabled = os.environ.get("ARCHIVIST_V3_REPOSITORY_ENABLED", "").strip().lower() in (
         "1",
         "true",
         "yes",
     )
-    if v3_repo_enabled and not (QDRANT_URL or "").strip():
+    if v3_repo_enabled and not is_qdrant_enabled(QDRANT_URL):
         from archivist.app.handlers.v3_coding import get_storage_repository
 
         await get_storage_repository()
@@ -710,6 +717,29 @@ class ArchivistAuthMiddleware:
             if auth == self._OPENCLAW_PLACEHOLDER:
                 self._warn_openclaw_placeholder(client_host)
             return None, JSONResponse({"error": "unauthorized"}, status_code=401)
+
+        # 4b. Allow ARCHIVIST_ADMIN_API_KEY on /metrics when METRICS_AUTH_EXEMPT=false
+        # (an admin credential should never have less observability access than a worker key).
+        if path == "/metrics" and ARCHIVIST_ADMIN_API_KEY:
+            if self._matches_key(auth, xkey, ARCHIVIST_ADMIN_API_KEY):
+                if auth_mode == "hybrid":
+                    m.inc(m.AUTH_LEGACY_COMPAT_TOTAL, {"scope": "admin"})
+                    logger.info("auth.legacy_compat_used path=%s scope=admin", path)
+                return (
+                    RequestContext(
+                        principal_id="legacy-admin",
+                        actor_type="verified_human",
+                        tenant_id="default",
+                        source_client=client_host,
+                        role="owner",
+                        auth_method="legacy_api_key",
+                    ),
+                    None,
+                )
+            if not ARCHIVIST_API_KEY:
+                if auth == self._OPENCLAW_PLACEHOLDER:
+                    self._warn_openclaw_placeholder(client_host)
+                return None, JSONResponse({"error": "unauthorized"}, status_code=401)
 
         if not ARCHIVIST_API_KEY:
             if auth_mode == "hybrid":

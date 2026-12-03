@@ -158,6 +158,10 @@ async def batch_heuristic(window_days: int = 7) -> dict:
 
 
 def _qdrant_stats() -> dict:
+    from archivist.core.config import is_qdrant_enabled
+
+    if not is_qdrant_enabled():
+        return {"total_points": 0, "indexed_vectors_count": 0, "status": "disabled"}
     try:
         client = qdrant_client()
         info = client.get_collection(QDRANT_COLLECTION)
@@ -172,6 +176,10 @@ def _qdrant_stats() -> dict:
 
 
 def _stale_estimate() -> dict:
+    from archivist.core.config import is_qdrant_enabled
+
+    if not is_qdrant_enabled():
+        return {"stale_count": 0, "total": 0, "stale_pct": 0.0, "status": "disabled"}
     try:
         from qdrant_client.models import FieldCondition, Filter, Range
 

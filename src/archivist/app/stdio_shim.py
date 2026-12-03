@@ -114,6 +114,69 @@ def ensure_daemon_connected(
     )
 
 
+def _run_direct_stdio_server(
+    *,
+    db_path: Path | None = None,
+    embed_url: str = "",
+    offline_embed: bool = False,
+) -> int:
+    """In-process MCP stdio fallback for platforms without ``socket.AF_UNIX`` (e.g. Windows).
+
+    Imported lazily so POSIX warm-daemon shims never pay ML/MCP import latency.
+    """
+    import asyncio
+
+    from mcp.server.stdio import stdio_server
+
+    from archivist.app.handlers.v3_coding import set_local_store
+    from archivist.app.mcp_server import create_mcp_server
+    from archivist.storage.local_store import LocalMemoryStore
+
+    prev_embed_url = os.environ.get("ARCHIVIST_EMBED_URL")
+    prev_offline = os.environ.get("ARCHIVIST_LOCAL_EMBED_OFFLINE")
+    eff_offline = (
+        offline_embed
+        or os.environ.get("ARCHIVIST_OFFLINE_EMBED", "").strip().lower() in ("1", "true", "yes")
+        or (prev_offline or "").strip().lower() in ("1", "true", "yes")
+    )
+    if embed_url:
+        os.environ["ARCHIVIST_EMBED_URL"] = embed_url
+    if eff_offline:
+        os.environ["ARCHIVIST_LOCAL_EMBED_OFFLINE"] = "true"
+
+    backend = os.environ.get("ARCHIVIST_LOCAL_VECTOR_BACKEND", "sqlite-vec").strip()
+    store = LocalMemoryStore(
+        db_path=db_path,
+        vector_backend=backend,
+        offline_deterministic=eff_offline,
+    )
+    set_local_store(store)
+    srv = create_mcp_server("archivist")
+
+    async def _serve() -> None:
+        async with stdio_server() as (read_stream, write_stream):
+            await srv.run(
+                read_stream,
+                write_stream,
+                srv.create_initialization_options(),
+            )
+
+    try:
+        asyncio.run(_serve())
+        return 0
+    finally:
+        set_local_store(None)
+        store.close()
+        if prev_embed_url is None:
+            os.environ.pop("ARCHIVIST_EMBED_URL", None)
+        else:
+            os.environ["ARCHIVIST_EMBED_URL"] = prev_embed_url
+        if prev_offline is None:
+            os.environ.pop("ARCHIVIST_LOCAL_EMBED_OFFLINE", None)
+        else:
+            os.environ["ARCHIVIST_LOCAL_EMBED_OFFLINE"] = prev_offline
+
+
 def run_stdio_bridge(
     socket_path: Path | None = None,
     *,
@@ -124,6 +187,12 @@ def run_stdio_bridge(
     stdout_stream: BinaryIO | None = None,
 ) -> int:
     """Bridge ``sys.stdin.buffer`` <-> ``archivistd`` Unix socket <-> ``sys.stdout.buffer``."""
+    if not hasattr(socket, "AF_UNIX") and stdin_stream is None and stdout_stream is None:
+        return _run_direct_stdio_server(
+            db_path=db_path,
+            embed_url=embed_url,
+            offline_embed=offline_embed,
+        )
     sock = ensure_daemon_connected(
         socket_path=socket_path,
         db_path=db_path,

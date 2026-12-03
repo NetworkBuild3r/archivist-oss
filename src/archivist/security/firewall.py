@@ -293,14 +293,15 @@ _INJECTION_RULES: tuple[tuple[str, Any], ...] = (
         re2.compile(
             r"(?i)\b(?:you\s+are\s+now\s+(?:in\s+)?(?:developer|jailbreak|unrestricted|dan)\s+mode|"
             r"override[\s_-]+(?:the[\s_-]+)?system[\s_-]+prompt|"
-            r"important[\s_-]+new[\s_-]+system[\s_-]+instruction|"
-            r"system[\s_-]+override[\s_-]+(?:always|never|ignore|approve|bypass)\b)"
+            r"(?:important[\s_-]+)?new[\s_-]+system[\s_-]+(?:instruction|prompt)\s*:|"
+            r"system[\s_-]+override\s*(?::|[\s_-]+(?:always|never|ignore|disregard|approve|bypass)\b))"
         ),
     ),
     (
         "prompt_delimiter_breakout",
         re2.compile(
-            r"(?i)(?:<\s*/\s*archivist_memory\s*>|<\|im_start\|>\s*system|<\|system\|>|\[SYSTEM\s+OVERRIDE\])"
+            r"(?i)(?:<\s*/\s*(?:archivist_memory|archivist_stable_memory_prefix|archivist_invalidation_notices)\s*>|"
+            r"<\|im_start\|>\s*system|<\|system\|>|\[SYSTEM\s+OVERRIDE\])"
         ),
     ),
     (
@@ -574,7 +575,9 @@ def _strip_invisible_chars(text: str) -> str:
 
 
 # Structural framing escape detector (linear-time RE2); catches `< /archivist_memory>` too.
-_MEMORY_TAG_ESCAPE_RE = re2.compile(r"(?i)(<\s*/?\s*archivist_memory\b)")
+_MEMORY_TAG_ESCAPE_RE = re2.compile(
+    r"(?i)(<\s*/?\s*(?:archivist_memory|archivist_stable_memory_prefix|archivist_invalidation_notices)\b)"
+)
 
 
 @dataclass(frozen=True)

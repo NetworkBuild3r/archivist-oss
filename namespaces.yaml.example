@@ -5,6 +5,30 @@
 # Use "all" to grant access to every agent.
 
 namespaces:
+  # v3 scoped namespaces (<prefix>:<name> format required by memory_save/memory_context)
+  - id: user:global
+    read: ["all"]
+    write: ["all"]
+    consistency: eventual
+
+  - id: project:default
+    read: ["all"]
+    write: ["all"]
+    consistency: eventual
+
+  - id: project:research
+    read: ["all"]
+    write: ["alice", "bob"]
+    consistency: eventual
+    ttl_days: 90
+
+  - id: project:private
+    read: ["admin"]
+    write: ["admin"]
+    consistency: strong
+    ttl_days: null  # permanent
+
+  # Legacy bare namespaces (kept for v1/v2 compatibility)
   - id: default
     read: ["all"]
     write: ["all"]

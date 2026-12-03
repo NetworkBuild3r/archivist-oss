@@ -734,20 +734,29 @@ def export_agent(
     filename = f"agent_{safe_agent}_{ts}.ndjson"
     out_path = out_dir / filename
 
-    from archivist.storage.qdrant import qdrant_client as get_client
-
-    client = get_client()
-
-    agent_filter = Filter(must=[FieldCondition(key="agent_id", match=MatchValue(value=agent_id))])
+    from archivist.core.config import is_qdrant_enabled
 
     total_points = 0
-    colls = collections_for_query("")
+    qdrant_enabled = is_qdrant_enabled()
+    if qdrant_enabled:
+        from archivist.storage.qdrant import qdrant_client as get_client
+
+        client = get_client()
+        agent_filter = Filter(
+            must=[FieldCondition(key="agent_id", match=MatchValue(value=agent_id))]
+        )
+        colls = collections_for_query("")
+    else:
+        client = None
+        agent_filter = None
+        colls = []
 
     with open(out_path, "w", encoding="utf-8") as f:
         for coll in colls:
             offset = None
             while True:
                 try:
+                    assert client is not None and agent_filter is not None
                     results, next_offset = client.scroll(
                         collection_name=coll,
                         scroll_filter=agent_filter,
@@ -781,13 +790,15 @@ def export_agent(
     graph_rows = _export_agent_graph(agent_id, out_dir, safe_agent, ts, loop=loop)
 
     size_bytes = out_path.stat().st_size
-    summary = {
+    summary: dict[str, Any] = {
         "agent_id": agent_id,
         "file": str(out_path),
         "points": total_points,
         "graph_rows": graph_rows,
         "size_mb": round(size_bytes / (1024 * 1024), 2),
     }
+    if not qdrant_enabled:
+        summary["qdrant"] = "disabled"
     logger.info("Agent export: %s — %d points, %d graph rows", agent_id, total_points, graph_rows)
     return summary
 
